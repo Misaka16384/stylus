@@ -1,7 +1,8 @@
-"""Configuration models and loader for ASR styles and serving backend."""
+"""Configuration models and loader for Stylus (ASR) styles and serving backend."""
 
 from __future__ import annotations
 
+import os
 from pathlib import Path
 from typing import Literal
 
@@ -9,7 +10,34 @@ import yaml
 from pydantic import BaseModel, Field, field_validator
 
 
-DEFAULT_CONFIG_PATH = Path(__file__).resolve().parents[2] / "configs" / "styles.yaml"
+_PACKAGE_DIR = Path(__file__).resolve().parent
+_PACKAGED_CONFIG_PATH = _PACKAGE_DIR / "_data" / "styles.yaml"
+_REPO_CONFIG_PATH = (
+    Path(__file__).resolve().parents[2] / "configs" / "styles.yaml"
+    if len(Path(__file__).resolve().parents) >= 3
+    else _PACKAGED_CONFIG_PATH
+)
+
+DEFAULT_CONFIG_PATH: Path = (
+    _REPO_CONFIG_PATH if _REPO_CONFIG_PATH.is_file() else _PACKAGED_CONFIG_PATH
+)
+
+
+def resolve_default_config_path() -> Path:
+    """Resolve `styles.yaml` across env overrides, git checkouts, and installed wheels.
+
+    Resolution order:
+    1. Non-empty `STYLUS_CONFIG` or `ASR_CONFIG` environment variable.
+    2. Editable / git-checkout `configs/styles.yaml` (if present).
+    3. Wheel-packaged `asr/_data/styles.yaml`.
+    """
+    for env_var in ("STYLUS_CONFIG", "ASR_CONFIG"):
+        raw = os.environ.get(env_var, "").strip()
+        if raw:
+            return Path(raw).expanduser()
+    if _REPO_CONFIG_PATH.is_file():
+        return _REPO_CONFIG_PATH
+    return _PACKAGED_CONFIG_PATH
 
 
 class SamplingConfig(BaseModel):
@@ -103,7 +131,7 @@ class AppConfig(BaseModel):
 
 
 def load_config(config_path: Path | str | None = None) -> AppConfig:
-    path = Path(config_path) if config_path else DEFAULT_CONFIG_PATH
+    path = Path(config_path) if config_path else resolve_default_config_path()
     with path.open("r", encoding="utf-8") as fh:
         raw = yaml.safe_load(fh) or {}
     return AppConfig.model_validate(raw)

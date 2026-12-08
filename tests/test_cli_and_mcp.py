@@ -100,7 +100,7 @@ def test_cli_styles_and_serve_cmd() -> None:
     assert res_serve.exit_code == 0, res_serve.output
     assert "llama-server" in res_serve.output
     assert "--lora-init-without-apply" in res_serve.output
-    assert "models/loras/asr-prl.gguf,models/loras/asr-prb_prx.gguf" in res_serve.output
+    assert "models/loras/comet-3.7-L-12B-f16.gguf,models/loras/comet-3.6-B-12B-f16.gguf" in res_serve.output
 
 
 @pytest.mark.parametrize(
@@ -136,7 +136,7 @@ def test_cli_serve_cmd_presets_and_shells(
     assert " `\n  " in res_ps.output
     assert " \\\n  " not in res_ps.output
     # Comma-separated --lora MUST be double-quoted in PowerShell to prevent array splitting
-    assert '"models/loras/asr-prl.gguf,models/loras/asr-prb_prx.gguf"' in res_ps.output
+    assert '"models/loras/comet-3.7-L-12B-f16.gguf,models/loras/comet-3.6-B-12B-f16.gguf"' in res_ps.output
 
 
 def test_cli_serve_cmd_auto_shell_and_model_quoting(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -1612,5 +1612,41 @@ async def test_mcp_draft_audit_and_check_build_v41(
         await server.tools["check_latex_build"](tex_path=str(tex_file), engine="bad_engine")
 
 
+def test_cli_version_help_panels_and_mcp_help() -> None:
+    import re
+    import subprocess
 
+    from asr import __version__
 
+    assert __version__ == "4.1.2"
+    expected_version = f"Stylus {__version__} (Comet-3.7-L-12B / Comet-3.6-B-12B)"
+
+    for flag in ("--version", "-V"):
+        res_ver = runner.invoke(app, [flag])
+        assert res_ver.exit_code == 0, res_ver.output
+        assert res_ver.output.strip() == expected_version
+
+    res_help = runner.invoke(app, ["--help"], env={"COLUMNS": "120", "NO_COLOR": "1"})
+    assert res_help.exit_code == 0, res_help.output
+    clean_help = re.sub(r"\x1b\[[0-9;]*m", "", res_help.output)
+    for panel in (
+        "Manuscript Review (Phase 1)",
+        "Style-First Drafting & Audit (Phase 2)",
+        "Model Serving & Styles",
+        "LaTeX & PhysAnchor Utilities",
+        "Corpus & Training Tools",
+    ):
+        assert panel in clean_help, f"Missing help panel {panel!r} in:\n{clean_help}"
+    assert "Comet-3.7-L-12B" in clean_help
+    assert "Comet-3.6-B-12B" in clean_help
+
+    proc_mcp = subprocess.run(
+        [sys.executable, "-m", "asr.mcp_server", "--help"],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        check=False,
+    )
+    assert proc_mcp.returncode == 0, proc_mcp.stderr
+    mcp_help_flat = " ".join(proc_mcp.stdout.split())
+    assert "Stylus MCP server (stdio, 11 tools) — powered by Comet-3.7-L-12B / Comet-3.6-B-12B" in mcp_help_flat

@@ -1,4 +1,5 @@
-# Academic Style Rewriter (ASR) - Style Registry & Local Serving Config
+# Stylus v4.1.2 — Comet Style Registry & Local Serving Config
+# Powered by Comet-3.7-L-12B (PRL) and Comet-3.6-B-12B (PRB/PRX) on google/gemma-4-12B Base.
 # Extensible: add new styles (e.g., nature, personal) as entries under `styles`.
 
 serving:
@@ -21,10 +22,10 @@ serving:
 
 styles:
   prl:
-    display_name: "PRL Short Letter"
-    description: "Physical Review Letters style: dense, crisp, high-signal theoretical physics prose with tight sentence rhythm and zero filler."
+    display_name: "PRL Short Letter (Comet-3.7-L-12B)"
+    description: "Physical Review Letters style powered by Comet-3.7-L-12B: dense, crisp, high-signal theoretical physics prose with tight sentence rhythm and zero filler."
     lora_id: 0
-    lora_path: "models/loras/asr-prl.gguf"  # Release: asr-gemma4-12b-prl-dpo-v3_7-f16.gguf
+    lora_path: "models/loras/comet-3.7-L-12B-f16.gguf"  # Stylus v4.1.2 Release: Comet-3.7-L-12B
     lora_scale: 1.0
     sampling:
       n: 4
@@ -48,10 +49,10 @@ styles:
       blind_eval_paragraphs: 80
 
   prb_prx:
-    display_name: "PRB / PRX Long Paper"
-    description: "Physical Review B / Physical Review X style: rigorous, well-paced theoretical derivation and discussion prose with clear physical assumptions and smooth transitions."
+    display_name: "PRB / PRX Long Paper (Comet-3.6-B-12B)"
+    description: "Physical Review B / Physical Review X style powered by Comet-3.6-B-12B: rigorous, well-paced theoretical derivation and discussion prose with clear physical assumptions and smooth transitions."
     lora_id: 1
-    lora_path: "models/loras/asr-prb_prx.gguf"  # Release: asr-gemma4-12b-prb_prx-dpo-v3_6_2x-f16.gguf
+    lora_path: "models/loras/comet-3.6-B-12B-f16.gguf"  # Stylus v4.1.2 Release: Comet-3.6-B-12B
     lora_scale: 1.0
     sampling:
       n: 4
@@ -76,21 +77,21 @@ styles:
       target_train_paragraphs: 1500
       blind_eval_paragraphs: 80
 
-  # --- Optional ASR v4.1 Multi-Adapter Virtual Profiles (uncomment to enable) ---
+  # --- Optional Stylus v4.1 Multi-Adapter Virtual Profiles (uncomment to enable) ---
   # 1) Runtime additive multi-LoRA (`llama-server` computes s1*B1*A1*x + s2*B2*A2*x
   #    per request with zero cross-terms and zero duplicated GGUFs in VRAM):
   # prl_prb_blend:
   #   display_name: "PRL + PRB/PRX Additive Blend"
-  #   description: "Runtime additive LoRA blend combining PRL conciseness (id=0) and PRB/PRX rigor (id=1)."
+  #   description: "Runtime additive LoRA blend combining Comet-3.7-L-12B (id=0) and Comet-3.6-B-12B (id=1)."
   #   lora_adapters:
   #     - { id: 0, scale: 0.5 }
   #     - { id: 1, scale: 0.5 }
   #
   # 2) Mixed-Adapter Best-of-N (draws candidates from multiple LoRAs concurrently
-  #    in one `asr draft` call; CLI equivalent: `--mix prb_prx:2,prl:2`):
+  #    in one `stylus draft` call; CLI equivalent: `--mix prb_prx:2,prl:2`):
   # hybrid_mix:
   #   display_name: "Mixed PRB/PRX + PRL Best-of-4"
-  #   description: "Samples 2 PRB/PRX and 2 PRL candidates concurrently for Style-First selection."
+  #   description: "Samples 2 Comet-3.6-B-12B (PRB/PRX) and 2 Comet-3.7-L-12B (PRL) candidates concurrently for Style-First selection."
   #   mix_styles:
   #     prb_prx: 2
   #     prl: 2

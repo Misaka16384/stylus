@@ -1,20 +1,23 @@
-"""Google Colab CLI (`google-colab-cli`) on-demand remote GPU serving adapter for ASR.
+"""Google Colab CLI (`google-colab-cli`) on-demand remote GPU serving adapter for Stylus.
 
 Allows users with a Google AI Pro / Ultra (Gemini) or Colab subscription to run
-ASR's `google/gemma-4-12B` Base + hot-swapped multi-LoRA `llama-server` on an
-on-demand Colab T4 (~1.3 CU/hr) or L4 (~2.7 CU/hr) GPU with ZERO local GPU required,
-bridged privately to `http://127.0.0.1:8080` via OpenSSH `ProxyCommand`
+Stylus's `google/gemma-4-12B` Base + hot-swapped Comet multi-LoRA `llama-server`
+(`Comet-3.7-L-12B` for PRL and `Comet-3.6-B-12B` for PRB/PRX) on an on-demand
+Colab T4 (~1.3 CU/hr) or L4 (~2.7 CU/hr) GPU with ZERO local GPU or local weights
+required, bridged privately to `http://127.0.0.1:8080` via OpenSSH `ProxyCommand`
 (`colab ssh --proxy-mode`).
 
 Key live-verified Colab engineering guarantees baked in:
 - Downloads official prebuilt `llama.cpp` Ubuntu CUDA binaries (~7s boot vs ~8 min CMake compile)
   with `/usr/lib64-nvidia` on `LD_LIBRARY_PATH` (falls back to CMake only if release fetch fails).
-- Auto-detects GPU compute capability: uses `--flash-attn auto` on Turing T4 (SM 7.5) to avoid
-  slow non-MMA `q8_0` KV fallback, and `--flash-attn on --cache-type-k q8_0 --cache-type-v q8_0`
-  on Ada/Ampere L4/A100/G4 (SM >= 8.0).
+- Automatically falls back to the Stylus v4.1.2 GitHub Release GGUF URLs for `Comet-3.7-L-12B`
+  and `Comet-3.6-B-12B` whenever local LoRA files are not present on disk.
+- Auto-detects GPU compute capability: uses `--flash-attn off` (with fp16 KV cache) on SM < 8
+  GPUs such as Turing T4 (SM 7.5) to avoid slow non-MMA Flash-Attention fallback on Gemma 4,
+  and `--flash-attn on --cache-type-k q8_0 --cache-type-v q8_0` on Ada/Ampere L4/A100/G4 (SM >= 8.0).
 - Runs remote `llama-server` on port `18080` (Colab's own proxy occupies `8080`) and forwards
-  locally to `127.0.0.1:8080` so `asr draft`, `asr detect-env`, and `asr-mcp` work out of the box
-  with zero `styles.yaml` edits.
+  locally to `127.0.0.1:8080` so `stylus draft`, `stylus detect-env`, and `stylus-mcp`
+  (and legacy `asr` / `asr-mcp` aliases) work out of the box with zero `styles.yaml` edits.
 - Uses comma-separated `--lora a,b` (`llama.cpp >= 1.1`) and keeps `ctx_size / parallel >= 1024`.
 """
 
@@ -40,6 +43,12 @@ VALID_COLAB_GPUS = ("T4", "L4", "G4", "A100", "H100")
 DEFAULT_REMOTE_PORT = 18080
 DEFAULT_LOCAL_PORT = 8080
 DEFAULT_BASE_GGUF_REPO = "Xylolabs/gemma-4-12B-GGUF"
+DEFAULT_PRL_LORA_URL = (
+    "https://github.com/Misaka16384/stylus/releases/download/v4.1.2/comet-3.7-L-12B-f16.gguf"
+)
+DEFAULT_PRB_LORA_URL = (
+    "https://github.com/Misaka16384/stylus/releases/download/v4.1.2/comet-3.6-B-12B-f16.gguf"
+)
 QUANT_GGUF_FILES: dict[str, str] = {
     "Q4_K_M": "gemma-4-12B-Q4_K_M.gguf",
     "IQ4_XS": "gemma-4-12B-IQ4_XS.gguf",
@@ -450,19 +459,13 @@ def start_colab_server(
     if gpu_up not in VALID_COLAB_GPUS:
         raise ValueError(f"Unsupported Colab GPU '{gpu}'. Expected one of: {', '.join(VALID_COLAB_GPUS)}.")
 
-    # Resolve local LoRA paths if URLs are not provided
+    # Resolve local LoRA paths; auto-fall back to Stylus v4.1.2 GitHub Release URLs when absent locally
     prl_local = prl_lora_path or Path(cfg.styles["prl"].lora_path)
     prb_local = prb_lora_path or Path(cfg.styles["prb_prx"].lora_path)
     if not prl_url and not prl_local.is_file():
-        raise FileNotFoundError(
-            f"PRL LoRA GGUF not found locally at {prl_local}. "
-            "Place it there or pass `--prl-lora <path>` / `--prl-url <url>`."
-        )
+        prl_url = DEFAULT_PRL_LORA_URL
     if not prb_url and not prb_local.is_file():
-        raise FileNotFoundError(
-            f"PRB/PRX LoRA GGUF not found locally at {prb_local}. "
-            "Place it there or pass `--prb-lora <path>` / `--prb-url <url>`."
-        )
+        prb_url = DEFAULT_PRB_LORA_URL
 
     # 1. Reuse existing session or create new GPU session
     created = False
@@ -539,13 +542,15 @@ def start_colab_server(
         "remote_port": remote_port,
         "local_port": local_port,
         "local_base_url": f"http://127.0.0.1:{local_port}",
+        "prl_lora_source": prl_url or str(prl_local),
+        "prb_lora_source": prb_url or str(prb_local),
         "tunnel_command": tunnel_cmd,
         "usage": (usage.stdout or "").strip(),
         "bootstrap_tail": "\n".join((boot.stdout or "").strip().splitlines()[-10:]),
         "next_steps": [
-            f"1. Start the private local SSH tunnel (keeps port {local_port} bound to 127.0.0.1): `asr colab-serve tunnel --session {session} --local-port {local_port}` (or run the printed `ssh` command).",
-            f"2. Draft normally with zero `styles.yaml` changes: `asr draft --style prl --input skeleton.txt` (or `--base-url http://127.0.0.1:{local_port}`).",
-            f"3. When finished drafting, STOP the Colab GPU immediately to save compute units: `asr colab-serve stop --session {session}`.",
+            f"1. Start the private local SSH tunnel (keeps port {local_port} bound to 127.0.0.1): `stylus colab-serve tunnel --session {session} --local-port {local_port}` (or run the printed `ssh` command).",
+            f"2. Draft normally with zero `styles.yaml` changes: `stylus draft --style prl --input skeleton.txt` (or `--base-url http://127.0.0.1:{local_port}`).",
+            f"3. When finished drafting, STOP the Colab GPU immediately to save compute units: `stylus colab-serve stop --session {session}`.",
         ],
     }
 
@@ -626,7 +631,7 @@ def status_colab_server(
     if remote_healthy and not local_ok:
         notes.append(
             f"Remote llama-server is healthy, but local tunnel http://127.0.0.1:{local_port} is not open yet. "
-            f"Run: `asr colab-serve tunnel --session {session} --local-port {local_port}`."
+            f"Run: `stylus colab-serve tunnel --session {session} --local-port {local_port}`."
         )
 
     return ColabServeStatus(

@@ -1,0 +1,15 @@
+{
+  "name": "stylus",
+  "version": "4.1.2",
+  "description": "Whole-manuscript LaTeX readability reviewer & Style-First PRL/PRB drafting engine for theoretical physics, powered by Comet-3.7-L-12B & Comet-3.6-B-12B.",
+  "mcpServers": {
+    "stylus": {
+      "command": "uvx",
+      "args": [
+        "--from",
+        "${extensionPath}[mcp]",
+        "stylus-mcp"
+      ]
+    }
+  }
+}

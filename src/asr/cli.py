@@ -1,4 +1,4 @@
-"""Deterministic CLI (`asr`) — core guardrail layer for humans and upstream Agents."""
+"""Stylus CLI (`stylus`, legacy alias `asr`) — deterministic LaTeX review, Style-First drafting, and audit layer."""
 
 from __future__ import annotations
 
@@ -14,6 +14,7 @@ import typer
 import yaml
 from pydantic import ValidationError
 
+from asr import __version__
 from asr.audit import audit_draft, check_skeleton_drift
 from asr.backend import SERVE_PRESETS, SERVE_SHELLS, format_llama_server_shell
 from asr.build_check import SUPPORTED_ENGINES, BuildCheckReport, check_latex_build
@@ -30,10 +31,16 @@ from asr.colab import (
     status_colab_server,
     stop_colab_server,
 )
-from asr.config import DEFAULT_CONFIG_PATH, AppConfig, StyleProfile, load_config
+from asr.config import AppConfig, StyleProfile, load_config, resolve_default_config_path
 from asr.corpus.aiize_io import export_aiize_pack, gate_aiized_jsonl
 from asr.corpus.arxiv_harvester import harvest_corpus
 from asr.env import detect_environment
+from asr.installer import (
+    VALID_AGENTS,
+    VALID_SCOPES,
+    format_install_report_human,
+    install_agent_integrations,
+)
 from asr.masker import mask_text, unmask_text
 from asr.mentor_lint import lint_physics_prose
 from asr.pdf_render import render_pdf_pages
@@ -51,16 +58,45 @@ from asr.rules import (
 from asr.scanner import scan_paper
 from asr.validator import validate_candidate
 
+PANEL_REVIEW = "Manuscript Review (Phase 1)"
+PANEL_DRAFT = "Style-First Drafting & Audit (Phase 2)"
+PANEL_SERVING = "Model Serving & Styles"
+PANEL_UTILS = "LaTeX & PhysAnchor Utilities"
+PANEL_CORPUS = "Corpus & Training Tools"
+
 app = typer.Typer(
     name="stylus",
     help=(
-        "Stylus (ASR v4.1) — Powered by Comet-12B (COndensed Matter Exposition Transformer): "
-        "Whole-manuscript A+B+C review (`scan-paper`, `render-pages`, `check-build`) + "
-        "Style-First Best-of-N drafting with `[[...]]` term locking + deterministic LaTeX guardrails & drift audit "
-        "(CLI: `stylus` / `asr`; optional PhysAnchor & `.asr-rules.yaml`)."
+        "Stylus — Deterministic whole-manuscript LaTeX readability reviewer and Style-First "
+        "drafting engine for theoretical physics, powered by Comet-3.7-L-12B (PRL) and "
+        "Comet-3.6-B-12B (PRB/PRX). Run Phase 1 A+B+C manuscript review (`scan-paper`, "
+        "`render-pages`, `check-build`) and Phase 2 Best-of-N drafting with `[[...]]` term "
+        "locking and cross-step drift audit (`check-skeleton`, `draft`, `audit`; legacy alias: `asr`)."
     ),
     no_args_is_help=True,
 )
+
+
+def _version_callback(value: bool) -> None:
+    if value:
+        typer.echo(f"Stylus {__version__} (Comet-3.7-L-12B / Comet-3.6-B-12B)")
+        raise typer.Exit(code=0)
+
+
+@app.callback()
+def _root_options(
+    version: Annotated[
+        bool,
+        typer.Option(
+            "--version",
+            "-V",
+            callback=_version_callback,
+            is_eager=True,
+            help="Show Stylus version and Comet model info, then exit.",
+        ),
+    ] = False,
+) -> None:
+    return
 
 
 def _normalize_newlines(text: str) -> str:
@@ -88,7 +124,7 @@ def _read_text(input_path: Optional[Path]) -> str:
 
 
 def _load_cfg(config_path: Optional[Path]) -> AppConfig:
-    path = config_path or DEFAULT_CONFIG_PATH
+    path = config_path or resolve_default_config_path()
     if not path.exists():
         typer.echo(f"Error: config file not found: {path}", err=True)
         raise typer.Exit(code=1)
@@ -159,183 +195,8 @@ def _load_optional_rules_and_context(
     return loaded_rules, loaded_ctx
 
 
-@app.command()
-def styles(
-    config_path: Annotated[Optional[Path], typer.Option("--config", "-c")] = None,
-    as_json: Annotated[bool, typer.Option("--json")] = False,
-) -> None:
-    """List configured journal/author style profiles."""
-    cfg = _load_cfg(config_path)
-    if as_json:
-        payload = {
-            name: {
-                "display_name": p.display_name,
-                "description": p.description,
-                "lora_id": p.lora_id,
-                "lora_path": p.lora_path,
-                "default_n": p.sampling.n,
-            }
-            for name, p in cfg.styles.items()
-        }
-        typer.echo(json.dumps(payload, indent=2, ensure_ascii=False))
-        return
-    for name, p in cfg.styles.items():
-        typer.echo(f"{name:10s}  [lora_id={p.lora_id}]  {p.display_name} — {p.description}")
-
-
-@app.command("serve-cmd")
-def serve_cmd(
-    config_path: Annotated[Optional[Path], typer.Option("--config", "-c", help="Path to styles.yaml config")] = None,
-    preset: Annotated[
-        str,
-        typer.Option(
-            "--preset",
-            "-p",
-            help="Hardware preset: default|8gb|12gb|apple-16gb|cpu",
-        ),
-    ] = "default",
-    shell: Annotated[
-        str,
-        typer.Option(
-            "--shell",
-            help="Shell syntax for quoting & line continuation: auto|posix|powershell",
-        ),
-    ] = "auto",
-    model_path: Annotated[
-        Optional[str],
-        typer.Option("--model", "-m", help="Optional base GGUF path override"),
-    ] = None,
-) -> None:
-    """Print the best-practice `llama-server` multi-LoRA launch command."""
-    if preset not in SERVE_PRESETS:
-        valid = ", ".join(SERVE_PRESETS.keys())
-        typer.echo(f"Error: invalid --preset '{preset}'. Expected one of: {valid}.", err=True)
-        raise typer.Exit(code=2)
-    if shell not in SERVE_SHELLS:
-        valid = ", ".join(SERVE_SHELLS)
-        typer.echo(f"Error: invalid --shell '{shell}'. Expected one of: {valid}.", err=True)
-        raise typer.Exit(code=2)
-    cfg = _load_cfg(config_path)
-    typer.echo(format_llama_server_shell(cfg, preset=preset, shell=shell, model_path=model_path))
-
-
-@app.command("from-physanchor")
-def from_physanchor_cmd(
-    toml_path: Annotated[Path, typer.Argument(help="Path to physanchor.toml ledger")],
-    nodes: Annotated[Optional[str], typer.Option("--nodes", "-n", help="Comma-separated PhysAnchor node IDs (default: core claims)")] = None,
-    role: Annotated[str, typer.Option("--role", "-r", help="Paragraph role: abstract|intro|setup|derivation|result|discussion")] = "derivation",
-    transition: Annotated[str, typer.Option("--transition", "-t", help="Optional 1-line transition link from previous paragraph")] = "",
-    closure: Annotated[bool, typer.Option("--closure/--no-closure", help="Include deductive dependency closure")] = True,
-    eval_json: Annotated[Optional[Path], typer.Option("--eval-json", "-e", help="Authoritative JSON from `physanchor frontier --json` or `physanchor report --json`")] = None,
-    allow_refuted: Annotated[bool, typer.Option("--allow-refuted", help="Permit exporting refuted nodes with explicit DO-NOT-DRAFT caveat")] = False,
-    list_nodes: Annotated[bool, typer.Option("--list-nodes", help="List available node IDs in physanchor.toml and exit")] = False,
-    as_json: Annotated[bool, typer.Option("--json", help="Emit JSON metadata + skeleton instead of plain skeleton text")] = False,
-) -> None:
-    """Deterministically project a PhysAnchor (`physanchor.toml`) subgraph into Paragraph Skeleton IR."""
-    if not toml_path.exists():
-        typer.echo(f"Error: physanchor manifest not found: {toml_path}", err=True)
-        raise typer.Exit(code=1)
-    if eval_json is not None and not eval_json.exists():
-        typer.echo(f"Error: eval JSON file not found: {eval_json}", err=True)
-        raise typer.Exit(code=1)
-    if list_nodes:
-        try:
-            items = list_physanchor_nodes(toml_path)
-        except (OSError, ValueError, KeyError) as exc:
-            typer.echo(f"Error: failed to read physanchor manifest ({toml_path}): {exc}", err=True)
-            raise typer.Exit(code=1)
-        if as_json:
-            typer.echo(json.dumps(items, indent=2, ensure_ascii=False))
-        else:
-            for it in items:
-                lbl = f" [{it['label']}]" if it["label"] else ""
-                typer.echo(f"{it['id']:16s} ({it['type']:10s}){lbl}  {it['preview']}")
-        return
-
-    node_list = [x.strip() for x in nodes.split(",") if x.strip()] if nodes else None
-    try:
-        res = export_physanchor_skeleton(
-            toml_path,
-            node_ids=node_list,
-            include_closure=closure,
-            role=role,
-            transition=transition,
-            eval_json=eval_json,
-            allow_refuted=allow_refuted,
-        )
-    except RefutedNodeError as exc:
-        typer.echo(f"ERROR: {exc}", err=True)
-        raise typer.Exit(code=4)
-    except (FileNotFoundError, OSError, ValueError, KeyError) as exc:
-        typer.echo(f"Error: failed to export physanchor skeleton: {exc}", err=True)
-        raise typer.Exit(code=1)
-    if as_json:
-        typer.echo(json.dumps(res.__dict__, indent=2, ensure_ascii=False))
-    else:
-        typer.echo(res.skeleton_text)
-
-
-@app.command()
-def mask(
-    input_file: Annotated[Optional[Path], typer.Argument(help="Input skeleton or .tex/Markdown file (omit or '-' for stdin)")] = None,
-    mask_numbers: Annotated[bool, typer.Option("--mask-numbers/--no-mask-numbers")] = True,
-    preserve_comments: Annotated[bool, typer.Option("--preserve-comments/--strip-comments")] = True,
-) -> None:
-    """Mask LaTeX math, citations, references, macros, and numbers into deterministic placeholders."""
-    text = _read_text(input_file)
-    res = mask_text(text, mask_numbers=mask_numbers, preserve_comments=preserve_comments)
-    typer.echo(
-        json.dumps(
-            {
-                "masked": res.masked,
-                "mapping": res.mapping,
-                "counts": res.counts,
-                "total_placeholders": res.total_placeholders,
-            },
-            indent=2,
-            ensure_ascii=False,
-        )
-    )
-
-
-@app.command()
-def unmask(
-    payload_file: Annotated[Optional[Path], typer.Argument(help="JSON file with 'masked' and 'mapping' (or stdin)")] = None,
-    strict: Annotated[bool, typer.Option("--strict/--no-strict")] = True,
-) -> None:
-    """Losslessly restore placeholders back to LaTeX/Markdown from a mask JSON payload."""
-    raw = _read_text(payload_file)
-    try:
-        data = json.loads(raw)
-        restored = unmask_text(data["masked"], data["mapping"], strict=strict)
-    except (json.JSONDecodeError, KeyError, TypeError, ValueError) as exc:
-        typer.echo(f"Unmask failed: {exc}", err=True)
-        raise typer.Exit(code=1)
-    typer.echo(restored, nl=False)
-
-
-@app.command()
-def validate(
-    source_masked: Annotated[Path, typer.Option("--source", "-s", help="Path to masked skeleton/source text")],
-    candidate_masked: Annotated[Path, typer.Option("--candidate", "-t", help="Path to masked candidate paragraph")],
-    style: Annotated[str, typer.Option("--style")] = "prl",
-    config_path: Annotated[Optional[Path], typer.Option("--config", "-c")] = None,
-) -> None:
-    """Run deterministic hard-gate validation + epistemic redline checks."""
-    cfg = _load_cfg(config_path)
-    profile = _resolve_style(cfg, style)
-    report = validate_candidate(
-        _read_text(source_masked),
-        _read_text(candidate_masked),
-        config=profile.validation,
-    )
-    typer.echo(json.dumps(report.__dict__, indent=2, ensure_ascii=False))
-    if not report.passed:
-        raise typer.Exit(code=2)
-
-
 def _format_draft_human(result: DraftResponse, context_lint: dict | None = None) -> str:
-    """Format a `DraftResponse` for human inspection (`asr draft --no-json`)."""
+    """Format a `DraftResponse` for human inspection (`stylus draft --no-json`)."""
     lines: list[str] = []
     mix_str = (
         ", ".join(f"{sname}:{cnt}" for sname, cnt in result.mix_plan)
@@ -406,6 +267,71 @@ def _format_draft_human(result: DraftResponse, context_lint: dict | None = None)
     return "\n".join(lines)
 
 
+def _format_build_check_human(report: BuildCheckReport) -> str:
+    """Format a `BuildCheckReport` for human inspection (`stylus check-build --no-json`)."""
+    lines: list[str] = []
+    lines.append(
+        f"status: {report.status} | engine: {report.engine} | compiled_ok: {report.compiled_ok}"
+    )
+    lines.append(f"tex: {report.tex_path}")
+    lines.append(f"log: {report.log_path or 'missing'}")
+
+    if report.page_count is not None and report.page_limit is not None:
+        limit_flag = " (EXCEEDED)" if report.page_limit_exceeded else " (within limit)"
+        lines.append(f"pages: {report.page_count}/{report.page_limit}{limit_flag}")
+    elif report.page_count is not None:
+        lines.append(f"pages: {report.page_count}")
+    elif report.page_limit is not None:
+        lines.append(f"pages: unknown (limit={report.page_limit})")
+
+    if report.errors:
+        lines.append(f"errors ({len(report.errors)}):")
+        for err in report.errors:
+            lines.append(f"  - {err}")
+    else:
+        lines.append("errors: none")
+
+    if report.undefined_refs:
+        lines.append(
+            f"undefined_refs ({len(report.undefined_refs)}): {', '.join(report.undefined_refs)}"
+        )
+    if report.undefined_citations:
+        lines.append(
+            f"undefined_citations ({len(report.undefined_citations)}): "
+            f"{', '.join(report.undefined_citations)}"
+        )
+    if report.multiply_defined_labels:
+        lines.append(
+            f"multiply_defined_labels ({len(report.multiply_defined_labels)}): "
+            f"{', '.join(report.multiply_defined_labels)}"
+        )
+    if report.overfull_hboxes:
+        lines.append(
+            f"overfull_hboxes (>= {report.overfull_threshold_pt:g}pt, "
+            f"{len(report.overfull_hboxes)}):"
+        )
+        for box in report.overfull_hboxes:
+            loc_parts: list[str] = []
+            if box.page is not None:
+                loc_parts.append(f"p.{box.page}")
+            if box.line_start is not None:
+                if box.line_end is not None and box.line_end != box.line_start:
+                    loc_parts.append(f"L{box.line_start}-{box.line_end}")
+                else:
+                    loc_parts.append(f"L{box.line_start}")
+            loc = f" ({', '.join(loc_parts)})" if loc_parts else ""
+            excerpt = f" | {box.excerpt}" if box.excerpt else ""
+            lines.append(f"  - {box.pt:g}pt{loc}{excerpt}")
+    if report.underfull_hbox_count or report.warning_count:
+        lines.append(
+            f"warnings: {report.warning_count} | underfull_hboxes: {report.underfull_hbox_count}"
+        )
+    if report.suggested_render_pages:
+        pages_str = ",".join(str(p) for p in report.suggested_render_pages)
+        lines.append(f"suggested_render_pages: {pages_str}")
+    return "\n".join(lines)
+
+
 def _run_draft(
     style: str,
     input_file: Optional[Path],
@@ -470,7 +396,7 @@ def _run_draft(
     except httpx.ConnectError:
         typer.echo(
             f"Error: could not connect to inference server at {cfg.serving.base_url}.\n"
-            "Start llama-server first (run `asr serve-cmd` to print the launch command) "
+            "Start llama-server first (run `stylus serve-cmd` or legacy `asr serve-cmd` to print the launch command) "
             "or pass `--base-url http://<host>:<port>`.",
             err=True,
         )
@@ -520,255 +446,36 @@ def _run_draft(
         raise typer.Exit(code=3)
 
 
-@app.command()
-def draft(
-    style: Annotated[str, typer.Option("--style", "-s", help="Target journal style profile (e.g. prl, prb_prx)")] = "prl",
-    input_file: Annotated[Optional[Path], typer.Option("--input", "-i", help="Input Paragraph Skeleton IR file (default: stdin)")] = None,
-    n: Annotated[Optional[int], typer.Option("--n", "-n", help="Best-of-N candidate count")] = None,
-    seed: Annotated[int, typer.Option("--seed")] = 42,
-    base_url: Annotated[Optional[str], typer.Option("--base-url", help="Override serving endpoint URL")] = None,
-    backend_type: Annotated[Optional[str], typer.Option("--backend", help="Override backend: llama_server | openai_compat | hf_space")] = None,
-    mask_numbers: Annotated[bool, typer.Option("--mask-numbers/--no-mask-numbers")] = True,
-    selection_mode: Annotated[
-        str,
-        typer.Option(
-            "--selection-mode",
-            help="Candidate ranking/filtering mode: style_first (default) | clean_first",
-        ),
-    ] = "style_first",
-    mix: Annotated[
-        Optional[str],
-        typer.Option(
-            "--mix",
-            help="Optional multi-adapter mix spec, e.g. 'prb_prx:2,prl:2' or 'prb_prx,prl'",
-        ),
-    ] = None,
-    locked_terms: Annotated[
-        Optional[list[str]],
-        typer.Option(
-            "--locked-term",
-            help="Terminology that must be preserved verbatim (repeatable)",
-        ),
-    ] = None,
-    top_k: Annotated[
-        Optional[int],
-        typer.Option(
-            "--top-k",
-            help="Optional maximum number of ranked candidates to return",
-        ),
-    ] = None,
-    context_path: Annotated[Optional[Path], typer.Option("--context", help="Optional paper_context.json from `asr scan-paper --export-context` (advisory lint only)")] = None,
-    rules_path: Annotated[Optional[Path], typer.Option("--rules", help="Optional `.asr-rules.yaml` project rulebook (advisory lint only)")] = None,
-    config_path: Annotated[Optional[Path], typer.Option("--config", "-c")] = None,
-    as_json: Annotated[
-        bool,
-        typer.Option("--json/--no-json", help="Emit JSON report (default) or concise human-readable summary"),
-    ] = True,
-) -> None:
-    """Draft one journal-style LaTeX paragraph from a Paragraph Skeleton IR (Mask -> Best-of-N -> Gate -> Unmask)."""
-    _run_draft(
-        style,
-        input_file,
-        n,
-        seed,
-        base_url,
-        backend_type,
-        mask_numbers,
-        config_path,
-        context_path=context_path,
-        rules_path=rules_path,
-        selection_mode=selection_mode,
-        mix=mix,
-        locked_terms=locked_terms,
-        top_k=top_k,
-        as_json=as_json,
-    )
+# ---------------------------------------------------------------------------
+# Panel 1: Manuscript Review (Phase 1)
+# ---------------------------------------------------------------------------
 
 
-@app.command()
-def rewrite(
-    style: Annotated[str, typer.Option("--style", "-s", help="Target journal style profile (e.g. prl, prb_prx)")] = "prl",
-    input_file: Annotated[Optional[Path], typer.Option("--input", "-i", help="Input skeleton file (default: stdin)")] = None,
-    n: Annotated[Optional[int], typer.Option("--n", "-n", help="Best-of-N candidate count")] = None,
-    seed: Annotated[int, typer.Option("--seed")] = 42,
-    base_url: Annotated[Optional[str], typer.Option("--base-url", help="Override serving endpoint URL")] = None,
-    backend_type: Annotated[Optional[str], typer.Option("--backend", help="Override backend: llama_server | openai_compat | hf_space")] = None,
-    mask_numbers: Annotated[bool, typer.Option("--mask-numbers/--no-mask-numbers")] = True,
-    selection_mode: Annotated[
-        str,
-        typer.Option(
-            "--selection-mode",
-            help="Candidate ranking/filtering mode: style_first (default) | clean_first",
-        ),
-    ] = "style_first",
-    mix: Annotated[
-        Optional[str],
-        typer.Option(
-            "--mix",
-            help="Optional multi-adapter mix spec, e.g. 'prb_prx:2,prl:2' or 'prb_prx,prl'",
-        ),
-    ] = None,
-    locked_terms: Annotated[
-        Optional[list[str]],
-        typer.Option(
-            "--locked-term",
-            help="Terminology that must be preserved verbatim (repeatable)",
-        ),
-    ] = None,
-    top_k: Annotated[
-        Optional[int],
-        typer.Option(
-            "--top-k",
-            help="Optional maximum number of ranked candidates to return",
-        ),
-    ] = None,
-    context_path: Annotated[Optional[Path], typer.Option("--context", help="Optional paper_context.json from `asr scan-paper --export-context`")] = None,
-    rules_path: Annotated[Optional[Path], typer.Option("--rules", help="Optional `.asr-rules.yaml` project rulebook")] = None,
-    config_path: Annotated[Optional[Path], typer.Option("--config", "-c")] = None,
-    as_json: Annotated[
-        bool,
-        typer.Option("--json/--no-json", help="Emit JSON report (default) or concise human-readable summary"),
-    ] = True,
-) -> None:
-    """Alias for `asr draft` (retained for backward compatibility)."""
-    _run_draft(
-        style,
-        input_file,
-        n,
-        seed,
-        base_url,
-        backend_type,
-        mask_numbers,
-        config_path,
-        context_path=context_path,
-        rules_path=rules_path,
-        selection_mode=selection_mode,
-        mix=mix,
-        locked_terms=locked_terms,
-        top_k=top_k,
-        as_json=as_json,
-    )
-
-
-@app.command("export-aiize")
-def export_aiize_cmd(
-    human_jsonl: Annotated[Path, typer.Argument(help="Clean masked human paragraphs JSONL")],
-    out_dir: Annotated[Path, typer.Argument(help="Output directory for 01_to_aiize handoff pack")],
-) -> None:
-    """Package masked human paragraphs + v3 lossless skeleton extraction templates for Drive handoff."""
-    if not human_jsonl.exists():
-        typer.echo(f"Error: file not found: {human_jsonl}", err=True)
-        raise typer.Exit(code=1)
-    if human_jsonl.is_dir():
-        typer.echo(f"Error: expected a JSONL file but got a directory: {human_jsonl}", err=True)
-        raise typer.Exit(code=1)
-    try:
-        summary = export_aiize_pack(human_jsonl, out_dir)
-    except (FileNotFoundError, OSError, json.JSONDecodeError, ValueError) as exc:
-        typer.echo(f"Error: export-aiize failed: {exc}", err=True)
-        raise typer.Exit(code=1)
-    typer.echo(json.dumps(summary, indent=2, ensure_ascii=False))
-
-
-@app.command("gate-aiized")
-def gate_aiized_cmd(
-    aiized_jsonl: Annotated[Path, typer.Argument(help="Extracted skeleton pairs JSONL from 02_aiized_raw")],
-    out_dir: Annotated[Path, typer.Argument(help="Output directory for gated SFT-ready JSONL")],
-    config_path: Annotated[Optional[Path], typer.Option("--config", "-c")] = None,
-) -> None:
-    """Run Phase 2 admission gate on `(skeleton_masked, human_masked)` pairs and emit SFT JSONL."""
-    if not aiized_jsonl.exists():
-        typer.echo(f"Error: file not found: {aiized_jsonl}", err=True)
-        raise typer.Exit(code=1)
-    if aiized_jsonl.is_dir():
-        typer.echo(f"Error: expected a JSONL file but got a directory: {aiized_jsonl}", err=True)
-        raise typer.Exit(code=1)
-    cfg = _load_cfg(config_path)
-    try:
-        summary = gate_aiized_jsonl(aiized_jsonl, out_dir, cfg)
-    except (FileNotFoundError, OSError, json.JSONDecodeError, ValueError) as exc:
-        typer.echo(f"Error: gate-aiized failed: {exc}", err=True)
-        raise typer.Exit(code=1)
-    typer.echo(json.dumps(summary, indent=2, ensure_ascii=False))
-
-
-@app.command("harvest")
-def harvest_cmd(
-    recipe_path: Annotated[
-        Path,
-        typer.Option("--recipe", "-r", help="Path to corpus_recipe.yaml"),
-    ] = Path("configs/corpus_recipe.yaml"),
-    work_dir: Annotated[
-        Path,
-        typer.Option("--work-dir", "-w", help="Project root directory containing data/"),
-    ] = Path("."),
-    seed: Annotated[int, typer.Option("--seed")] = 42,
-) -> None:
-    """Harvest clean published PRL & PRB/PRX .tex paragraphs from arXiv + group pool and export 01_to_aiize."""
-    if not recipe_path.exists():
-        typer.echo(f"Error: recipe file not found: {recipe_path}", err=True)
-        raise typer.Exit(code=1)
-    if recipe_path.is_dir():
-        typer.echo(f"Error: expected a recipe file but got a directory: {recipe_path}", err=True)
-        raise typer.Exit(code=1)
-    try:
-        stats = harvest_corpus(recipe_path, work_dir, seed=seed)
-    except (FileNotFoundError, OSError, yaml.YAMLError, ValueError) as exc:
-        typer.echo(f"Error: harvest failed: {exc}", err=True)
-        raise typer.Exit(code=1)
-    typer.echo(json.dumps(stats, indent=2, ensure_ascii=False))
-
-
-@app.command("lint")
-def lint_cmd(
-    input_file: Annotated[Optional[Path], typer.Argument(help="Input LaTeX or prose file (omit or '-' for stdin)")] = None,
-    masked: Annotated[bool, typer.Option("--masked", help="Treat input as already placeholder-masked")] = False,
-    known_acronyms: Annotated[Optional[str], typer.Option("--known-acronyms", help="Comma-separated acronyms already defined earlier in main text")] = None,
-    context_path: Annotated[Optional[Path], typer.Option("--context", help="Optional paper_context.json from `asr scan-paper --export-context`")] = None,
-    rules_path: Annotated[Optional[Path], typer.Option("--rules", help="Optional `.asr-rules.yaml` project rulebook")] = None,
-) -> None:
-    """Run purely advisory universal readability lints + optional `.asr-rules.yaml` checks."""
-    text = _read_text(input_file)
-    known = {x.strip() for x in known_acronyms.split(",") if x.strip()} if known_acronyms else None
-    loaded_rules, loaded_ctx = _load_optional_rules_and_context(
-        rules_path,
-        context_path,
-        auto_discover_from=input_file,
-    )
-    eff_rules, eff_acronyms, _ = merge_rules_and_context(
-        rules=loaded_rules,
-        context=loaded_ctx,
-        extra_known_acronyms=known,
-    )
-    rep = lint_physics_prose(
-        text,
-        is_raw_latex=(not masked),
-        known_acronyms=eff_acronyms or None,
-        rules=eff_rules,
-    )
-    typer.echo(json.dumps(rep.to_dict(), indent=2, ensure_ascii=False))
-
-
-@app.command("detect-env")
+@app.command("detect-env", rich_help_panel=PANEL_REVIEW)
 def detect_env_cmd(
     workspace: Annotated[
         Path,
-        typer.Argument(help="Workspace directory to inspect for optional physanchor.toml / .asr-rules.yaml (default: '.')"),
+        typer.Argument(
+            help="Workspace directory to inspect for optional physanchor.toml and .asr-rules.yaml (default: '.')."
+        ),
     ] = Path("."),
     config_path: Annotated[
         Optional[Path],
-        typer.Option("--config", "-c", help="Path to styles.yaml config"),
+        typer.Option("--config", "-c", help="Path to styles.yaml config."),
     ] = None,
     check_server: Annotated[
         bool,
-        typer.Option("--check-server/--no-check-server", help="Probe configured inference server health/adapters"),
+        typer.Option(
+            "--check-server/--no-check-server",
+            help="Probe configured inference server health and loaded Comet LoRA adapters.",
+        ),
     ] = True,
     as_json: Annotated[
         bool,
-        typer.Option("--json/--no-json", help="Emit JSON report (default) or concise human-readable summary"),
+        typer.Option("--json/--no-json", help="Emit JSON report (default) or concise human-readable summary."),
     ] = True,
 ) -> None:
-    """Detect workspace mode (draft_only | physanchor_static | physanchor_full), rules, PDF renderer, and server status."""
+    """Detect workspace mode (`draft_only` | `physanchor_static` | `physanchor_full`), `.asr-rules.yaml`, PDF renderer, and Comet server status."""
     if not workspace.exists():
         typer.echo(f"Error: workspace path not found: {workspace}", err=True)
         raise typer.Exit(code=1)
@@ -829,34 +536,273 @@ def detect_env_cmd(
             typer.echo(f"  - {note}")
 
 
-@app.command("check-skeleton")
-def check_skeleton_cmd(
-    original: Annotated[
-        Path,
-        typer.Option("--original", "-o", help="Path to original draft paragraph (raw LaTeX or masked)"),
-    ],
-    skeleton: Annotated[
-        Path,
-        typer.Option("--skeleton", "-s", help="Path to extracted Skeleton IR or plain bullet notes"),
-    ],
-    variant: Annotated[
-        str,
-        typer.Option("--variant", "-v", help="Skeleton variant: auto|physanchor_ir|plain_bullets"),
-    ] = "auto",
-    mask_numbers: Annotated[
-        bool,
-        typer.Option("--mask-numbers/--no-mask-numbers", help="Enforce numeric/unit conservation"),
-    ] = True,
-    context_path: Annotated[
+@app.command("scan-paper", rich_help_panel=PANEL_REVIEW)
+def scan_paper_cmd(
+    main_tex: Annotated[Path, typer.Argument(help="Path to main LaTeX manuscript (e.g. main.tex).")],
+    sm_tex: Annotated[
         Optional[Path],
-        typer.Option("--context", help="Optional paper_context.json from `asr scan-paper --export-context`"),
+        typer.Option("--sm", help="Optional path to Supplemental Material LaTeX file."),
     ] = None,
     rules_path: Annotated[
         Optional[Path],
-        typer.Option("--rules", help="Optional `.asr-rules.yaml` project rulebook"),
+        typer.Option("--rules", help="Optional .asr-rules.yaml project rulebook (auto-discovered upward if omitted)."),
+    ] = None,
+    export_context: Annotated[
+        Optional[Path],
+        typer.Option("--export-context", help="Export cross-paragraph paper_context.json for `stylus audit`/`draft`/`lint`."),
+    ] = None,
+    as_json: Annotated[
+        bool,
+        typer.Option("--json/--no-json", help="Emit JSON report (default) or concise executive summary."),
+    ] = True,
+) -> None:
+    """Run a deterministic whole-manuscript X-ray across Layers A (symbols/acronyms/jargon), B (structure/SM), and C (figures/captions/visual readiness)."""
+    if not main_tex.exists() or main_tex.is_dir():
+        typer.echo(f"Error: main LaTeX file not found: {main_tex}", err=True)
+        raise typer.Exit(code=1)
+    if sm_tex is not None and (not sm_tex.exists() or sm_tex.is_dir()):
+        typer.echo(f"Error: Supplemental Material file not found: {sm_tex}", err=True)
+        raise typer.Exit(code=1)
+    if rules_path is not None and (not rules_path.exists() or rules_path.is_dir()):
+        typer.echo(f"Error: project rules file not found: {rules_path}", err=True)
+        raise typer.Exit(code=1)
+
+    try:
+        report, effective_rules = scan_paper(main_tex, sm_tex=sm_tex, rules_path=rules_path)
+    except (FileNotFoundError, OSError, yaml.YAMLError, ValueError) as exc:
+        typer.echo(f"Error: scan-paper failed: {exc}", err=True)
+        raise typer.Exit(code=1)
+
+    exported_path: str | None = None
+    if export_context is not None:
+        try:
+            ctx = report.build_paper_context(effective_rules)
+            saved = save_paper_context(ctx, export_context)
+            exported_path = str(saved.resolve())
+        except OSError as exc:
+            typer.echo(f"Error: failed to export paper context ({export_context}): {exc}", err=True)
+            raise typer.Exit(code=1)
+
+    if as_json:
+        payload = report.to_dict()
+        if exported_path is not None:
+            payload["exported_context_path"] = exported_path
+        typer.echo(json.dumps(payload, indent=2, ensure_ascii=False))
+        return
+
+    typer.echo(f"paper: {report.main_tex}")
+    if report.sm_tex:
+        typer.echo(f"supplement: {report.sm_tex}")
+    typer.echo(f"rules: {report.rules_path or 'universal defaults only'}")
+    typer.echo(f"files scanned: {len(report.files_scanned)} (missing includes: {len(report.missing_includes)})")
+    if report.total_word_counts:
+        wc_str = ", ".join(f"{k}={v}" for k, v in sorted(report.total_word_counts.items()))
+        typer.echo(f"word counts: {wc_str}")
+
+    typer.echo(
+        f"Layer A — symbols: {len(report.suspect_undefined_symbols)} suspect / {len(report.defined_symbols)} defined | "
+        f"acronyms: {len(report.acronym_issues)} issue(s) | jargon/rules: {len(report.jargon_findings)} finding(s)"
+    )
+    for sym in report.suspect_undefined_symbols[:8]:
+        typer.echo(
+            f"  [SYM] {sym.symbol} ({sym.suspect_reason}) "
+            f"first={sym.first_main or sym.first_abstract} count={sym.occurrences_main}"
+        )
+    for acr in report.acronym_issues[:8]:
+        typer.echo(f"  [ACR] {acr.acronym} ({acr.issue}) first_main={acr.first_main} abs_exp={acr.expanded_in_abstract}")
+    for jf in report.jargon_findings[:10]:
+        locs = ", ".join(jf.locations[:3])
+        typer.echo(f"  [JARGON:{jf.category}] '{jf.term}' x{jf.count} ({locs})")
+
+    ss = report.structure_summary
+    typer.echo(
+        f"Layer B — main sections: {ss.get('main_section_count', 0)}, "
+        f"SM/appendix headings: {ss.get('sm_and_appendix_heading_count', 0)} (depth {ss.get('sm_max_nesting_depth', 0)}), "
+        f"words before 1st theorem: {ss.get('words_before_first_theorem')}"
+    )
+    for al in report.structure_alerts:
+        typer.echo(f"  [STRUCT] {al}")
+
+    vr = report.visual_review_readiness
+    typer.echo(
+        f"Layer C — figures: {len(report.figures)}, compiled PDFs: {len(vr.get('compiled_pdfs', []))}, "
+        f"pdf renderer: {vr.get('pdf_renderer_backend') or 'none'}"
+    )
+    for fig in report.figures[:8]:
+        if fig.caption_issues:
+            typer.echo(f"  [FIG {fig.label or fig.line_no}] {'; '.join(fig.caption_issues)}")
+    if exported_path:
+        typer.echo(f"exported context: {exported_path}")
+
+
+@app.command("render-pages", rich_help_panel=PANEL_REVIEW)
+def render_pages_cmd(
+    pdf_path: Annotated[Path, typer.Argument(help="Path to compiled manuscript PDF.")],
+    out_dir: Annotated[Path, typer.Option("--out", "-o", help="Output directory for rendered PNG pages.")],
+    pages: Annotated[
+        Optional[str],
+        typer.Option("--pages", "-p", help="1-indexed page selection, e.g. '1-4,7' (default: all up to --max-pages)."),
+    ] = None,
+    dpi: Annotated[int, typer.Option("--dpi", help="Render resolution in DPI (72-400).")] = 150,
+    max_pages: Annotated[int, typer.Option("--max-pages", help="Maximum number of pages to render.")] = 20,
+    as_json: Annotated[
+        bool,
+        typer.Option("--json/--no-json", help="Emit JSON report (default) or concise summary."),
+    ] = True,
+) -> None:
+    """Render compiled PDF pages to PNGs for multimodal layout, typesetting, and figure readability review."""
+    if not pdf_path.exists() or pdf_path.is_dir():
+        typer.echo(f"Error: PDF file not found: {pdf_path}", err=True)
+        raise typer.Exit(code=1)
+    try:
+        res = render_pdf_pages(pdf_path, out_dir, pages=pages, dpi=dpi, max_pages=max_pages)
+    except ValueError as exc:
+        typer.echo(f"Error: {exc}", err=True)
+        raise typer.Exit(code=2)
+    except (FileNotFoundError, RuntimeError, OSError) as exc:
+        typer.echo(f"Error: {exc}", err=True)
+        raise typer.Exit(code=1)
+
+    if as_json:
+        typer.echo(json.dumps(res.to_dict(), indent=2, ensure_ascii=False))
+        return
+    typer.echo(
+        f"rendered {len(res.pages_rendered)} page(s) via {res.backend} ({res.dpi} DPI) -> {res.out_dir}"
+    )
+    for img in res.image_paths:
+        typer.echo(f"  - {img}")
+    for note in res.notes:
+        typer.echo(f"note: {note}")
+
+
+@app.command("check-build", rich_help_panel=PANEL_REVIEW)
+def check_build_cmd(
+    tex_path: Annotated[
+        Path,
+        typer.Argument(help="Path to main LaTeX manuscript file (e.g. main.tex)."),
+    ],
+    run_build: Annotated[
+        bool,
+        typer.Option(
+            "--run-build/--log-only",
+            help="Compile via local TeX engine first, or inspect existing .log only (default: --log-only).",
+        ),
+    ] = False,
+    engine: Annotated[
+        str,
+        typer.Option(
+            "--engine",
+            help="LaTeX engine when --run-build is set: auto | latexmk | pdflatex | xelatex | lualatex.",
+        ),
+    ] = "auto",
+    overfull_pt: Annotated[
+        float,
+        typer.Option(
+            "--overfull-pt",
+            help="Minimum Overfull \\hbox protrusion (in pt) to flag.",
+        ),
+    ] = 5.0,
+    page_limit: Annotated[
+        Optional[int],
+        typer.Option(
+            "--page-limit",
+            help="Optional maximum page count (e.g. 4 for PRL) to enforce.",
+        ),
+    ] = None,
+    timeout: Annotated[
+        int,
+        typer.Option(
+            "--timeout",
+            help="Maximum compilation timeout in seconds when --run-build is set.",
+        ),
+    ] = 120,
+    as_json: Annotated[
+        bool,
+        typer.Option(
+            "--json/--no-json",
+            help="Emit JSON report (default) or concise human-readable summary.",
+        ),
+    ] = True,
+) -> None:
+    """Inspect a LaTeX `.log` (or compile via `--run-build`) for build errors, undefined refs/citations, overfull hboxes, and page-limit regressions."""
+    if engine.strip().lower() not in {"auto", *SUPPORTED_ENGINES}:
+        valid = ", ".join(("auto", *SUPPORTED_ENGINES))
+        typer.echo(f"Error: invalid --engine '{engine}'. Expected one of: {valid}.", err=True)
+        raise typer.Exit(code=2)
+    if overfull_pt < 0:
+        typer.echo(f"Error: --overfull-pt must be >= 0, got {overfull_pt}.", err=True)
+        raise typer.Exit(code=2)
+    if page_limit is not None and page_limit < 1:
+        typer.echo(f"Error: --page-limit must be >= 1, got {page_limit}.", err=True)
+        raise typer.Exit(code=2)
+    if timeout < 1:
+        typer.echo(f"Error: --timeout must be >= 1, got {timeout}.", err=True)
+        raise typer.Exit(code=2)
+    if tex_path.is_dir():
+        typer.echo(f"Error: expected a LaTeX file but got a directory: {tex_path}", err=True)
+        raise typer.Exit(code=1)
+    if run_build and not tex_path.is_file():
+        typer.echo(f"Error: LaTeX file not found: {tex_path}", err=True)
+        raise typer.Exit(code=1)
+
+    try:
+        report = check_latex_build(
+            tex_path,
+            run_build=run_build,
+            engine=engine,
+            overfull_threshold_pt=overfull_pt,
+            page_limit=page_limit,
+            timeout_seconds=timeout,
+        )
+    except ValueError as exc:
+        typer.echo(f"Error: {exc}", err=True)
+        raise typer.Exit(code=2)
+    except (FileNotFoundError, OSError, RuntimeError) as exc:
+        typer.echo(f"Error: check-build failed: {exc}", err=True)
+        raise typer.Exit(code=1)
+
+    if as_json:
+        typer.echo(json.dumps(report.to_dict(), indent=2, ensure_ascii=False))
+    else:
+        typer.echo(_format_build_check_human(report))
+
+    if report.status in {"failed", "log_missing", "engine_missing"}:
+        raise typer.Exit(code=1)
+
+
+# ---------------------------------------------------------------------------
+# Panel 2: Style-First Drafting & Audit (Phase 2)
+# ---------------------------------------------------------------------------
+
+
+@app.command("check-skeleton", rich_help_panel=PANEL_DRAFT)
+def check_skeleton_cmd(
+    original: Annotated[
+        Path,
+        typer.Option("--original", "-o", help="Path to original draft paragraph (raw LaTeX or masked)."),
+    ],
+    skeleton: Annotated[
+        Path,
+        typer.Option("--skeleton", "-s", help="Path to extracted Paragraph Skeleton IR or plain bullet notes."),
+    ],
+    variant: Annotated[
+        str,
+        typer.Option("--variant", "-v", help="Skeleton variant: auto | physanchor_ir | plain_bullets."),
+    ] = "auto",
+    mask_numbers: Annotated[
+        bool,
+        typer.Option("--mask-numbers/--no-mask-numbers", help="Enforce numeric and unit entity conservation."),
+    ] = True,
+    context_path: Annotated[
+        Optional[Path],
+        typer.Option("--context", help="Optional paper_context.json from `stylus scan-paper --export-context`."),
+    ] = None,
+    rules_path: Annotated[
+        Optional[Path],
+        typer.Option("--rules", help="Optional .asr-rules.yaml project rulebook."),
     ] = None,
 ) -> None:
-    """Deterministically check Step-1 drift (Original Draft -> Skeleton) before drafting."""
+    """Deterministically verify Step-1 drift (Original Draft -> Paragraph Skeleton IR) before drafting."""
     if variant not in {"auto", "physanchor_ir", "plain_bullets"}:
         typer.echo(
             f"Error: invalid --variant '{variant}'. Expected one of: auto, physanchor_ir, plain_bullets.",
@@ -883,65 +829,160 @@ def check_skeleton_cmd(
         raise typer.Exit(code=2)
 
 
-@app.command("audit")
-def audit_cmd(
-    original: Annotated[
-        Path,
-        typer.Option("--original", "-o", help="Path to original draft paragraph"),
-    ],
-    candidate: Annotated[
-        Path,
-        typer.Option("--candidate", "-t", help="Path to drafted/rewritten candidate paragraph"),
-    ],
-    skeleton: Annotated[
-        Optional[Path],
-        typer.Option("--skeleton", "-s", help="Optional path to intermediate Skeleton IR"),
-    ] = None,
+@app.command(rich_help_panel=PANEL_DRAFT)
+def draft(
     style: Annotated[
         str,
-        typer.Option("--style", help="Target journal style profile (e.g. prl, prb_prx)"),
+        typer.Option("--style", "-s", help="Target journal style profile: prl (Comet-3.7-L-12B) or prb_prx (Comet-3.6-B-12B)."),
     ] = "prl",
-    physanchor: Annotated[
+    input_file: Annotated[
         Optional[Path],
-        typer.Option("--physanchor", "-p", help="Optional path to physanchor.toml for dynamic lint"),
+        typer.Option("--input", "-i", help="Input Paragraph Skeleton IR file (default: stdin)."),
     ] = None,
-    known_acronyms: Annotated[
+    n: Annotated[
+        Optional[int],
+        typer.Option("--n", "-n", help="Best-of-N candidate count (default: profile value in styles.yaml)."),
+    ] = None,
+    seed: Annotated[
+        int,
+        typer.Option("--seed", help="Base random seed for deterministic candidate sampling."),
+    ] = 42,
+    base_url: Annotated[
         Optional[str],
-        typer.Option("--known-acronyms", help="Comma-separated acronyms already defined earlier in main text"),
+        typer.Option("--base-url", help="Override inference server endpoint URL."),
+    ] = None,
+    backend_type: Annotated[
+        Optional[str],
+        typer.Option("--backend", help="Override serving backend: llama_server | openai_compat | hf_space."),
+    ] = None,
+    mask_numbers: Annotated[
+        bool,
+        typer.Option("--mask-numbers/--no-mask-numbers", help="Mask numbers and units alongside LaTeX math/citations."),
+    ] = True,
+    selection_mode: Annotated[
+        str,
+        typer.Option(
+            "--selection-mode",
+            help="Candidate ranking/filtering mode: style_first (default) | clean_first.",
+        ),
+    ] = "style_first",
+    mix: Annotated[
+        Optional[str],
+        typer.Option(
+            "--mix",
+            help="Optional multi-adapter mix spec, e.g. 'prb_prx:2,prl:2' or 'prb_prx,prl'.",
+        ),
     ] = None,
     locked_terms: Annotated[
         Optional[list[str]],
         typer.Option(
             "--locked-term",
-            help="Terminology that must appear in the candidate paragraph (repeatable)",
+            help="Terminology preserved verbatim (repeatable; also supports inline [[...]] syntax).",
+        ),
+    ] = None,
+    top_k: Annotated[
+        Optional[int],
+        typer.Option(
+            "--top-k",
+            help="Optional maximum number of ranked candidates to return.",
         ),
     ] = None,
     context_path: Annotated[
         Optional[Path],
-        typer.Option("--context", help="Optional paper_context.json from `asr scan-paper --export-context`"),
+        typer.Option("--context", help="Optional paper_context.json from `stylus scan-paper --export-context` (advisory lint only)."),
     ] = None,
     rules_path: Annotated[
         Optional[Path],
-        typer.Option("--rules", help="Optional `.asr-rules.yaml` project rulebook"),
+        typer.Option("--rules", help="Optional .asr-rules.yaml project rulebook (advisory lint only)."),
     ] = None,
-    mask_numbers: Annotated[
-        bool,
-        typer.Option("--mask-numbers/--no-mask-numbers", help="Enforce numeric/unit entity conservation"),
-    ] = True,
-    strict_alerts: Annotated[
-        bool,
-        typer.Option("--strict-alerts", help="Also exit with code 2 if any high-severity drift alerts exist"),
-    ] = False,
     config_path: Annotated[
         Optional[Path],
-        typer.Option("--config", "-c", help="Path to styles.yaml config"),
+        typer.Option("--config", "-c", help="Path to styles.yaml config."),
     ] = None,
     as_json: Annotated[
         bool,
-        typer.Option("--json/--no-json", help="Emit JSON report (default) or compact human-readable summary"),
+        typer.Option("--json/--no-json", help="Emit JSON report (default) or concise human-readable summary."),
     ] = True,
 ) -> None:
-    """Run deterministic cross-step audit (Original <-> Candidate) with entity conservation, drift alerts, mentor lint, and claim checklist."""
+    """Draft a journal-style LaTeX paragraph with Comet-3.7-L-12B (PRL) or Comet-3.6-B-12B (PRB/PRX) via Mask -> Best-of-N -> Gate -> Unmask."""
+    _run_draft(
+        style,
+        input_file,
+        n,
+        seed,
+        base_url,
+        backend_type,
+        mask_numbers,
+        config_path,
+        context_path=context_path,
+        rules_path=rules_path,
+        selection_mode=selection_mode,
+        mix=mix,
+        locked_terms=locked_terms,
+        top_k=top_k,
+        as_json=as_json,
+    )
+
+
+@app.command("audit", rich_help_panel=PANEL_DRAFT)
+def audit_cmd(
+    original: Annotated[
+        Path,
+        typer.Option("--original", "-o", help="Path to original draft paragraph."),
+    ],
+    candidate: Annotated[
+        Path,
+        typer.Option("--candidate", "-t", help="Path to drafted/rewritten candidate paragraph."),
+    ],
+    skeleton: Annotated[
+        Optional[Path],
+        typer.Option("--skeleton", "-s", help="Optional path to intermediate Paragraph Skeleton IR."),
+    ] = None,
+    style: Annotated[
+        str,
+        typer.Option("--style", help="Target journal style profile (e.g. prl, prb_prx)."),
+    ] = "prl",
+    physanchor: Annotated[
+        Optional[Path],
+        typer.Option("--physanchor", "-p", help="Optional path to physanchor.toml for dynamic lint."),
+    ] = None,
+    known_acronyms: Annotated[
+        Optional[str],
+        typer.Option("--known-acronyms", help="Comma-separated acronyms already defined earlier in main text."),
+    ] = None,
+    locked_terms: Annotated[
+        Optional[list[str]],
+        typer.Option(
+            "--locked-term",
+            help="Terminology that must appear verbatim in the candidate paragraph (repeatable).",
+        ),
+    ] = None,
+    context_path: Annotated[
+        Optional[Path],
+        typer.Option("--context", help="Optional paper_context.json from `stylus scan-paper --export-context`."),
+    ] = None,
+    rules_path: Annotated[
+        Optional[Path],
+        typer.Option("--rules", help="Optional .asr-rules.yaml project rulebook."),
+    ] = None,
+    mask_numbers: Annotated[
+        bool,
+        typer.Option("--mask-numbers/--no-mask-numbers", help="Enforce numeric and unit entity conservation."),
+    ] = True,
+    strict_alerts: Annotated[
+        bool,
+        typer.Option("--strict-alerts", help="Also exit with code 2 if any high-severity drift alerts exist."),
+    ] = False,
+    config_path: Annotated[
+        Optional[Path],
+        typer.Option("--config", "-c", help="Path to styles.yaml config."),
+    ] = None,
+    as_json: Annotated[
+        bool,
+        typer.Option("--json/--no-json", help="Emit JSON report (default) or compact human-readable summary."),
+    ] = True,
+) -> None:
+    """Run deterministic cross-step audit (Original <-> Candidate) with entity conservation, locked terms, drift alerts, mentor lint, and claim checklist."""
     cfg = _load_cfg(config_path)
     profile = _resolve_style(cfg, style)
     orig_text = _read_text(original)
@@ -1039,335 +1080,359 @@ def audit_cmd(
         raise typer.Exit(code=2)
 
 
-@app.command("scan-paper")
-def scan_paper_cmd(
-    main_tex: Annotated[Path, typer.Argument(help="Path to main LaTeX manuscript (e.g. main.tex)")],
-    sm_tex: Annotated[
+@app.command("lint", rich_help_panel=PANEL_DRAFT)
+def lint_cmd(
+    input_file: Annotated[
         Optional[Path],
-        typer.Option("--sm", help="Optional path to Supplemental Material LaTeX file"),
+        typer.Argument(help="Input LaTeX or prose file (omit or '-' for stdin)."),
+    ] = None,
+    masked: Annotated[
+        bool,
+        typer.Option("--masked", help="Treat input as already placeholder-masked."),
+    ] = False,
+    known_acronyms: Annotated[
+        Optional[str],
+        typer.Option("--known-acronyms", help="Comma-separated acronyms already defined earlier in main text."),
+    ] = None,
+    context_path: Annotated[
+        Optional[Path],
+        typer.Option("--context", help="Optional paper_context.json from `stylus scan-paper --export-context`."),
     ] = None,
     rules_path: Annotated[
         Optional[Path],
-        typer.Option("--rules", help="Optional `.asr-rules.yaml` project rulebook (otherwise auto-discovered upward)"),
+        typer.Option("--rules", help="Optional .asr-rules.yaml project rulebook."),
     ] = None,
-    export_context: Annotated[
-        Optional[Path],
-        typer.Option("--export-context", help="Export cross-paragraph `paper_context.json` for `asr audit`/`draft`/`lint`"),
-    ] = None,
-    as_json: Annotated[
-        bool,
-        typer.Option("--json/--no-json", help="Emit JSON report (default) or concise executive summary"),
-    ] = True,
 ) -> None:
-    """Whole-manuscript deterministic X-ray across Layers A (symbols/acronyms/jargon), B (structure/SM), and C (figures/captions/visual readiness)."""
-    if not main_tex.exists() or main_tex.is_dir():
-        typer.echo(f"Error: main LaTeX file not found: {main_tex}", err=True)
-        raise typer.Exit(code=1)
-    if sm_tex is not None and (not sm_tex.exists() or sm_tex.is_dir()):
-        typer.echo(f"Error: Supplemental Material file not found: {sm_tex}", err=True)
-        raise typer.Exit(code=1)
-    if rules_path is not None and (not rules_path.exists() or rules_path.is_dir()):
-        typer.echo(f"Error: project rules file not found: {rules_path}", err=True)
-        raise typer.Exit(code=1)
-
-    try:
-        report, effective_rules = scan_paper(main_tex, sm_tex=sm_tex, rules_path=rules_path)
-    except (FileNotFoundError, OSError, yaml.YAMLError, ValueError) as exc:
-        typer.echo(f"Error: scan-paper failed: {exc}", err=True)
-        raise typer.Exit(code=1)
-
-    exported_path: str | None = None
-    if export_context is not None:
-        try:
-            ctx = report.build_paper_context(effective_rules)
-            saved = save_paper_context(ctx, export_context)
-            exported_path = str(saved.resolve())
-        except OSError as exc:
-            typer.echo(f"Error: failed to export paper context ({export_context}): {exc}", err=True)
-            raise typer.Exit(code=1)
-
-    if as_json:
-        payload = report.to_dict()
-        if exported_path is not None:
-            payload["exported_context_path"] = exported_path
-        typer.echo(json.dumps(payload, indent=2, ensure_ascii=False))
-        return
-
-    typer.echo(f"paper: {report.main_tex}")
-    if report.sm_tex:
-        typer.echo(f"supplement: {report.sm_tex}")
-    typer.echo(f"rules: {report.rules_path or 'universal defaults only'}")
-    typer.echo(f"files scanned: {len(report.files_scanned)} (missing includes: {len(report.missing_includes)})")
-    if report.total_word_counts:
-        wc_str = ", ".join(f"{k}={v}" for k, v in sorted(report.total_word_counts.items()))
-        typer.echo(f"word counts: {wc_str}")
-
-    typer.echo(
-        f"Layer A — symbols: {len(report.suspect_undefined_symbols)} suspect / {len(report.defined_symbols)} defined | "
-        f"acronyms: {len(report.acronym_issues)} issue(s) | jargon/rules: {len(report.jargon_findings)} finding(s)"
+    """Run purely advisory universal readability lints and optional `.asr-rules.yaml` checks on a LaTeX paragraph."""
+    text = _read_text(input_file)
+    known = {x.strip() for x in known_acronyms.split(",") if x.strip()} if known_acronyms else None
+    loaded_rules, loaded_ctx = _load_optional_rules_and_context(
+        rules_path,
+        context_path,
+        auto_discover_from=input_file,
     )
-    for sym in report.suspect_undefined_symbols[:8]:
-        typer.echo(
-            f"  [SYM] {sym.symbol} ({sym.suspect_reason}) "
-            f"first={sym.first_main or sym.first_abstract} count={sym.occurrences_main}"
-        )
-    for acr in report.acronym_issues[:8]:
-        typer.echo(f"  [ACR] {acr.acronym} ({acr.issue}) first_main={acr.first_main} abs_exp={acr.expanded_in_abstract}")
-    for jf in report.jargon_findings[:10]:
-        locs = ", ".join(jf.locations[:3])
-        typer.echo(f"  [JARGON:{jf.category}] '{jf.term}' x{jf.count} ({locs})")
-
-    ss = report.structure_summary
-    typer.echo(
-        f"Layer B — main sections: {ss.get('main_section_count', 0)}, "
-        f"SM/appendix headings: {ss.get('sm_and_appendix_heading_count', 0)} (depth {ss.get('sm_max_nesting_depth', 0)}), "
-        f"words before 1st theorem: {ss.get('words_before_first_theorem')}"
+    eff_rules, eff_acronyms, _ = merge_rules_and_context(
+        rules=loaded_rules,
+        context=loaded_ctx,
+        extra_known_acronyms=known,
     )
-    for al in report.structure_alerts:
-        typer.echo(f"  [STRUCT] {al}")
-
-    vr = report.visual_review_readiness
-    typer.echo(
-        f"Layer C — figures: {len(report.figures)}, compiled PDFs: {len(vr.get('compiled_pdfs', []))}, "
-        f"pdf renderer: {vr.get('pdf_renderer_backend') or 'none'}"
+    rep = lint_physics_prose(
+        text,
+        is_raw_latex=(not masked),
+        known_acronyms=eff_acronyms or None,
+        rules=eff_rules,
     )
-    for fig in report.figures[:8]:
-        if fig.caption_issues:
-            typer.echo(f"  [FIG {fig.label or fig.line_no}] {'; '.join(fig.caption_issues)}")
-    if exported_path:
-        typer.echo(f"exported context: {exported_path}")
+    typer.echo(json.dumps(rep.to_dict(), indent=2, ensure_ascii=False))
 
 
-@app.command("render-pages")
-def render_pages_cmd(
-    pdf_path: Annotated[Path, typer.Argument(help="Path to compiled manuscript PDF")],
-    out_dir: Annotated[Path, typer.Option("--out", "-o", help="Output directory for rendered PNG pages")],
-    pages: Annotated[
-        Optional[str],
-        typer.Option("--pages", "-p", help="1-indexed page selection, e.g. '1-4,7' (default: all up to --max-pages)"),
-    ] = None,
-    dpi: Annotated[int, typer.Option("--dpi", help="Render resolution in DPI (72-400)")] = 150,
-    max_pages: Annotated[int, typer.Option("--max-pages", help="Maximum pages to render")] = 20,
-    as_json: Annotated[
-        bool,
-        typer.Option("--json/--no-json", help="Emit JSON report (default) or concise summary"),
-    ] = True,
+@app.command(rich_help_panel=PANEL_DRAFT)
+def validate(
+    source_masked: Annotated[Path, typer.Option("--source", "-s", help="Path to masked skeleton/source text.")],
+    candidate_masked: Annotated[Path, typer.Option("--candidate", "-t", help="Path to masked candidate paragraph.")],
+    style: Annotated[str, typer.Option("--style", help="Target journal style profile (e.g. prl, prb_prx).")] = "prl",
+    config_path: Annotated[Optional[Path], typer.Option("--config", "-c", help="Path to styles.yaml config.")] = None,
 ) -> None:
-    """Render compiled PDF pages to PNGs for multimodal layout, typesetting & figure readability review."""
-    if not pdf_path.exists() or pdf_path.is_dir():
-        typer.echo(f"Error: PDF file not found: {pdf_path}", err=True)
-        raise typer.Exit(code=1)
-    try:
-        res = render_pdf_pages(pdf_path, out_dir, pages=pages, dpi=dpi, max_pages=max_pages)
-    except ValueError as exc:
-        typer.echo(f"Error: {exc}", err=True)
+    """Run deterministic hard-gate validation and epistemic redline checks on a masked source/candidate pair."""
+    cfg = _load_cfg(config_path)
+    profile = _resolve_style(cfg, style)
+    report = validate_candidate(
+        _read_text(source_masked),
+        _read_text(candidate_masked),
+        config=profile.validation,
+    )
+    typer.echo(json.dumps(report.__dict__, indent=2, ensure_ascii=False))
+    if not report.passed:
         raise typer.Exit(code=2)
-    except (FileNotFoundError, RuntimeError, OSError) as exc:
-        typer.echo(f"Error: {exc}", err=True)
-        raise typer.Exit(code=1)
-
-    if as_json:
-        typer.echo(json.dumps(res.to_dict(), indent=2, ensure_ascii=False))
-        return
-    typer.echo(
-        f"rendered {len(res.pages_rendered)} page(s) via {res.backend} ({res.dpi} DPI) -> {res.out_dir}"
-    )
-    for img in res.image_paths:
-        typer.echo(f"  - {img}")
-    for note in res.notes:
-        typer.echo(f"note: {note}")
 
 
-def _format_build_check_human(report: BuildCheckReport) -> str:
-    """Format a `BuildCheckReport` for human inspection (`asr check-build --no-json`)."""
-    lines: list[str] = []
-    lines.append(
-        f"status: {report.status} | engine: {report.engine} | compiled_ok: {report.compiled_ok}"
-    )
-    lines.append(f"tex: {report.tex_path}")
-    lines.append(f"log: {report.log_path or 'missing'}")
-
-    if report.page_count is not None and report.page_limit is not None:
-        limit_flag = " (EXCEEDED)" if report.page_limit_exceeded else " (within limit)"
-        lines.append(f"pages: {report.page_count}/{report.page_limit}{limit_flag}")
-    elif report.page_count is not None:
-        lines.append(f"pages: {report.page_count}")
-    elif report.page_limit is not None:
-        lines.append(f"pages: unknown (limit={report.page_limit})")
-
-    if report.errors:
-        lines.append(f"errors ({len(report.errors)}):")
-        for err in report.errors:
-            lines.append(f"  - {err}")
-    else:
-        lines.append("errors: none")
-
-    if report.undefined_refs:
-        lines.append(
-            f"undefined_refs ({len(report.undefined_refs)}): {', '.join(report.undefined_refs)}"
-        )
-    if report.undefined_citations:
-        lines.append(
-            f"undefined_citations ({len(report.undefined_citations)}): "
-            f"{', '.join(report.undefined_citations)}"
-        )
-    if report.multiply_defined_labels:
-        lines.append(
-            f"multiply_defined_labels ({len(report.multiply_defined_labels)}): "
-            f"{', '.join(report.multiply_defined_labels)}"
-        )
-    if report.overfull_hboxes:
-        lines.append(
-            f"overfull_hboxes (>= {report.overfull_threshold_pt:g}pt, "
-            f"{len(report.overfull_hboxes)}):"
-        )
-        for box in report.overfull_hboxes:
-            loc_parts: list[str] = []
-            if box.page is not None:
-                loc_parts.append(f"p.{box.page}")
-            if box.line_start is not None:
-                if box.line_end is not None and box.line_end != box.line_start:
-                    loc_parts.append(f"L{box.line_start}-{box.line_end}")
-                else:
-                    loc_parts.append(f"L{box.line_start}")
-            loc = f" ({', '.join(loc_parts)})" if loc_parts else ""
-            excerpt = f" | {box.excerpt}" if box.excerpt else ""
-            lines.append(f"  - {box.pt:g}pt{loc}{excerpt}")
-    if report.underfull_hbox_count or report.warning_count:
-        lines.append(
-            f"warnings: {report.warning_count} | underfull_hboxes: {report.underfull_hbox_count}"
-        )
-    if report.suggested_render_pages:
-        pages_str = ",".join(str(p) for p in report.suggested_render_pages)
-        lines.append(f"suggested_render_pages: {pages_str}")
-    return "\n".join(lines)
-
-
-@app.command("check-build")
-def check_build_cmd(
-    tex_path: Annotated[
-        Path,
-        typer.Argument(help="Path to main LaTeX manuscript file (e.g. main.tex)"),
-    ],
-    run_build: Annotated[
+@app.command(rich_help_panel=PANEL_DRAFT)
+def rewrite(
+    style: Annotated[
+        str,
+        typer.Option("--style", "-s", help="Target journal style profile: prl (Comet-3.7-L-12B) or prb_prx (Comet-3.6-B-12B)."),
+    ] = "prl",
+    input_file: Annotated[
+        Optional[Path],
+        typer.Option("--input", "-i", help="Input Paragraph Skeleton IR file (default: stdin)."),
+    ] = None,
+    n: Annotated[
+        Optional[int],
+        typer.Option("--n", "-n", help="Best-of-N candidate count (default: profile value in styles.yaml)."),
+    ] = None,
+    seed: Annotated[
+        int,
+        typer.Option("--seed", help="Base random seed for deterministic candidate sampling."),
+    ] = 42,
+    base_url: Annotated[
+        Optional[str],
+        typer.Option("--base-url", help="Override inference server endpoint URL."),
+    ] = None,
+    backend_type: Annotated[
+        Optional[str],
+        typer.Option("--backend", help="Override serving backend: llama_server | openai_compat | hf_space."),
+    ] = None,
+    mask_numbers: Annotated[
         bool,
-        typer.Option(
-            "--run-build/--log-only",
-            help="Compile via local TeX engine first, or inspect existing .log only (default: --log-only)",
-        ),
-    ] = False,
-    engine: Annotated[
+        typer.Option("--mask-numbers/--no-mask-numbers", help="Mask numbers and units alongside LaTeX math/citations."),
+    ] = True,
+    selection_mode: Annotated[
         str,
         typer.Option(
-            "--engine",
-            help="LaTeX engine when --run-build is set: auto|latexmk|pdflatex|xelatex|lualatex",
+            "--selection-mode",
+            help="Candidate ranking/filtering mode: style_first (default) | clean_first.",
         ),
-    ] = "auto",
-    overfull_pt: Annotated[
-        float,
+    ] = "style_first",
+    mix: Annotated[
+        Optional[str],
         typer.Option(
-            "--overfull-pt",
-            help="Minimum Overfull \\hbox protrusion (in pt) to flag",
-        ),
-    ] = 5.0,
-    page_limit: Annotated[
-        Optional[int],
-        typer.Option(
-            "--page-limit",
-            help="Optional maximum page count (e.g. 4 for PRL) to enforce",
+            "--mix",
+            help="Optional multi-adapter mix spec, e.g. 'prb_prx:2,prl:2' or 'prb_prx,prl'.",
         ),
     ] = None,
-    timeout: Annotated[
-        int,
+    locked_terms: Annotated[
+        Optional[list[str]],
         typer.Option(
-            "--timeout",
-            help="Maximum compilation timeout in seconds when --run-build is set",
+            "--locked-term",
+            help="Terminology preserved verbatim (repeatable; also supports inline [[...]] syntax).",
         ),
-    ] = 120,
+    ] = None,
+    top_k: Annotated[
+        Optional[int],
+        typer.Option(
+            "--top-k",
+            help="Optional maximum number of ranked candidates to return.",
+        ),
+    ] = None,
+    context_path: Annotated[
+        Optional[Path],
+        typer.Option("--context", help="Optional paper_context.json from `stylus scan-paper --export-context` (advisory lint only)."),
+    ] = None,
+    rules_path: Annotated[
+        Optional[Path],
+        typer.Option("--rules", help="Optional .asr-rules.yaml project rulebook (advisory lint only)."),
+    ] = None,
+    config_path: Annotated[
+        Optional[Path],
+        typer.Option("--config", "-c", help="Path to styles.yaml config."),
+    ] = None,
+    as_json: Annotated[
+        bool,
+        typer.Option("--json/--no-json", help="Emit JSON report (default) or concise human-readable summary."),
+    ] = True,
+) -> None:
+    """Backward-compatible alias for `stylus draft` (legacy `asr rewrite`)."""
+    _run_draft(
+        style,
+        input_file,
+        n,
+        seed,
+        base_url,
+        backend_type,
+        mask_numbers,
+        config_path,
+        context_path=context_path,
+        rules_path=rules_path,
+        selection_mode=selection_mode,
+        mix=mix,
+        locked_terms=locked_terms,
+        top_k=top_k,
+        as_json=as_json,
+    )
+
+
+# ---------------------------------------------------------------------------
+# Panel 3: Model Serving & Styles
+# ---------------------------------------------------------------------------
+
+
+@app.command(rich_help_panel=PANEL_SERVING)
+def styles(
+    config_path: Annotated[
+        Optional[Path],
+        typer.Option("--config", "-c", help="Path to styles.yaml config."),
+    ] = None,
+    as_json: Annotated[
+        bool,
+        typer.Option("--json", help="Emit structured JSON instead of a summary table."),
+    ] = False,
+) -> None:
+    """List configured journal style profiles and Comet LoRA adapter metadata (`Comet-3.7-L-12B`, `Comet-3.6-B-12B`)."""
+    cfg = _load_cfg(config_path)
+    if as_json:
+        payload = {
+            name: {
+                "display_name": p.display_name,
+                "description": p.description,
+                "lora_id": p.lora_id,
+                "lora_path": p.lora_path,
+                "default_n": p.sampling.n,
+            }
+            for name, p in cfg.styles.items()
+        }
+        typer.echo(json.dumps(payload, indent=2, ensure_ascii=False))
+        return
+    for name, p in cfg.styles.items():
+        typer.echo(f"{name:10s}  [lora_id={p.lora_id}]  {p.display_name} — {p.description}")
+
+
+@app.command("serve-cmd", rich_help_panel=PANEL_SERVING)
+def serve_cmd(
+    config_path: Annotated[
+        Optional[Path],
+        typer.Option("--config", "-c", help="Path to styles.yaml config."),
+    ] = None,
+    preset: Annotated[
+        str,
+        typer.Option(
+            "--preset",
+            "-p",
+            help="Hardware preset: default | 8gb | 12gb | apple-16gb | cpu.",
+        ),
+    ] = "default",
+    shell: Annotated[
+        str,
+        typer.Option(
+            "--shell",
+            help="Shell syntax for quoting and line continuation: auto | posix | powershell.",
+        ),
+    ] = "auto",
+    model_path: Annotated[
+        Optional[str],
+        typer.Option("--model", "-m", help="Optional google/gemma-4-12B Base GGUF path override."),
+    ] = None,
+) -> None:
+    """Print the recommended `llama-server` multi-LoRA launch command for Comet-3.7-L-12B and Comet-3.6-B-12B."""
+    if preset not in SERVE_PRESETS:
+        valid = ", ".join(SERVE_PRESETS.keys())
+        typer.echo(f"Error: invalid --preset '{preset}'. Expected one of: {valid}.", err=True)
+        raise typer.Exit(code=2)
+    if shell not in SERVE_SHELLS:
+        valid = ", ".join(SERVE_SHELLS)
+        typer.echo(f"Error: invalid --shell '{shell}'. Expected one of: {valid}.", err=True)
+        raise typer.Exit(code=2)
+    cfg = _load_cfg(config_path)
+    typer.echo(format_llama_server_shell(cfg, preset=preset, shell=shell, model_path=model_path))
+
+
+@app.command("install-agent", rich_help_panel=PANEL_SERVING)
+def install_agent_cmd(
+    agent: Annotated[
+        str,
+        typer.Option(
+            "--agent",
+            "-a",
+            help=(
+                "Target agent(s): auto | claude | antigravity | codex | cursor | copilot | "
+                "windsurf | opencode | generic | all (comma-separated supported)."
+            ),
+        ),
+    ] = "auto",
+    scope: Annotated[
+        str,
+        typer.Option(
+            "--scope",
+            "-s",
+            help="Installation scope: user (default, home config) | project (inside --workspace).",
+        ),
+    ] = "user",
+    workspace: Annotated[
+        Path,
+        typer.Option(
+            "--workspace",
+            "-w",
+            help="Project workspace directory when --scope project is used (default: '.').",
+        ),
+    ] = Path("."),
+    with_mcp: Annotated[
+        bool,
+        typer.Option(
+            "--with-mcp/--no-mcp",
+            help="Also non-destructively merge mcpServers.stylus into the agent's MCP JSON config.",
+        ),
+    ] = False,
+    dry_run: Annotated[
+        bool,
+        typer.Option(
+            "--dry-run",
+            help="Preview planned skill and MCP config paths without writing any files.",
+        ),
+    ] = False,
     as_json: Annotated[
         bool,
         typer.Option(
             "--json/--no-json",
-            help="Emit JSON report (default) or concise human-readable summary",
+            help="Emit structured JSON report, or human-readable summary with native plugin hints (default: --no-json).",
         ),
-    ] = True,
+    ] = False,
 ) -> None:
-    """Check LaTeX `.log` (or compile via `--run-build`) for build errors, undefined refs/citations, overfull hboxes, and page-limit regressions."""
-    if engine.strip().lower() not in {"auto", *SUPPORTED_ENGINES}:
-        valid = ", ".join(("auto", *SUPPORTED_ENGINES))
-        typer.echo(f"Error: invalid --engine '{engine}'. Expected one of: {valid}.", err=True)
+    """Install the Stylus agent skill (`SKILL.md`) and optional MCP server entry across coding agents (zero Node.js required)."""
+    scope_norm = scope.strip().lower()
+    if scope_norm not in VALID_SCOPES:
+        valid = ", ".join(VALID_SCOPES)
+        typer.echo(f"Error: invalid --scope '{scope}'. Expected one of: {valid}.", err=True)
         raise typer.Exit(code=2)
-    if overfull_pt < 0:
-        typer.echo(f"Error: --overfull-pt must be >= 0, got {overfull_pt}.", err=True)
+
+    tokens = [tok.strip().lower() for tok in agent.split(",") if tok.strip()]
+    invalid_agents = [tok for tok in tokens if tok not in VALID_AGENTS]
+    if not tokens or invalid_agents:
+        valid = ", ".join(VALID_AGENTS)
+        bad = ", ".join(invalid_agents) if invalid_agents else repr(agent)
+        typer.echo(f"Error: invalid --agent {bad}. Expected one or more of: {valid}.", err=True)
         raise typer.Exit(code=2)
-    if page_limit is not None and page_limit < 1:
-        typer.echo(f"Error: --page-limit must be >= 1, got {page_limit}.", err=True)
-        raise typer.Exit(code=2)
-    if timeout < 1:
-        typer.echo(f"Error: --timeout must be >= 1, got {timeout}.", err=True)
-        raise typer.Exit(code=2)
-    if tex_path.is_dir():
-        typer.echo(f"Error: expected a LaTeX file but got a directory: {tex_path}", err=True)
-        raise typer.Exit(code=1)
-    if run_build and not tex_path.is_file():
-        typer.echo(f"Error: LaTeX file not found: {tex_path}", err=True)
+
+    if scope_norm == "project" and workspace.exists() and not workspace.is_dir():
+        typer.echo(f"Error: expected a workspace directory but got a file: {workspace}", err=True)
         raise typer.Exit(code=1)
 
     try:
-        report = check_latex_build(
-            tex_path,
-            run_build=run_build,
-            engine=engine,
-            overfull_threshold_pt=overfull_pt,
-            page_limit=page_limit,
-            timeout_seconds=timeout,
+        report = install_agent_integrations(
+            agent=agent,
+            scope=scope_norm,
+            workspace=workspace,
+            with_mcp=with_mcp,
+            dry_run=dry_run,
         )
-    except ValueError as exc:
-        typer.echo(f"Error: {exc}", err=True)
-        raise typer.Exit(code=2)
-    except (FileNotFoundError, OSError, RuntimeError) as exc:
-        typer.echo(f"Error: check-build failed: {exc}", err=True)
+    except (FileNotFoundError, OSError, ValueError) as exc:
+        typer.echo(f"Error: install-agent failed: {exc}", err=True)
         raise typer.Exit(code=1)
 
     if as_json:
         typer.echo(json.dumps(report.to_dict(), indent=2, ensure_ascii=False))
     else:
-        typer.echo(_format_build_check_human(report))
-
-    if report.status in {"failed", "log_missing", "engine_missing"}:
-        raise typer.Exit(code=1)
+        typer.echo(format_install_report_human(report))
 
 
 colab_app = typer.Typer(
     name="colab-serve",
     help=(
-        "On-demand Google Colab GPU serving via `google-colab-cli` (ideal for Google AI Pro / "
-        "Gemini & Colab subscribers with zero local GPU)."
+        "On-demand Google Colab GPU serving via `google-colab-cli` for Comet-3.7-L-12B (PRL) and "
+        "Comet-3.6-B-12B (PRB/PRX) — zero local GPU or local weights required (auto-fetches "
+        "Stylus v4.1.2 GitHub Release GGUFs when absent locally)."
     ),
     no_args_is_help=True,
 )
-app.add_typer(colab_app, name="colab-serve")
+app.add_typer(colab_app, name="colab-serve", rich_help_panel=PANEL_SERVING)
 
 
 @colab_app.command("start")
 def colab_serve_start_cmd(
-    session: Annotated[str, typer.Option("--session", "-s", help="Colab session name")] = DEFAULT_COLAB_SESSION,
-    gpu: Annotated[str, typer.Option("--gpu", "-g", help="Colab GPU: T4 (~1.3 CU/hr) | L4 (~2.7 CU/hr) | A100 | G4")] = DEFAULT_COLAB_GPU,
-    quant: Annotated[str, typer.Option("--quant", "-q", help="Base GGUF quantization: Q4_K_M | IQ4_XS | Q3_K_M")] = "Q4_K_M",
-    base_repo: Annotated[str, typer.Option("--base-repo", help="Hugging Face repo for gemma-4-12B Base GGUF")] = DEFAULT_BASE_GGUF_REPO,
-    local_port: Annotated[int, typer.Option("--local-port", help="Local port for SSH tunnel (8080 matches styles.yaml)")] = DEFAULT_LOCAL_PORT,
-    remote_port: Annotated[int, typer.Option("--remote-port", help="Remote port on Colab (18080 avoids Colab proxy on 8080)")] = DEFAULT_REMOTE_PORT,
-    ctx_size: Annotated[int, typer.Option("--ctx-size", help="Total context size across parallel slots")] = 4096,
-    parallel: Annotated[int, typer.Option("--parallel", help="Concurrent Best-of-N slots")] = 4,
-    prl_lora: Annotated[Optional[Path], typer.Option("--prl-lora", help="Local PRL LoRA GGUF path (default: styles.yaml)")] = None,
-    prb_lora: Annotated[Optional[Path], typer.Option("--prb-lora", help="Local PRB/PRX LoRA GGUF path (default: styles.yaml)")] = None,
-    prl_url: Annotated[Optional[str], typer.Option("--prl-url", help="Optional direct URL to download PRL LoRA on Colab instead of uploading")] = None,
-    prb_url: Annotated[Optional[str], typer.Option("--prb-url", help="Optional direct URL to download PRB/PRX LoRA on Colab instead of uploading")] = None,
-    shell: Annotated[str, typer.Option("--shell", help="Shell syntax for tunnel command: auto|posix|powershell")] = "auto",
-    config_path: Annotated[Optional[Path], typer.Option("--config", "-c", help="Path to styles.yaml")] = None,
-    as_json: Annotated[bool, typer.Option("--json/--no-json")] = True,
+    session: Annotated[str, typer.Option("--session", "-s", help="Colab session name.")] = DEFAULT_COLAB_SESSION,
+    gpu: Annotated[str, typer.Option("--gpu", "-g", help="Colab GPU: T4 (~1.3 CU/hr) | L4 (~2.7 CU/hr) | A100 | G4.")] = DEFAULT_COLAB_GPU,
+    quant: Annotated[str, typer.Option("--quant", "-q", help="Base GGUF quantization: Q4_K_M | IQ4_XS | Q3_K_M.")] = "Q4_K_M",
+    base_repo: Annotated[str, typer.Option("--base-repo", help="Hugging Face repo for google/gemma-4-12B Base GGUF.")] = DEFAULT_BASE_GGUF_REPO,
+    local_port: Annotated[int, typer.Option("--local-port", help="Local port for SSH tunnel (8080 matches styles.yaml).")] = DEFAULT_LOCAL_PORT,
+    remote_port: Annotated[int, typer.Option("--remote-port", help="Remote port on Colab (18080 avoids Colab proxy on 8080).")] = DEFAULT_REMOTE_PORT,
+    ctx_size: Annotated[int, typer.Option("--ctx-size", help="Total context size across parallel slots.")] = 4096,
+    parallel: Annotated[int, typer.Option("--parallel", help="Concurrent Best-of-N slots.")] = 4,
+    prl_lora: Annotated[Optional[Path], typer.Option("--prl-lora", help="Local Comet-3.7-L-12B PRL LoRA GGUF path (default: styles.yaml; auto-falls back to Release URL if absent).")] = None,
+    prb_lora: Annotated[Optional[Path], typer.Option("--prb-lora", help="Local Comet-3.6-B-12B PRB/PRX LoRA GGUF path (default: styles.yaml; auto-falls back to Release URL if absent).")] = None,
+    prl_url: Annotated[Optional[str], typer.Option("--prl-url", help="Direct URL to fetch Comet-3.7-L-12B PRL LoRA on Colab (defaults to Stylus v4.1.2 GitHub Release if local file is missing).")] = None,
+    prb_url: Annotated[Optional[str], typer.Option("--prb-url", help="Direct URL to fetch Comet-3.6-B-12B PRB/PRX LoRA on Colab (defaults to Stylus v4.1.2 GitHub Release if local file is missing).")] = None,
+    shell: Annotated[str, typer.Option("--shell", help="Shell syntax for tunnel command: auto | posix | powershell.")] = "auto",
+    config_path: Annotated[Optional[Path], typer.Option("--config", "-c", help="Path to styles.yaml config.")] = None,
+    as_json: Annotated[bool, typer.Option("--json/--no-json", help="Emit JSON report (default) or concise human-readable summary.")] = True,
 ) -> None:
-    """Start/reuse a Colab GPU session and boot multi-LoRA `llama-server` (Base GGUF + PRL & PRB/PRX LoRAs)."""
+    """Start or reuse a Colab GPU runtime and boot multi-LoRA `llama-server` (Comet-3.7-L-12B + Comet-3.6-B-12B; auto-fetches Release GGUFs if absent locally)."""
     cfg = _load_cfg(config_path)
     try:
         res = start_colab_server(
@@ -1406,11 +1471,11 @@ def colab_serve_start_cmd(
 
 @colab_app.command("cmd")
 def colab_serve_cmd(
-    session: Annotated[str, typer.Option("--session", "-s", help="Colab session name")] = DEFAULT_COLAB_SESSION,
-    local_port: Annotated[int, typer.Option("--local-port", help="Local bind port")] = DEFAULT_LOCAL_PORT,
-    remote_port: Annotated[int, typer.Option("--remote-port", help="Remote llama-server port on Colab")] = DEFAULT_REMOTE_PORT,
-    identity: Annotated[Optional[str], typer.Option("--identity", "-i", help="Optional SSH key path")] = None,
-    shell: Annotated[str, typer.Option("--shell", help="Shell syntax: auto|posix|powershell")] = "auto",
+    session: Annotated[str, typer.Option("--session", "-s", help="Colab session name.")] = DEFAULT_COLAB_SESSION,
+    local_port: Annotated[int, typer.Option("--local-port", help="Local bind port.")] = DEFAULT_LOCAL_PORT,
+    remote_port: Annotated[int, typer.Option("--remote-port", help="Remote llama-server port on Colab.")] = DEFAULT_REMOTE_PORT,
+    identity: Annotated[Optional[str], typer.Option("--identity", "-i", help="Optional SSH key path.")] = None,
+    shell: Annotated[str, typer.Option("--shell", help="Shell syntax: auto | posix | powershell.")] = "auto",
 ) -> None:
     """Print the cross-platform OpenSSH port-forward command (`colab ssh --proxy-mode`) without running it."""
     try:
@@ -1429,10 +1494,10 @@ def colab_serve_cmd(
 
 @colab_app.command("tunnel")
 def colab_serve_tunnel_cmd(
-    session: Annotated[str, typer.Option("--session", "-s", help="Colab session name")] = DEFAULT_COLAB_SESSION,
-    local_port: Annotated[int, typer.Option("--local-port", help="Local bind port (8080 matches styles.yaml)")] = DEFAULT_LOCAL_PORT,
-    remote_port: Annotated[int, typer.Option("--remote-port", help="Remote llama-server port on Colab")] = DEFAULT_REMOTE_PORT,
-    identity: Annotated[Optional[str], typer.Option("--identity", "-i", help="Optional SSH key path")] = None,
+    session: Annotated[str, typer.Option("--session", "-s", help="Colab session name.")] = DEFAULT_COLAB_SESSION,
+    local_port: Annotated[int, typer.Option("--local-port", help="Local bind port (8080 matches styles.yaml).")] = DEFAULT_LOCAL_PORT,
+    remote_port: Annotated[int, typer.Option("--remote-port", help="Remote llama-server port on Colab.")] = DEFAULT_REMOTE_PORT,
+    identity: Annotated[Optional[str], typer.Option("--identity", "-i", help="Optional SSH key path.")] = None,
 ) -> None:
     """Open the private foreground SSH tunnel forwarding Colab `127.0.0.1:18080` to local `http://127.0.0.1:8080`."""
     colab_bin = detect_colab_cli()
@@ -1463,12 +1528,12 @@ def colab_serve_tunnel_cmd(
 
 @colab_app.command("status")
 def colab_serve_status_cmd(
-    session: Annotated[str, typer.Option("--session", "-s", help="Colab session name")] = DEFAULT_COLAB_SESSION,
-    local_port: Annotated[int, typer.Option("--local-port")] = DEFAULT_LOCAL_PORT,
-    remote_port: Annotated[int, typer.Option("--remote-port")] = DEFAULT_REMOTE_PORT,
-    as_json: Annotated[bool, typer.Option("--json/--no-json")] = True,
+    session: Annotated[str, typer.Option("--session", "-s", help="Colab session name.")] = DEFAULT_COLAB_SESSION,
+    local_port: Annotated[int, typer.Option("--local-port", help="Local forwarded tunnel port to probe.")] = DEFAULT_LOCAL_PORT,
+    remote_port: Annotated[int, typer.Option("--remote-port", help="Remote llama-server port on Colab.")] = DEFAULT_REMOTE_PORT,
+    as_json: Annotated[bool, typer.Option("--json/--no-json", help="Emit JSON report (default) or concise human-readable summary.")] = True,
 ) -> None:
-    """Inspect Colab session state, CU burn rate, remote `llama-server` health/LoRAs, and local tunnel reachability."""
+    """Inspect Colab session state, compute-unit burn rate, remote `llama-server` health/LoRAs, and local tunnel reachability."""
     st = status_colab_server(session=session, remote_port=remote_port, local_port=local_port)
     if as_json:
         typer.echo(json.dumps(st.to_dict(), indent=2, ensure_ascii=False))
@@ -1484,8 +1549,8 @@ def colab_serve_status_cmd(
 
 @colab_app.command("stop")
 def colab_serve_stop_cmd(
-    session: Annotated[str, typer.Option("--session", "-s", help="Colab session name to stop")] = DEFAULT_COLAB_SESSION,
-    as_json: Annotated[bool, typer.Option("--json/--no-json")] = True,
+    session: Annotated[str, typer.Option("--session", "-s", help="Colab session name to stop.")] = DEFAULT_COLAB_SESSION,
+    as_json: Annotated[bool, typer.Option("--json/--no-json", help="Emit JSON report (default) or concise human-readable summary.")] = True,
 ) -> None:
     """Stop the Colab GPU session immediately (0.00 CU/hr) so no compute units are wasted."""
     try:
@@ -1503,12 +1568,225 @@ def colab_serve_stop_cmd(
         typer.echo(res["usage"])
 
 
+# ---------------------------------------------------------------------------
+# Panel 4: LaTeX & PhysAnchor Utilities
+# ---------------------------------------------------------------------------
+
+
+@app.command(rich_help_panel=PANEL_UTILS)
+def mask(
+    input_file: Annotated[
+        Optional[Path],
+        typer.Argument(help="Input skeleton or .tex/Markdown file (omit or '-' for stdin)."),
+    ] = None,
+    mask_numbers: Annotated[
+        bool,
+        typer.Option("--mask-numbers/--no-mask-numbers", help="Replace numbers and units with <NUM_k> placeholders."),
+    ] = True,
+    preserve_comments: Annotated[
+        bool,
+        typer.Option("--preserve-comments/--strip-comments", help="Preserve LaTeX % comments as placeholders instead of stripping."),
+    ] = True,
+) -> None:
+    """Mask LaTeX math, citations, references, macros, and numbers into deterministic placeholders."""
+    text = _read_text(input_file)
+    res = mask_text(text, mask_numbers=mask_numbers, preserve_comments=preserve_comments)
+    typer.echo(
+        json.dumps(
+            {
+                "masked": res.masked,
+                "mapping": res.mapping,
+                "counts": res.counts,
+                "total_placeholders": res.total_placeholders,
+            },
+            indent=2,
+            ensure_ascii=False,
+        )
+    )
+
+
+@app.command(rich_help_panel=PANEL_UTILS)
+def unmask(
+    payload_file: Annotated[
+        Optional[Path],
+        typer.Argument(help="JSON file with 'masked' and 'mapping' from `stylus mask` (omit or '-' for stdin)."),
+    ] = None,
+    strict: Annotated[
+        bool,
+        typer.Option("--strict/--no-strict", help="Fail if any placeholder is missing or unknown."),
+    ] = True,
+) -> None:
+    """Losslessly restore placeholders back to LaTeX/Markdown from a `stylus mask` JSON payload."""
+    raw = _read_text(payload_file)
+    try:
+        data = json.loads(raw)
+        restored = unmask_text(data["masked"], data["mapping"], strict=strict)
+    except (json.JSONDecodeError, KeyError, TypeError, ValueError) as exc:
+        typer.echo(f"Unmask failed: {exc}", err=True)
+        raise typer.Exit(code=1)
+    typer.echo(restored, nl=False)
+
+
+@app.command("from-physanchor", rich_help_panel=PANEL_UTILS)
+def from_physanchor_cmd(
+    toml_path: Annotated[Path, typer.Argument(help="Path to physanchor.toml deductive ledger.")],
+    nodes: Annotated[
+        Optional[str],
+        typer.Option("--nodes", "-n", help="Comma-separated PhysAnchor node IDs (default: core claims)."),
+    ] = None,
+    role: Annotated[
+        str,
+        typer.Option("--role", "-r", help="Paragraph role: abstract | intro | setup | derivation | result | discussion."),
+    ] = "derivation",
+    transition: Annotated[
+        str,
+        typer.Option("--transition", "-t", help="Optional 1-line transition link from the previous paragraph."),
+    ] = "",
+    closure: Annotated[
+        bool,
+        typer.Option("--closure/--no-closure", help="Include deductive dependency closure."),
+    ] = True,
+    eval_json: Annotated[
+        Optional[Path],
+        typer.Option("--eval-json", "-e", help="Authoritative JSON from `physanchor frontier --json` or `physanchor report --json`."),
+    ] = None,
+    allow_refuted: Annotated[
+        bool,
+        typer.Option("--allow-refuted", help="Permit exporting refuted nodes with an explicit DO-NOT-DRAFT caveat."),
+    ] = False,
+    list_nodes: Annotated[
+        bool,
+        typer.Option("--list-nodes", help="List available node IDs in physanchor.toml and exit."),
+    ] = False,
+    as_json: Annotated[
+        bool,
+        typer.Option("--json", help="Emit JSON metadata + skeleton instead of plain skeleton text."),
+    ] = False,
+) -> None:
+    """Deterministically project a PhysAnchor (`physanchor.toml`) deductive subgraph into Paragraph Skeleton IR."""
+    if not toml_path.exists():
+        typer.echo(f"Error: physanchor manifest not found: {toml_path}", err=True)
+        raise typer.Exit(code=1)
+    if eval_json is not None and not eval_json.exists():
+        typer.echo(f"Error: eval JSON file not found: {eval_json}", err=True)
+        raise typer.Exit(code=1)
+    if list_nodes:
+        try:
+            items = list_physanchor_nodes(toml_path)
+        except (OSError, ValueError, KeyError) as exc:
+            typer.echo(f"Error: failed to read physanchor manifest ({toml_path}): {exc}", err=True)
+            raise typer.Exit(code=1)
+        if as_json:
+            typer.echo(json.dumps(items, indent=2, ensure_ascii=False))
+        else:
+            for it in items:
+                lbl = f" [{it['label']}]" if it["label"] else ""
+                typer.echo(f"{it['id']:16s} ({it['type']:10s}){lbl}  {it['preview']}")
+        return
+
+    node_list = [x.strip() for x in nodes.split(",") if x.strip()] if nodes else None
+    try:
+        res = export_physanchor_skeleton(
+            toml_path,
+            node_ids=node_list,
+            include_closure=closure,
+            role=role,
+            transition=transition,
+            eval_json=eval_json,
+            allow_refuted=allow_refuted,
+        )
+    except RefutedNodeError as exc:
+        typer.echo(f"ERROR: {exc}", err=True)
+        raise typer.Exit(code=4)
+    except (FileNotFoundError, OSError, ValueError, KeyError) as exc:
+        typer.echo(f"Error: failed to export physanchor skeleton: {exc}", err=True)
+        raise typer.Exit(code=1)
+    if as_json:
+        typer.echo(json.dumps(res.__dict__, indent=2, ensure_ascii=False))
+    else:
+        typer.echo(res.skeleton_text)
+
+
+# ---------------------------------------------------------------------------
+# Panel 5: Corpus & Training Tools
+# ---------------------------------------------------------------------------
+
+
+@app.command("harvest", rich_help_panel=PANEL_CORPUS)
+def harvest_cmd(
+    recipe_path: Annotated[
+        Path,
+        typer.Option("--recipe", "-r", help="Path to corpus_recipe.yaml."),
+    ] = Path("configs/corpus_recipe.yaml"),
+    work_dir: Annotated[
+        Path,
+        typer.Option("--work-dir", "-w", help="Project root directory containing data/."),
+    ] = Path("."),
+    seed: Annotated[
+        int,
+        typer.Option("--seed", help="Random seed for deterministic corpus sampling and train/eval splits."),
+    ] = 42,
+) -> None:
+    """Harvest clean published PRL and PRB/PRX `.tex` paragraphs from arXiv + local pool and export `01_to_aiize`."""
+    if not recipe_path.exists():
+        typer.echo(f"Error: recipe file not found: {recipe_path}", err=True)
+        raise typer.Exit(code=1)
+    if recipe_path.is_dir():
+        typer.echo(f"Error: expected a recipe file but got a directory: {recipe_path}", err=True)
+        raise typer.Exit(code=1)
+    try:
+        stats = harvest_corpus(recipe_path, work_dir, seed=seed)
+    except (FileNotFoundError, OSError, yaml.YAMLError, ValueError) as exc:
+        typer.echo(f"Error: harvest failed: {exc}", err=True)
+        raise typer.Exit(code=1)
+    typer.echo(json.dumps(stats, indent=2, ensure_ascii=False))
+
+
+@app.command("export-aiize", rich_help_panel=PANEL_CORPUS)
+def export_aiize_cmd(
+    human_jsonl: Annotated[Path, typer.Argument(help="Clean masked human paragraphs JSONL.")],
+    out_dir: Annotated[Path, typer.Argument(help="Output directory for 01_to_aiize handoff pack.")],
+) -> None:
+    """Package masked human paragraphs and lossless skeleton extraction templates for corpus handoff."""
+    if not human_jsonl.exists():
+        typer.echo(f"Error: file not found: {human_jsonl}", err=True)
+        raise typer.Exit(code=1)
+    if human_jsonl.is_dir():
+        typer.echo(f"Error: expected a JSONL file but got a directory: {human_jsonl}", err=True)
+        raise typer.Exit(code=1)
+    try:
+        summary = export_aiize_pack(human_jsonl, out_dir)
+    except (FileNotFoundError, OSError, json.JSONDecodeError, ValueError) as exc:
+        typer.echo(f"Error: export-aiize failed: {exc}", err=True)
+        raise typer.Exit(code=1)
+    typer.echo(json.dumps(summary, indent=2, ensure_ascii=False))
+
+
+@app.command("gate-aiized", rich_help_panel=PANEL_CORPUS)
+def gate_aiized_cmd(
+    aiized_jsonl: Annotated[Path, typer.Argument(help="Extracted skeleton pairs JSONL from 02_aiized_raw.")],
+    out_dir: Annotated[Path, typer.Argument(help="Output directory for gated SFT-ready JSONL.")],
+    config_path: Annotated[Optional[Path], typer.Option("--config", "-c", help="Path to styles.yaml config.")] = None,
+) -> None:
+    """Run deterministic admission gate on `(skeleton_masked, human_masked)` pairs and emit SFT-ready JSONL."""
+    if not aiized_jsonl.exists():
+        typer.echo(f"Error: file not found: {aiized_jsonl}", err=True)
+        raise typer.Exit(code=1)
+    if aiized_jsonl.is_dir():
+        typer.echo(f"Error: expected a JSONL file but got a directory: {aiized_jsonl}", err=True)
+        raise typer.Exit(code=1)
+    cfg = _load_cfg(config_path)
+    try:
+        summary = gate_aiized_jsonl(aiized_jsonl, out_dir, cfg)
+    except (FileNotFoundError, OSError, json.JSONDecodeError, ValueError) as exc:
+        typer.echo(f"Error: gate-aiized failed: {exc}", err=True)
+        raise typer.Exit(code=1)
+    typer.echo(json.dumps(summary, indent=2, ensure_ascii=False))
+
+
 def main() -> None:
     app()
 
 
 if __name__ == "__main__":
     main()
-
-
-

@@ -1,0 +1,50 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" width="256" height="256" role="img" aria-label="Stylus logo">
+  <defs>
+    <linearGradient id="stylus-badge" x1="24" y1="24" x2="232" y2="232" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#2563EB" />
+      <stop offset="55%" stop-color="#3B4CE2" />
+      <stop offset="100%" stop-color="#4F46E5" />
+    </linearGradient>
+    <linearGradient id="comet-tail" x1="50" y1="184" x2="198" y2="74" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#38BDF8" stop-opacity="0.15" />
+      <stop offset="48%" stop-color="#38BDF8" stop-opacity="0.95" />
+      <stop offset="82%" stop-color="#FDE047" />
+      <stop offset="100%" stop-color="#FEF9C3" />
+    </linearGradient>
+    <linearGradient id="comet-echo" x1="68" y1="196" x2="188" y2="108" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#38BDF8" stop-opacity="0" />
+      <stop offset="60%" stop-color="#7DD3FC" stop-opacity="0.55" />
+      <stop offset="100%" stop-color="#BAE6FD" stop-opacity="0" />
+    </linearGradient>
+    <mask id="nib-cutout">
+      <rect x="0" y="0" width="256" height="256" fill="#FFFFFF" />
+      <polygon points="126.8,53 129.2,53 130.7,126 125.3,126" fill="#000000" />
+      <circle cx="128" cy="128" r="11" fill="#000000" />
+    </mask>
+  </defs>
+
+  <!-- Rounded square badge with ~10% transparent outer padding -->
+  <rect x="24" y="24" width="208" height="208" rx="48" fill="url(#stylus-badge)" />
+  <rect x="25.5" y="25.5" width="205" height="205" rx="46.5" fill="none" stroke="#FFFFFF" stroke-opacity="0.2" stroke-width="2" />
+
+  <!-- Secondary subtle orbital echo -->
+  <path d="M 68 196 Q 134 166 188 108" fill="none" stroke="url(#comet-echo)" stroke-width="3.5" stroke-linecap="round" />
+
+  <!-- Tapered cyan-to-gold comet arc sweeping behind the nib -->
+  <path d="M 48 184 Q 120 150 189 73 L 198 81 Q 128 164 48 184 Z" fill="url(#comet-tail)" />
+
+  <!-- Radiant comet head & four-point star flare -->
+  <circle cx="194" cy="76" r="11" fill="#FDE047" fill-opacity="0.28" />
+  <path d="M 194 61 L 197.2 72.8 L 209 76 L 197.2 79.2 L 194 91 L 190.8 79.2 L 179 76 L 190.8 72.8 Z" fill="#FEF08A" />
+  <circle cx="194" cy="76" r="5" fill="#FFFFFF" />
+
+  <!-- Crisp white stylized fountain-pen nib with masked slit & breather hole -->
+  <g mask="url(#nib-cutout)">
+    <path d="M 128 54 C 106 82, 84 110, 84 130 C 84 144, 96 158, 102 174 L 154 174 C 160 158, 172 144, 172 130 C 172 110, 150 82, 128 54 Z" fill="#FFFFFF" />
+    <!-- Subtle right-tine facet for depth -->
+    <path d="M 128 54 L 128 174 L 154 174 C 160 158, 172 144, 172 130 C 172 110, 150 82, 128 54 Z" fill="#E0E7FF" fill-opacity="0.45" />
+  </g>
+
+  <!-- Minimalist nib collar / ferrule -->
+  <rect x="98" y="182" width="60" height="14" rx="7" fill="#FFFFFF" />
+</svg>

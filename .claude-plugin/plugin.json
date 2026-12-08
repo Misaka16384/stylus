@@ -1,0 +1,23 @@
+{
+  "name": "stylus",
+  "displayName": "Stylus",
+  "version": "4.1.2",
+  "description": "Whole-manuscript LaTeX readability reviewer & Style-First PRL/PRB drafting engine for theoretical physics, powered by Comet-3.7-L-12B & Comet-3.6-B-12B.",
+  "author": {
+    "name": "Misaka16384",
+    "url": "https://github.com/Misaka16384"
+  },
+  "homepage": "https://github.com/Misaka16384/stylus",
+  "repository": "https://github.com/Misaka16384/stylus",
+  "license": "Apache-2.0",
+  "keywords": [
+    "latex",
+    "physics",
+    "academic-writing",
+    "readability",
+    "mcp",
+    "prl",
+    "prb"
+  ],
+  "icon": "./assets/logo.svg"
+}

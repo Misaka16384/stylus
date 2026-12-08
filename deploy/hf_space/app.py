@@ -1,13 +1,13 @@
-"""Academic Style Rewriter (ASR) — Hugging Face Spaces (ZeroGPU + Gradio 5) App.
+"""Stylus — Hugging Face Spaces (ZeroGPU + Gradio 5) App.
 
-Standalone deployment serving `google/gemma-4-12B` Base + Active Champion PEFT LoRA
-adapters (`prl` v3.7 and `prb_prx` v3.6_2x) with dynamic per-request adapter switching via
-`peft` (`load_adapter` + `set_adapter`).
+Standalone deployment serving `google/gemma-4-12B` Base + Comet champion PEFT LoRA
+adapters (`Comet-3.7-L-12B` for `prl` and `Comet-3.6-B-12B` for `prb_prx`) with dynamic
+per-request adapter switching via `peft` (`load_adapter` + `set_adapter`).
 
 Privacy & Architecture:
-- When invoked locally via `asr draft --backend hf_space --base-url https://<user>-<space>.hf.space`,
-  the local `asr` CLI runs deterministic LaTeX masking (`mask_text`) FIRST so this
-  Space only ever sees placeholder-masked skeletons (`<MATH_1>`, `<CITE_1>`, etc.),
+- When invoked locally via `stylus draft --backend hf_space --base-url https://<user>-<space>.hf.space`
+  (legacy alias: `asr`), the local `stylus` CLI runs deterministic LaTeX masking (`mask_text`)
+  FIRST so this Space only ever sees placeholder-masked skeletons (`<MATH_1>`, `<CITE_1>`, etc.),
   never raw unpublished equations or BibTeX keys.
 - Designed to be cleanly importable WITHOUT `torch`, `transformers`, `peft`, `spaces`,
   or `gradio` installed so all pure-Python helpers can be unit-tested offline.
@@ -591,12 +591,12 @@ def build_gradio_app():
 
     with gr.Blocks(title="Stylus — Comet-12B ZeroGPU") as demo:
         gr.Markdown(
-            f"""# Stylus — Comet-12B (*COndensed Matter Exposition Transformer*) on ZeroGPU
+            f"""# Stylus — Comet (*COndensed Matter Exposition Transformer*) on ZeroGPU
 
-Draft **Physical Review Letters (`Comet-12B-PRL` / `prl`)** and **Physical Review B / X (`Comet-12B-PRB` / `prb_prx`)** LaTeX paragraphs from a Paragraph Skeleton IR using **`{cfg["base_model"]}`** (Base) + hot-swapped PEFT LoRAs (`{loaded_note}`).
+Draft **Physical Review Letters (`Comet-3.7-L-12B` / `prl`)** and **Physical Review B / X (`Comet-3.6-B-12B` / `prb_prx`)** LaTeX paragraphs from a Paragraph Skeleton IR using **`{cfg["base_model"]}`** (Base) + hot-swapped PEFT LoRAs (`{loaded_note}`).
 
 > **Privacy Notice:** Do **NOT** paste confidential or unpublished raw LaTeX equations into a public Space!
-> When calling this Space from the local CLI (`asr draft --backend hf_space --base-url https://<user>-<space>.hf.space`), local `asr` runs deterministic masking **first** so this Space only ever sees opaque placeholders (`<MATH_1>`, `<CITE_1>`, `<NUM_1>`), never your equations or BibTeX keys.
+> When calling this Space from the local CLI (`stylus draft --backend hf_space --base-url https://<user>-<space>.hf.space`, legacy alias `asr`), local `stylus` runs deterministic masking **first** so this Space only ever sees opaque placeholders (`<MATH_1>`, `<CITE_1>`, `<NUM_1>`), never your equations or BibTeX keys.
 
 > **ZeroGPU Quota Tip:** Free Hugging Face accounts share daily ZeroGPU quota. Pass your own `HF_TOKEN` (Hugging Face PRO gets 8x daily quota & priority queue) via `export HF_TOKEN=hf_...` (or `$env:HF_TOKEN="hf_..."` in PowerShell).
 """
@@ -656,11 +656,11 @@ Draft **Physical Review Letters (`Comet-12B-PRL` / `prl`)** and **Physical Revie
                 gr.Markdown(
                     """### Local CLI / MCP Integration (`POST /gradio_api/call/generate_candidates`)
 
-Connect your local `asr` CLI so masking, hard-gate validation, unmasking, and cross-step drift auditing stay 100% local on your machine:
+Connect your local `stylus` CLI (legacy alias `asr`) so masking, hard-gate validation, unmasking, and cross-step drift auditing stay 100% local on your machine:
 
 ```bash
 export HF_TOKEN="hf_..."   # Optional: private Spaces & HF PRO 8x ZeroGPU quota
-uv run asr draft --backend hf_space --base-url https://<user>-<space>.hf.space --style prl --n 4 --input skeleton.txt
+stylus draft --backend hf_space --base-url https://<user>-<space>.hf.space --style prl --n 4 --input skeleton.txt
 ```
 
 This tab also binds the exact programmatic Gradio 5 endpoint `api_name="generate_candidates"`.

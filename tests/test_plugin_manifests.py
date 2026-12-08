@@ -1,0 +1,389 @@
+"""Strict schema and cross-manifest validation tests for Stylus multi-agent plugins."""
+
+from __future__ import annotations
+
+import json
+import re
+import tomllib
+import xml.etree.ElementTree as ET
+from pathlib import Path
+
+import pytest
+import yaml
+
+import asr
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+
+KEBAB_NAME_RE = re.compile(r"^[a-z0-9]+(-[a-z0-9]+)*$")
+HEX_COLOR_RE = re.compile(r"^#[0-9A-Fa-f]{6}$")
+PEP508_DIRECT_URL_RE = re.compile(
+    r"^[A-Za-z0-9]([A-Za-z0-9._-]*[A-Za-z0-9])?(\[[a-z0-9,_-]+\])?\s*@\s*git\+https://[^\s]+$"
+)
+
+EXPECTED_REPO_URL = "https://github.com/Misaka16384/stylus"
+EXPECTED_AUTHOR = {
+    "name": "Misaka16384",
+    "url": "https://github.com/Misaka16384",
+}
+EXPECTED_LICENSE = "Apache-2.0"
+EXPECTED_PEP508_SPEC = "stylus-asr[mcp] @ git+https://github.com/Misaka16384/stylus.git"
+
+ALL_MANIFEST_PATHS = [
+    ".antigravity-plugin/plugin.json",
+    "mcp_config.json",
+    ".claude-plugin/plugin.json",
+    ".claude-plugin/marketplace.json",
+    ".mcp.json",
+    "plugin.json",
+    "mcp.json",
+    ".agents/plugins/marketplace.json",
+    ".cursor-plugin/plugin.json",
+    "gemini-extension.json",
+]
+
+ANTIGRAVITY_ALLOWED_KEYS = {
+    "$schema",
+    "name",
+    "displayName",
+    "description",
+    "version",
+    "logo",
+    "suggestedPrompts",
+    "author",
+    "homepage",
+    "repository",
+    "license",
+    "keywords",
+}
+
+ANTIGRAVITY_AUTHOR_ALLOWED_KEYS = {"name", "url"}
+
+CLAUDE_RESERVED_MARKETPLACE_NAMES = {
+    "anthropic",
+    "claude",
+    "claude-code",
+    "claude-plugins-official",
+    "default",
+    "local",
+    "official",
+}
+
+
+def _load_json(rel_path: str) -> dict:
+    path = REPO_ROOT / rel_path
+    assert path.is_file(), f"Missing manifest file: {rel_path}"
+    data = json.loads(path.read_text(encoding="utf-8"))
+    assert isinstance(data, dict), f"Manifest root must be a JSON object: {rel_path}"
+    return data
+
+
+def _assert_safe_repo_asset(rel_path: str) -> Path:
+    assert isinstance(rel_path, str) and rel_path.strip(), "Asset path must be a non-empty string"
+    raw = Path(rel_path)
+    assert not raw.is_absolute(), f"Asset path must be relative, got: {rel_path}"
+    assert ".." not in raw.parts, f"Asset path must not traverse upward: {rel_path}"
+    resolved = (REPO_ROOT / raw).resolve()
+    resolved.relative_to(REPO_ROOT.resolve())
+    assert resolved.is_file(), f"Referenced asset does not exist: {rel_path}"
+    return resolved
+
+
+def _assert_valid_pep508_uvx_args(args: list[str]) -> None:
+    assert args == ["--from", EXPECTED_PEP508_SPEC, "stylus-mcp"]
+    spec = args[1]
+    assert PEP508_DIRECT_URL_RE.fullmatch(spec), f"Invalid PEP-508 direct URL spec: {spec}"
+    assert not re.search(r"git\+https://[^\s]+\[mcp\]", spec), (
+        f"Broken uvx extras syntax (extras must precede '@ git+...'): {spec}"
+    )
+    try:
+        from packaging.requirements import Requirement
+    except ImportError:
+        return
+    req = Requirement(spec)
+    assert req.name == "stylus-asr"
+    assert req.extras == {"mcp"}
+    assert req.url == "git+https://github.com/Misaka16384/stylus.git"
+
+
+def _parse_skill_frontmatter(skill_md: Path) -> dict:
+    content = skill_md.read_text(encoding="utf-8")
+    assert content.startswith("---\n"), f"{skill_md} must start with YAML frontmatter delimiter '---'"
+    end_idx = content.find("\n---\n", 4)
+    assert end_idx != -1, f"{skill_md} missing closing YAML frontmatter delimiter '---'"
+    frontmatter = yaml.safe_load(content[4:end_idx])
+    assert isinstance(frontmatter, dict), "SKILL.md frontmatter must parse as a YAML mapping"
+    return frontmatter
+
+
+@pytest.mark.parametrize("rel_path", ALL_MANIFEST_PATHS)
+def test_all_manifest_json_files_exist_and_parse(rel_path: str) -> None:
+    data = _load_json(rel_path)
+    assert len(data) > 0
+
+
+def test_all_manifest_versions_match_package_and_pyproject() -> None:
+    expected_version = asr.__version__
+    assert expected_version == "4.1.2"
+
+    pyproject = tomllib.loads((REPO_ROOT / "pyproject.toml").read_text(encoding="utf-8"))
+    assert pyproject["project"]["version"] == expected_version
+
+    versioned_manifests = [
+        ".antigravity-plugin/plugin.json",
+        ".claude-plugin/plugin.json",
+        ".claude-plugin/marketplace.json",
+        "plugin.json",
+        ".cursor-plugin/plugin.json",
+        "gemini-extension.json",
+    ]
+    for rel_path in versioned_manifests:
+        data = _load_json(rel_path)
+        assert data.get("version") == expected_version, (
+            f"Version mismatch in {rel_path}: {data.get('version')!r} != {expected_version!r}"
+        )
+
+
+def test_antigravity_plugin_manifest_strict_schema() -> None:
+    data = _load_json(".antigravity-plugin/plugin.json")
+
+    # additionalProperties: false enforcement
+    unknown_keys = set(data.keys()) - ANTIGRAVITY_ALLOWED_KEYS
+    assert not unknown_keys, f"Disallowed keys in .antigravity-plugin/plugin.json: {sorted(unknown_keys)}"
+    assert "skills" not in data, "Omit 'skills' so default skills/ directory is auto-discovered"
+
+    assert data["$schema"] == "https://antigravity.google/schemas/v1/plugin.json"
+    assert data["name"] == "stylus"
+    assert KEBAB_NAME_RE.fullmatch(data["name"])
+
+    display_name = data["displayName"]
+    assert display_name == "Stylus"
+    for banned in ("plugin", "mcp", "antigravity"):
+        assert not display_name.lower().startswith(banned)
+        assert not display_name.lower().endswith(banned)
+
+    description = data["description"]
+    assert isinstance(description, str)
+    assert 120 <= len(description) <= 160, (
+        f"Antigravity description should be 120-160 chars, got {len(description)}"
+    )
+    assert "Comet-3.7-L-12B" in description
+    assert "Comet-3.6-B-12B" in description
+
+    assert data["logo"] == "assets/logo.svg"
+    _assert_safe_repo_asset(data["logo"])
+
+    prompts = data["suggestedPrompts"]
+    assert isinstance(prompts, list) and 1 <= len(prompts) <= 3
+    assert all(isinstance(p, str) and p.strip() for p in prompts)
+
+    author = data["author"]
+    assert isinstance(author, dict)
+    assert set(author.keys()) <= ANTIGRAVITY_AUTHOR_ALLOWED_KEYS
+    assert author == EXPECTED_AUTHOR
+
+    assert data["homepage"] == EXPECTED_REPO_URL
+    assert data["repository"] == EXPECTED_REPO_URL
+    assert data["license"] == EXPECTED_LICENSE
+
+    keywords = data["keywords"]
+    assert isinstance(keywords, list) and len(keywords) >= 3
+    assert all(isinstance(k, str) and KEBAB_NAME_RE.fullmatch(k) for k in keywords)
+
+
+def test_antigravity_mcp_config() -> None:
+    data = _load_json("mcp_config.json")
+    stylus = data["mcpServers"]["stylus"]
+    assert stylus["command"] == "uvx"
+    assert stylus["args"] == ["--from", "${PLUGIN_ROOT}[mcp]", "stylus-mcp"]
+
+
+def test_claude_code_plugin_manifest() -> None:
+    data = _load_json(".claude-plugin/plugin.json")
+    assert data["name"] == "stylus"
+    assert KEBAB_NAME_RE.fullmatch(data["name"])
+    assert data["displayName"] == "Stylus"
+    assert data["version"] == asr.__version__
+    assert data["author"] == EXPECTED_AUTHOR
+    assert data["homepage"] == EXPECTED_REPO_URL
+    assert data["repository"] == EXPECTED_REPO_URL
+    assert data["license"] == EXPECTED_LICENSE
+    assert data["icon"] == "./assets/logo.svg"
+    _assert_safe_repo_asset(data["icon"])
+
+    # Avoid duplicate-component warnings and version-gated schema breakage
+    assert "skills" not in data
+    assert "mcpServers" not in data
+    assert "engines" not in data
+
+
+def test_claude_code_marketplace_manifest() -> None:
+    data = _load_json(".claude-plugin/marketplace.json")
+    marketplace_name = data["name"]
+    assert marketplace_name == "stylus-plugins"
+    assert KEBAB_NAME_RE.fullmatch(marketplace_name)
+    assert marketplace_name not in CLAUDE_RESERVED_MARKETPLACE_NAMES
+    assert marketplace_name != "Misaka16384-stylus"
+
+    assert data["owner"] == EXPECTED_AUTHOR
+    assert isinstance(data["description"], str) and data["description"].strip()
+    assert data["version"] == asr.__version__
+
+    plugins = data["plugins"]
+    assert isinstance(plugins, list) and len(plugins) == 1
+    entry = plugins[0]
+    assert entry["name"] == "stylus"
+    assert entry["source"] == "./"
+    assert entry["displayName"] == "Stylus"
+    assert entry["category"] == "writing"
+    assert isinstance(entry["tags"], list) and len(entry["tags"]) >= 3
+    # Must omit version on entry because .claude-plugin/plugin.json owns version
+    assert "version" not in entry, (
+        "Omit 'version' on Claude marketplace plugin entry to avoid duplicate-version warning"
+    )
+
+
+def test_shared_dot_mcp_json_pep508() -> None:
+    data = _load_json(".mcp.json")
+    stylus = data["mcpServers"]["stylus"]
+    assert stylus["command"] == "uvx"
+    _assert_valid_pep508_uvx_args(stylus["args"])
+
+
+def test_codex_portable_plugin_manifest() -> None:
+    data = _load_json("plugin.json")
+    assert data["$schema"] == "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json"
+    assert data["name"] == "stylus"
+    assert KEBAB_NAME_RE.fullmatch(data["name"])
+    assert data["version"] == asr.__version__
+    assert data["author"] == EXPECTED_AUTHOR
+    assert data["homepage"] == EXPECTED_REPO_URL
+    assert data["repository"] == EXPECTED_REPO_URL
+    assert data["license"] == EXPECTED_LICENSE
+
+    iface = data["extensions"]["com.openai"]["interface"]
+    assert iface["displayName"] == "Stylus"
+    assert isinstance(iface["shortDescription"], str) and iface["shortDescription"].strip()
+    assert isinstance(iface["longDescription"], str) and len(iface["longDescription"]) > len(
+        iface["shortDescription"]
+    )
+    assert iface["developerName"] == "Misaka16384"
+    assert iface["category"] == "Productivity"
+    assert iface["capabilities"] == ["Read", "Write"]
+    assert iface["websiteURL"] == EXPECTED_REPO_URL
+    assert isinstance(iface["defaultPrompt"], list) and len(iface["defaultPrompt"]) == 3
+    assert all(isinstance(p, str) and p.strip() for p in iface["defaultPrompt"])
+    assert HEX_COLOR_RE.fullmatch(iface["brandColor"])
+    assert iface["composerIcon"] == "./assets/logo.svg"
+    assert iface["logo"] == "./assets/logo.svg"
+    _assert_safe_repo_asset(iface["composerIcon"])
+    _assert_safe_repo_asset(iface["logo"])
+
+
+def test_codex_portable_mcp_json() -> None:
+    data = _load_json("mcp.json")
+    assert data["$schema"] == "https://agent-plugins.org/schemas/1.0.0/mcp.schema.json"
+    stylus = data["mcpServers"]["stylus"]
+    assert stylus["type"] == "stdio"
+    assert stylus["command"] == "uvx"
+    _assert_valid_pep508_uvx_args(stylus["args"])
+
+
+def test_codex_agents_marketplace_manifest() -> None:
+    data = _load_json(".agents/plugins/marketplace.json")
+    assert data["name"] == "stylus-plugins"
+    assert KEBAB_NAME_RE.fullmatch(data["name"])
+    assert data["interface"]["displayName"] == "Stylus Plugins"
+
+    plugins = data["plugins"]
+    assert isinstance(plugins, list) and len(plugins) == 1
+    entry = plugins[0]
+    assert entry["name"] == "stylus"
+    assert entry["source"] == {"source": "local", "path": "./"}
+    assert entry["policy"] == {
+        "installation": "AVAILABLE",
+        "authentication": "ON_INSTALL",
+    }
+    assert entry["category"] == "Productivity"
+
+
+def test_cursor_plugin_manifest() -> None:
+    data = _load_json(".cursor-plugin/plugin.json")
+    assert data["name"] == "stylus"
+    assert KEBAB_NAME_RE.fullmatch(data["name"])
+    assert data["displayName"] == "Stylus"
+    assert data["version"] == asr.__version__
+    assert data["author"] == EXPECTED_AUTHOR
+    assert data["homepage"] == EXPECTED_REPO_URL
+    assert data["repository"] == EXPECTED_REPO_URL
+    assert data["license"] == EXPECTED_LICENSE
+    assert data["logo"] == "./assets/logo.svg"
+    _assert_safe_repo_asset(data["logo"])
+
+
+def test_gemini_cli_extension_manifest() -> None:
+    data = _load_json("gemini-extension.json")
+    assert data["name"] == "stylus"
+    assert KEBAB_NAME_RE.fullmatch(data["name"])
+    assert data["version"] == asr.__version__
+    assert isinstance(data["description"], str) and data["description"].strip()
+    stylus = data["mcpServers"]["stylus"]
+    assert stylus["command"] == "uvx"
+    assert stylus["args"] == ["--from", "${extensionPath}[mcp]", "stylus-mcp"]
+
+
+def test_all_referenced_relative_assets_exist_and_stay_inside_repo() -> None:
+    antigravity = _load_json(".antigravity-plugin/plugin.json")
+    claude = _load_json(".claude-plugin/plugin.json")
+    portable = _load_json("plugin.json")
+    cursor = _load_json(".cursor-plugin/plugin.json")
+
+    asset_refs = [
+        antigravity["logo"],
+        claude["icon"],
+        portable["extensions"]["com.openai"]["interface"]["composerIcon"],
+        portable["extensions"]["com.openai"]["interface"]["logo"],
+        cursor["logo"],
+    ]
+    resolved_paths = {_assert_safe_repo_asset(ref) for ref in asset_refs}
+    assert resolved_paths == {(REPO_ROOT / "assets" / "logo.svg").resolve()}
+
+
+def test_logo_svg_is_valid_1_to_1_square_vector() -> None:
+    logo_path = REPO_ROOT / "assets" / "logo.svg"
+    assert logo_path.is_file()
+    svg_text = logo_path.read_text(encoding="utf-8")
+
+    root = ET.fromstring(svg_text)
+    assert root.tag.endswith("svg")
+    assert root.attrib.get("viewBox") == "0 0 256 256"
+    assert root.attrib.get("width") == "256"
+    assert root.attrib.get("height") == "256"
+
+    # Must be pure self-contained vector graphics (no scripts or remote assets)
+    local_tags = {elem.tag.rsplit("}", 1)[-1] for elem in root.iter()}
+    assert "script" not in local_tags
+    assert {"rect", "path", "circle"} <= local_tags
+    for elem in root.iter():
+        for attr_name, attr_val in elem.attrib.items():
+            if attr_name.endswith("href"):
+                assert not attr_val.startswith(("http://", "https://")), (
+                    f"SVG must not reference external URL: {attr_val}"
+                )
+
+
+def test_skill_frontmatter_matches_directory_and_strict_spec() -> None:
+    skill_dir = REPO_ROOT / "skills" / "stylus"
+    skill_md = skill_dir / "SKILL.md"
+    assert skill_md.is_file(), "Canonical skill file skills/stylus/SKILL.md must exist"
+    assert not (REPO_ROOT / "skills" / "academic-style-rewriter").exists(), (
+        "Legacy skills/academic-style-rewriter directory should not exist"
+    )
+
+    frontmatter = _parse_skill_frontmatter(skill_md)
+    assert frontmatter.get("name") == skill_dir.name == "stylus"
+    assert KEBAB_NAME_RE.fullmatch(frontmatter["name"])
+
+    description = frontmatter.get("description")
+    assert isinstance(description, str) and description.strip()
+    assert len(description) <= 1024

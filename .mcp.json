@@ -1,0 +1,12 @@
+{
+  "mcpServers": {
+    "stylus": {
+      "command": "uvx",
+      "args": [
+        "--from",
+        "stylus-asr[mcp] @ git+https://github.com/Misaka16384/stylus.git",
+        "stylus-mcp"
+      ]
+    }
+  }
+}

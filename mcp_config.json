@@ -1,0 +1,12 @@
+{
+  "mcpServers": {
+    "stylus": {
+      "command": "uvx",
+      "args": [
+        "--from",
+        "${PLUGIN_ROOT}[mcp]",
+        "stylus-mcp"
+      ]
+    }
+  }
+}

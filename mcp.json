@@ -1,0 +1,14 @@
+{
+  "$schema": "https://agent-plugins.org/schemas/1.0.0/mcp.schema.json",
+  "mcpServers": {
+    "stylus": {
+      "type": "stdio",
+      "command": "uvx",
+      "args": [
+        "--from",
+        "stylus-asr[mcp] @ git+https://github.com/Misaka16384/stylus.git",
+        "stylus-mcp"
+      ]
+    }
+  }
+}

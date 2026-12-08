@@ -1,0 +1,46 @@
+{
+  "$schema": "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json",
+  "name": "stylus",
+  "version": "4.1.2",
+  "description": "Whole-manuscript LaTeX readability reviewer & Style-First PRL/PRB drafting engine for theoretical physics, powered by Comet-3.7-L-12B & Comet-3.6-B-12B.",
+  "author": {
+    "name": "Misaka16384",
+    "url": "https://github.com/Misaka16384"
+  },
+  "homepage": "https://github.com/Misaka16384/stylus",
+  "repository": "https://github.com/Misaka16384/stylus",
+  "license": "Apache-2.0",
+  "keywords": [
+    "latex",
+    "physics",
+    "academic-writing",
+    "readability",
+    "mcp",
+    "prl",
+    "prb"
+  ],
+  "extensions": {
+    "com.openai": {
+      "interface": {
+        "displayName": "Stylus",
+        "shortDescription": "LaTeX readability reviewer & PRL/PRB drafting engine for physics manuscripts.",
+        "longDescription": "Stylus combines deterministic LaTeX scanning, multimodal figure and PDF typesetting checks, lossless math and citation masking, and Style-First theoretical physics drafting powered by Comet-3.7-L-12B (PRL) and Comet-3.6-B-12B (PRB/PRX) with 100% semantic and LaTeX conservation.",
+        "developerName": "Misaka16384",
+        "category": "Productivity",
+        "capabilities": [
+          "Read",
+          "Write"
+        ],
+        "websiteURL": "https://github.com/Misaka16384/stylus",
+        "defaultPrompt": [
+          "Review this LaTeX physics manuscript for notation consistency, narrative flow, and figure/PDF typesetting readability using Stylus.",
+          "Draft this theoretical physics paragraph in PRL style with Style-First selection and semantic conservation audit via Stylus.",
+          "Inspect the LaTeX build log for undefined citations, overfull hboxes, and typesetting regressions with Stylus."
+        ],
+        "brandColor": "#2563EB",
+        "composerIcon": "./assets/logo.svg",
+        "logo": "./assets/logo.svg"
+      }
+    }
+  }
+}

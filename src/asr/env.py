@@ -1,4 +1,4 @@
-"""Deterministic workspace and serving-environment detection for ASR.
+"""Deterministic workspace and serving-environment detection for Stylus (ASR).
 
 Auto-detects whether the user is operating in:
 - `draft_only`: Default raw paper-draft mode (no `physanchor.toml`; zero PhysAnchor dependency).
@@ -23,7 +23,7 @@ from typing import Any
 import httpx
 
 from asr.colab import detect_colab_cli
-from asr.config import DEFAULT_CONFIG_PATH, AppConfig, load_config
+from asr.config import AppConfig, load_config, resolve_default_config_path
 from asr.hf_space import DEFAULT_API_NAME, normalize_space_url
 from asr.pdf_render import detect_pdf_renderer
 from asr.rules import find_project_rules
@@ -77,19 +77,19 @@ def _detect_hardware_backend_hint(platform_os: str, arch: str) -> str:
         if arch_low in ("arm64", "aarch64"):
             return (
                 "macOS Apple Silicon -> Metal (unified memory; use IQ4_XS on 16 GB or "
-                "Q4_K_M on 24 GB+ with `asr serve-cmd --preset apple-16gb`)"
+                "Q4_K_M on 24 GB+ with `stylus serve-cmd --preset apple-16gb`)"
             )
-        return "macOS x86_64 -> CPU/Metal (consider `asr serve-cmd --preset cpu` or remote server)"
+        return "macOS x86_64 -> CPU/Metal (consider `stylus serve-cmd --preset cpu` or remote server)"
 
     if os_low == "windows":
         if shutil.which("nvidia-smi"):
             return (
                 "Windows -> CUDA (NVIDIA GPU detected via nvidia-smi; use official llama.cpp CUDA "
-                "release, or Vulkan/CPU fallback; pass `--shell powershell` to `asr serve-cmd`)"
+                "release, or Vulkan/CPU fallback; pass `--shell powershell` to `stylus serve-cmd`)"
             )
         return (
             "Windows -> Vulkan / CUDA / CPU (use official llama.cpp Vulkan release for AMD/Intel GPUs, "
-            "CUDA for NVIDIA, or CPU `-ngl 0`; pass `--shell powershell` to `asr serve-cmd`)"
+            "CUDA for NVIDIA, or CPU `-ngl 0`; pass `--shell powershell` to `stylus serve-cmd`)"
         )
 
     if os_low == "linux":
@@ -183,7 +183,7 @@ def _probe_server(server_url: str, timeout: float) -> tuple[bool, list[dict[str,
     except (httpx.HTTPError, OSError) as exc:
         notes.append(
             f"Local inference server not reachable at {server_url} ({exc.__class__.__name__}); "
-            "run `asr serve-cmd` to start llama-server before drafting."
+            "run `stylus serve-cmd` to start llama-server before drafting."
         )
 
     return reachable, adapters, notes
@@ -253,23 +253,23 @@ def _build_recommended_workflow(mode: str, physanchor_toml: str | None) -> list[
         toml_ref = physanchor_toml or "physanchor.toml"
         return [
             f"1. Compute authoritative dynamic grades: `physanchor frontier --manifest {toml_ref} --json > frontier.json`.",
-            f"2. Export Paragraph Skeleton IR: `asr from-physanchor {toml_ref} --eval-json frontier.json --nodes <IDS>` (or mask/distill an existing draft and run `asr check-skeleton`).",
-            "3. Draft Best-of-N candidates: `asr draft --style prl|prb_prx --input <skeleton.txt>`.",
-            f"4. Audit fidelity and ledger alignment: `asr audit --original <orig.tex> --candidate <cand.tex> --skeleton <skel.txt> --physanchor {toml_ref}`.",
+            f"2. Export Paragraph Skeleton IR: `stylus from-physanchor {toml_ref} --eval-json frontier.json --nodes <IDS>` (or mask/distill an existing draft and run `stylus check-skeleton`).",
+            "3. Draft Best-of-N candidates: `stylus draft --style prl|prb_prx --input <skeleton.txt>` (alias: `asr draft --style prl|prb_prx --input <skeleton.txt>`).",
+            f"4. Audit fidelity and ledger alignment: `stylus audit --original <orig.tex> --candidate <cand.tex> --skeleton <skel.txt> --physanchor {toml_ref}` (alias: `asr audit`).",
         ]
     if mode == "physanchor_static":
         toml_ref = physanchor_toml or "physanchor.toml"
         return [
-            f"1. Export Paragraph Skeleton IR statically: `asr from-physanchor {toml_ref} --nodes <IDS>` (or mask/distill an existing draft with `asr mask` -> `asr check-skeleton`).",
-            "2. Draft Best-of-N candidates: `asr draft --style prl|prb_prx --input <skeleton.txt>`.",
-            f"3. Audit candidate against source: `asr audit --original <orig.tex> --candidate <cand.tex> --skeleton <skel.txt> --physanchor {toml_ref}` (dynamic physanchor lint will be skipped gracefully until `physanchor` CLI is installed).",
+            f"1. Export Paragraph Skeleton IR statically: `stylus from-physanchor {toml_ref} --nodes <IDS>` (or mask/distill an existing draft with `stylus mask` -> `stylus check-skeleton`).",
+            "2. Draft Best-of-N candidates: `stylus draft --style prl|prb_prx --input <skeleton.txt>` (alias: `asr draft --style prl|prb_prx --input <skeleton.txt>`).",
+            f"3. Audit candidate against source: `stylus audit --original <orig.tex> --candidate <cand.tex> --skeleton <skel.txt> --physanchor {toml_ref}` (alias: `asr audit`; dynamic physanchor lint will be skipped gracefully until `physanchor` CLI is installed).",
         ]
     return [
-        "1. Mask original draft to lock LaTeX/citations/numbers: `asr mask <orig.tex>`.",
+        "1. Mask original draft to lock LaTeX/citations/numbers: `stylus mask <orig.tex>`.",
         "2. Distill into a Paragraph Skeleton IR (`[ROLE]`, `[POINTS]`, `[CONDITIONS]`, `[CAVEATS]`) preserving all entities, polarity, and caveats.",
-        "3. Gate Step-1 fidelity: `asr check-skeleton --original <orig.tex> --skeleton <skel.txt>`.",
-        "4. Draft Best-of-N candidates in target journal style: `asr draft --style prl|prb_prx --input <skel.txt>`.",
-        "5. Audit final candidate vs original draft: `asr audit --original <orig.tex> --candidate <cand.tex> --skeleton <skel.txt>` and verify every checklist claim is ENTAILED.",
+        "3. Gate Step-1 fidelity: `stylus check-skeleton --original <orig.tex> --skeleton <skel.txt>`.",
+        "4. Draft Best-of-N candidates in target journal style: `stylus draft --style prl|prb_prx --input <skel.txt>` (alias: `asr draft --style prl|prb_prx --input <skel.txt>`).",
+        "5. Audit final candidate vs original draft: `stylus audit --original <orig.tex> --candidate <cand.tex> --skeleton <skel.txt>` (alias: `asr audit`) and verify every checklist claim is ENTAILED.",
     ]
 
 
@@ -332,19 +332,21 @@ def detect_environment(
     if rules_str is not None:
         notes.append(f"Detected project rulebook `.asr-rules.yaml` at {rules_str}.")
     if pdf_renderer_name is not None:
-        notes.append(f"Detected PDF renderer backend `{pdf_renderer_name}` for `asr render-pages`.")
+        notes.append(f"Detected PDF renderer backend `{pdf_renderer_name}` for `stylus render-pages`.")
     else:
         notes.append(
             "No PDF renderer (`pdftoppm`, `mutool`, `pypdfium2`, `fitz`) detected; "
-            "install Poppler or `pypdfium2` to enable `asr render-pages` visual typesetting review."
+            "install Poppler or `pypdfium2` to enable `stylus render-pages` visual typesetting review."
         )
 
     if config_path is not None:
         cfg = load_config(config_path)
-    elif DEFAULT_CONFIG_PATH.is_file():
-        cfg = load_config(DEFAULT_CONFIG_PATH)
     else:
-        cfg = AppConfig()
+        default_cfg_path = resolve_default_config_path()
+        if default_cfg_path.is_file():
+            cfg = load_config(default_cfg_path)
+        else:
+            cfg = AppConfig()
 
     colab_cli_path = detect_colab_cli()
     backend_type = cfg.serving.backend
@@ -358,15 +360,15 @@ def detect_environment(
     elif colab_cli_path:
         notes.append(
             f"`llama-server` not found locally, but `colab` CLI detected at {colab_cli_path} — "
-            "Gemini/Colab subscribers can run `asr colab-serve start --gpu T4` (or `--gpu L4`) + `asr colab-serve tunnel`."
+            "Gemini/Colab subscribers can run `stylus colab-serve start --gpu T4` (or `--gpu L4`) + `stylus colab-serve tunnel`."
         )
     else:
         notes.append(
-            "`llama-server` not found on PATH (install llama.cpp, use `asr colab-serve` with a Gemini/Colab subscription, "
+            "`llama-server` not found on PATH (install llama.cpp, use `stylus colab-serve` with a Gemini/Colab subscription, "
             "or use `--backend hf_space`)."
         )
     if colab_cli_path and llama_server_path:
-        notes.append(f"Detected `colab` CLI at {colab_cli_path} (on-demand Colab GPU serving via `asr colab-serve`).")
+        notes.append(f"Detected `colab` CLI at {colab_cli_path} (on-demand Colab GPU serving via `stylus colab-serve`).")
 
     if backend_type == "hf_space":
         try:

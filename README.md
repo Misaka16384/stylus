@@ -1,125 +1,270 @@
 # Stylus
 
 > **Whole-Manuscript LaTeX Readability Reviewer & Style-First Drafting Engine for Theoretical Physics**
-> Powered by **Comet** (*COndensed Matter Exposition Transformer* — `Comet-12B-PRL` & `Comet-12B-PRB`)
+> Powered by **Comet** (*COndensed Matter Exposition Transformer*) — **`Comet-3.7-L-12B`** (PRL) & **`Comet-3.6-B-12B`** (PRB/PRX)
 
-Cross-platform (**Windows, macOS Apple Silicon, and Linux**), agent-callable **whole-manuscript scientific readability reviewer and journal-style drafting toolchain** (`stylus` / `stylus-mcp`, with `asr` / `asr-mcp` kept as backward-compatible CLI aliases), built around a **Brain — Guardrail — Brush** architecture (**Pure Scientific Readability ONLY — zero color policing, zero anti-AI paranoia; Draft-First by default; `.asr-rules.yaml` and PhysAnchor strictly optional**):
+[![Release](https://img.shields.io/badge/release-v4.1.2-blue)](https://github.com/Misaka16384/stylus/releases/tag/v4.1.2)
+[![License](https://img.shields.io/badge/license-Apache--2.0-green)](LICENSE)
+[![Python](https://img.shields.io/badge/python-%3E%3D3.11-blue)](#installation--agent-plugin-setup)
+[![Platforms](https://img.shields.io/badge/platform-Windows%20%7C%20macOS%20%7C%20Linux-lightgrey)](#local-serving-quickstart-llama-server-multi-lora)
 
-1. **Upstream Agent (Brain)**: runs `detect-env`; on whole manuscripts executes **Phase 1 Macro Review** (`scan-paper` Layers A+B+C + multimodal visual/typesetting review via `render-pages` + Two-Phase confirmation or `auto` mode); then runs **Phase 2 Micro Prose** by stripping drafts into a lossless Paragraph Skeleton IR with transparent `[[...]]` term locks, selecting the best authentic journal voice under **Style-First Best-of-4 + Minimal-Span Surgical Repair**, verifying every claim is `ENTAILED` against the deterministic audit checklist, and closing the section/manuscript loop via `stylus check-build` → `stylus render-pages` ([`SKILL.md`](skills/academic-style-rewriter/SKILL.md)).
-2. **Deterministic Guardrail Layer (`stylus` / `asr` CLI core + thin `stylus-mcp` / `asr-mcp` server, 11 tools)**:
-   - **Auto-environment detection (`stylus detect-env`)**: detects `draft_only` (default), `physanchor_static`, or `physanchor_full`, auto-discovers optional `.asr-rules.yaml`, detects available PDF renderers (`pdftoppm` / `mutool` / `pypdfium2` / `fitz`), reports OS/architecture and hardware backend hint (Metal / CUDA / Vulkan / CPU), and probes local `llama-server`, Google Colab CLI, or hosted `hf_space`;
-   - **Whole-Manuscript Multi-File Scanner (`stylus scan-paper`)**: recursively resolves `\input`/`\include` + custom preamble macros across main text and optional Supplemental Material (`--sm`) for **Layer A** (symbol first-use definitions, main-text acronym reset independent of Abstract, two-category vague AI metaphors vs unpackable coined compounds, optional `.asr-rules.yaml`), **Layer B** (section/`\letterhead` tree, buried main results, formalism walls, SM TOC bloat & reliance), and **Layer C** (figure captions, missing assets, subfigure `(a)` vs `a)` consistency, PDF readiness), exporting `paper_context.json` (`--export-context`);
-   - **Cross-Platform PDF Page Renderer (`stylus render-pages`)**: renders compiled manuscript PDF pages to PNGs for multimodal layout, equation margin-overflow, table clipping, and figure legibility inspection (zero color policing);
-   - **Two-Layer Readability Rules (`.asr-rules.yaml`)**: strictly universal scientific readability defaults out of the box, plus optional per-project/group rulebooks (see [`configs/rules/group_rules.example.yaml`](configs/rules/group_rules.example.yaml));
-   - **Brace-balanced LaTeX/Markdown Masker** (`<DMATH_k>`, `<MATH_k>`, `<CITE_k>`, `<REF_k>`, `<LABEL_k>`, `<MACRO_k>`, `<NUM_k>`, `<COMMENT_k>`) shared identically between training preprocessing and inference (UTF-8 and LF/CRLF safe);
-   - **Transparent Term Locking & Canonical Restoration (`[[...]]` / `[LOCKED_TERMS]`)**: marks exact proper nouns & critical physics qualifiers (e.g., `[[Lieb--Schultz--Mattis]]`, `[[linear system size]]`, `[[coherence]]`, `[[C1S2]]`), strips markers to plain English *before* the 12B Brush (zero OOD tokens, zero grammar damage), canonically restores exact spelling/hyphens post-generation (`canonical_restorations`), and hard-enforces presence via `MISSING_LOCKED_TERM` in `stylus audit`;
-   - **Step-1 Skeleton Gate (`stylus check-skeleton`)**: blocks Original Draft → Skeleton drift (100% entity conservation, transparent `[[...]]` extraction, drift alerts, and input vague-phrase surfacing);
-   - **Style-First Best-of-N (`N=4`) & Multi-Adapter Brush Sampling (`stylus draft`)**: defaults to `selection_mode="style_first"` with deterministic safe auto-repairs (`dmath_spacing`, `latex_quote_balance`, `eqref_parens`), anti-echo & pure style scoring (`style_penalty`, `adjacent_4gram_repeats`, `long_parenthetical_count`), deduplication, `best_style_index` vs `best_clean_index`, and explicit `repair_needed` tags for minimal-span surgical repair; supports Mixed-Adapter Best-of-N (`--mix prb_prx:2,prl:2` or `mix_styles`) and `llama-server` runtime additive multi-LoRA (`lora_adapters`) over local `llama-server`, Google Colab CLI (`stylus colab-serve`), OpenAI-compatible servers, or **Hugging Face Spaces ZeroGPU** (`--backend hf_space`);
-   - **Context-Aware Cross-Step Audit (`stylus audit --context`)**: order-independent math/BibTeX/ref/label/macro/number conservation, **8 deterministic semantic drift alerts** (`NEGATION_SHIFT`, `QUANTIFIER_SHIFT`, `DROPPED_CONDITION`, `CERTAINTY_INFLATION`, `MISSING_TERMS` with `approved_rephrases` exemption, hard-failing `MISSING_LOCKED_TERM`, `SIGN_OR_BOUND_SHIFT`, `DEPRECATED_TERM_RETAINED`), advisory readability + `.asr-rules.yaml` lint, optional `physanchor lint`, and a structured sentence/bullet `claim_checklist`;
-   - **Compile-Loop LaTeX Build & `.log` Regression Checker (`stylus check-build`)**: cross-platform deterministic TeX `.log` parser and optional local build runner (`--log-only` default or `--run-build` via `latexmk`/`pdflatex`/`xelatex`/`lualatex`) catching TeX errors, undefined references/citations, multiply-defined labels, overfull `\hbox` overflows (`>=5` pt default), and journal page limits (`--page-limit 4` for PRL), outputting `suggested_render_pages` for targeted `stylus render-pages` inspection.
-3. **Local or Cloud Small Model (Brush — `Comet-12B`)**: 1 shared **`google/gemma-4-12B` Base** model + hot-swapped lightweight **Comet** (*COndensed Matter Exposition Transformer*) LoRA adapters (**`Comet-12B-PRL`** & **`Comet-12B-PRB`**, plus optional `--mix` or runtime additive `lora_adapters`) configured in [`configs/styles.yaml`](configs/styles.yaml).
+**Stylus** (`stylus` / `stylus-mcp`, with backward-compatible legacy aliases `asr` / `asr-mcp`) is a cross-platform, agent-callable scientific writing and readability toolchain built around a **Brain — Guardrail — Brush** architecture.
 
-> **Zero-Dependency Optional Extensions:** Neither `.asr-rules.yaml` nor `physanchor.toml` is required. When placed in a manuscript folder (or parent directory), Stylus discovers them automatically. Every `stylus` / `stylus-mcp` command below also works identically under the legacy `asr` / `asr-mcp` alias.
+> **Core Philosophy — Pure Scientific Readability ONLY:**
+> Every macro and micro recommendation aims strictly at scientific precision, logical clarity, notation transparency, and typesetting legibility for a working physicist — **zero color policing, zero anti-AI paranoia**. Works **Draft-First** out of the box on any `.tex` project or single paragraph; both `.asr-rules.yaml` (group conventions) and `PhysAnchor` (formal derivation ledger) are strictly optional and auto-detected when present.
 
----
+### Architecture: Brain — Guardrail — Brush
 
-## Comet-12B Active Champion Release Models (*COndensed Matter Exposition Transformer*)
-
-- **Base Model:** **`google/gemma-4-12B`** (**Base ONLY — NEVER `-it`!**), e.g., `Xylolabs/gemma-4-12B-GGUF` (Apache 2.0, ungated).
-- **Comet-12B LoRA Adapters** (GGUF `f16`, 125 MB each for local `llama-server` & Colab CLI; PEFT safetensors tarballs for Hugging Face Spaces ZeroGPU; verified on unchanged 80-row held-out blind evals & 4 independent double-blind referees):
-
-| Model Name | Style | `lora_id` | Local Path (`styles.yaml`) | Active Champion Filename | Size | Blind Eval Pass@1 | Blind Eval Pass@4 | Group Pass@1 | Double-Blind Referees (80-row) |
-|---|---|---:|---|---|---:|---:|---:|---:|---|
-| **`Comet-12B-PRL`** | `prl` | `0` | `models/loras/asr-prl.gguf` | `asr-gemma4-12b-prl-dpo-v3_7-f16.gguf` *(promoted)* | 125 MB | **97.50%** *(cand 98.44%, 0.0% AI-ism)* | **100.0%** | **90.0%** *(curated 100%)* | **46–34 vs v3.6_iter** *(22–12 strong, **15–5 group**, 0 referee losses)* |
-| **`Comet-12B-PRB`** | `prb_prx` | `1` | `models/loras/asr-prb_prx.gguf` | `asr-gemma4-12b-prb_prx-dpo-v3_6_2x-f16.gguf` *(retained)* | 125 MB | **98.75%** | **100.0%** | **40/40 (100%)** | **44–36 vs v3.7** *(and 50–30 vs v3.5; v3.7 & SVD archived without promotion)* |
+1. **Upstream Agent (Brain)** — Orchestrates the end-to-end review via [`skills/stylus/SKILL.md`](skills/stylus/SKILL.md):
+   - Runs `stylus detect-env`; on whole manuscripts executes **Phase 1 Macro Review** (`scan-paper` Layers A+B+C + multimodal typesetting/figure legibility review via `render-pages` with Two-Phase author confirmation or unattended `auto` mode).
+   - Runs **Phase 2 Micro Prose** paragraph-by-paragraph: distills raw drafts into a lossless Paragraph Skeleton IR with transparent `[[...]]` term locks, selects the strongest authentic journal voice under **Style-First Best-of-4 + Minimal-Span Surgical Repair**, verifies 100% `ENTAILED` claim fidelity against the deterministic audit checklist, and closes the compile loop via `stylus check-build` → `stylus render-pages`.
+2. **Deterministic Guardrail Layer (`stylus` CLI + `stylus-mcp` server, 11 tools)** — Zero LLM guesswork on structure, math, or citations:
+   - **Auto-Environment Detection (`stylus detect-env`)**: detects workspace mode (`draft_only`, `physanchor_static`, `physanchor_full`), `.asr-rules.yaml`, PDF renderers (`pdftoppm` / `mutool` / `pypdfium2` / `fitz`), OS/architecture & hardware hint (Metal / CUDA / Vulkan / CPU), and local `llama-server`, Google Colab CLI, or Hugging Face Spaces endpoints.
+   - **Multi-File Whole-Manuscript Scanner (`stylus scan-paper`)**: recursively resolves `\input`/`\include` + custom preamble macros across main text and optional Supplemental Material (`--sm`) for **Layer A** (symbol first-use definitions, main-text acronym reset independent of Abstract, vague metaphors vs. unpackable coined compounds, optional `.asr-rules.yaml`), **Layer B** (section/`\letterhead` tree, buried main results, formalism walls, SM bloat/dependence), and **Layer C** (figure captions, missing assets, subfigure label consistency, PDF readiness), exporting `paper_context.json`.
+   - **PDF Page Renderer (`stylus render-pages`)**: renders compiled PDF pages to PNGs for multimodal equation-overflow, table-clipping, and figure-legibility inspection (zero color policing).
+   - **Lossless LaTeX/Markdown Masker (`stylus mask` / `unmask`)**: brace-balanced placeholders (`<DMATH_k>`, `<MATH_k>`, `<CITE_k>`, `<REF_k>`, `<LABEL_k>`, `<MACRO_k>`, `<NUM_k>`, `<COMMENT_k>`) shared identically between training preprocessing and inference (UTF-8 and LF/CRLF safe).
+   - **Transparent Term Locking (`[[...]]` / `[LOCKED_TERMS]`)**: locks exact proper nouns and precision physics qualifiers (e.g., `[[Lieb--Schultz--Mattis]]`, `[[linear system size]]`, `[[coherence]]`, `[[C1S2]]`), strips markers to plain English *before* the 12B Brush (zero OOD tokens, zero grammar distortion), canonically restores exact spelling/hyphens post-generation (`canonical_restorations`), and hard-enforces presence via `MISSING_LOCKED_TERM` in `stylus audit`.
+   - **Step-1 Skeleton Gate (`stylus check-skeleton`)**: blocks Original → Skeleton drift (100% entity conservation, transparent `[[...]]` extraction, drift alerts, input vague-phrase surfacing).
+   - **Style-First Best-of-4 & Multi-Adapter Brush Sampling (`stylus draft`)**: defaults to `selection_mode="style_first"` with deterministic safe auto-repairs (`dmath_spacing`, `latex_quote_balance`, `eqref_parens`), anti-echo style scoring (`style_penalty`, `adjacent_4gram_repeats`, `long_parenthetical_count`), deduplication, `best_style_index` vs. `best_clean_index`, explicit `repair_needed` tags for minimal-span surgical repair, Mixed-Adapter Best-of-N (`--mix prb_prx:2,prl:2`), and `llama-server` runtime additive multi-LoRA (`lora_adapters`).
+   - **Context-Aware Cross-Step Audit (`stylus audit --context`)**: order-independent LaTeX/BibTeX/ref/label/macro/number conservation, **8 deterministic drift alerts** (`NEGATION_SHIFT`, `QUANTIFIER_SHIFT`, `DROPPED_CONDITION`, `CERTAINTY_INFLATION`, `MISSING_TERMS` with `approved_rephrases` exemption, hard-failing `MISSING_LOCKED_TERM`, `SIGN_OR_BOUND_SHIFT`, `DEPRECATED_TERM_RETAINED`), advisory readability + `.asr-rules.yaml` lint, optional `physanchor lint`, and structured sentence/bullet `claim_checklist`.
+   - **Compile-Loop LaTeX Regression Checker (`stylus check-build`)**: deterministic `.log` parser (`--log-only` default) and optional local compiler (`--run-build` via `latexmk`/`pdflatex`/`xelatex`/`lualatex`) catching TeX errors, undefined refs/citations, multiply-defined labels, overfull `\hbox` (`>=5` pt default), and journal page limits (`--page-limit 4` for PRL), emitting `suggested_render_pages` for targeted `stylus render-pages` verification.
+3. **Small Local or Cloud Model (Brush — Comet)** — 1 shared **`google/gemma-4-12B` Base** model (Apache-2.0, **never `-it`**) + lightweight `r=16` f16 GGUF LoRA adapters (**`Comet-3.7-L-12B`** & **`Comet-3.6-B-12B`**) configured in [`configs/styles.yaml`](configs/styles.yaml).
 
 ---
 
-## Installation
+## Installation & Agent Plugin Setup
 
-Works identically on **Windows, macOS, and Linux** (Python `>= 3.11`, [`uv`](https://docs.astral.sh/uv/)):
+Works identically on **Windows, macOS (Apple Silicon / Intel), and Linux** with Python `>= 3.11` and [`uv`](https://docs.astral.sh/uv/). Stylus ships native plugin manifests, an Open Agent Skill ([`skills/stylus/SKILL.md`](skills/stylus/SKILL.md)), an 11-tool MCP server (`stylus-mcp`), a standalone CLI (`stylus`), and a built-in zero-Node cross-platform agent installer (`stylus install-agent`).
+
+### 1. One-Command Native Agent Plugins (Skill + 11-Tool MCP Server)
+
+#### Google Antigravity *(App, CLI, IDE — native `.antigravity-plugin/plugin.json` + `mcp_config.json` + `skills/stylus/SKILL.md`)*
 
 ```bash
-# Core deterministic CLI (`stylus` / `asr`)
+agy plugin install https://github.com/Misaka16384/stylus
+```
+
+*(Bundles the `/stylus` skill and `stylus` MCP server automatically; also supports `/plugin install` or copying into `.agents/plugins/` / `~/.gemini/config/plugins/`.)*
+
+#### Claude Code *(CLI, VS Code, Desktop, Cowork — native `.claude-plugin/plugin.json` + `.claude-plugin/marketplace.json` + `.mcp.json` + `skills/stylus/SKILL.md`)*
+
+```bash
+claude plugin marketplace add Misaka16384/stylus && claude plugin install stylus@stylus-plugins
+```
+
+*(Or inside Claude Code chat: `/plugin marketplace add Misaka16384/stylus` → `/plugin install stylus@stylus-plugins`.)*
+
+#### OpenAI Codex *(Codex CLI, IDE Extension, ChatGPT Desktop — native `plugin.json` + `mcp.json` + `.agents/plugins/marketplace.json` + `skills/stylus/SKILL.md`)*
+
+```bash
+codex plugin marketplace add Misaka16384/stylus
+```
+
+*(Or Codex CLI skill + MCP one-liner: `npx skills add Misaka16384/stylus -a codex && codex mcp add stylus -- uvx --from "stylus-asr[mcp] @ git+https://github.com/Misaka16384/stylus.git" stylus-mcp`)*
+
+#### Gemini CLI *(native `gemini-extension.json` + `skills/stylus/SKILL.md`)*
+
+```bash
+gemini extensions install https://github.com/Misaka16384/stylus
+```
+
+#### Cursor, GitHub Copilot, Windsurf, OpenCode, Cline, Roo Code & Any Other Agent
+
+Choose either zero-clone one-command installer:
+
+1. **Via Open Agent Skills (`npx skills`, Node.js):**
+
+   ```bash
+   npx skills add Misaka16384/stylus            # interactive / all detected agents (Cursor, Copilot, Windsurf, OpenCode, etc.)
+   npx skills add Misaka16384/stylus -a cursor  # target a specific agent
+   ```
+
+2. **Via Built-In Python Installer (zero Node.js, cross-platform Windows / macOS / Linux):**
+
+   ```bash
+   uvx --from "git+https://github.com/Misaka16384/stylus.git" stylus install-agent --agent auto --with-mcp
+   # Or target specific agents: --agent claude,antigravity,codex,cursor,copilot,windsurf,opencode,generic,all
+   ```
+
+### 2. Python CLI (`stylus` & legacy alias `asr`)
+
+Install globally as a `uv` tool (works from any manuscript directory out of the box):
+
+```bash
+uv tool install git+https://github.com/Misaka16384/stylus.git
+stylus --version   # Stylus 4.1.2 (Comet-3.7-L-12B / Comet-3.6-B-12B)
+stylus --help
+```
+
+Or clone the repository (recommended if you want local `models/`, custom `configs/styles.yaml`, or tests):
+
+```bash
+git clone https://github.com/Misaka16384/stylus.git
+cd stylus
 uv sync
 
-# With MCP stdio server (`stylus-mcp` / `asr-mcp`)
+# With MCP stdio server (`stylus-mcp` / `asr-mcp`):
 uv sync --extra mcp
 
-# With dev/test dependencies
+# With dev/test dependencies:
 uv sync --dev
+```
+
+*(Inside a cloned repo, prefix commands with `uv run stylus ...` or activate `.venv`. Every `stylus` command also works identically as `asr`.)*
+
+### 3. Manual MCP Server Config (`stylus-mcp`, 11 Tools)
+
+Stylus ships a thin, zero-duplicated-logic MCP stdio server (`stylus-mcp`, backward-compatible alias `asr-mcp`) supporting both **`mcp 2.x` (`MCPServer`)** and **`mcp 1.x` (`FastMCP`)** — passing strings directly with zero temp files.
+
+Zero-clone MCP JSON config (paste into **Claude Code, Cursor, Antigravity, Codex, Windsurf**, or any MCP client):
+
+```json
+{
+  "mcpServers": {
+    "stylus": {
+      "command": "uvx",
+      "args": [
+        "--from",
+        "stylus-asr[mcp] @ git+https://github.com/Misaka16384/stylus.git",
+        "stylus-mcp"
+      ]
+    }
+  }
+}
+```
+
+- **Local git checkout:** use `"command": "uv"` and `"args": ["run", "--directory", "/path/to/stylus", "stylus-mcp"]` *(on Windows, use forward slashes like `C:/path/to/stylus` or escaped backslashes)*.
+- **Global tool install (`uv tool install --with mcp git+https://github.com/Misaka16384/stylus.git`):** use `"command": "stylus-mcp"` and `"args": []` (pass `["--config", "/path/to/styles.yaml"]` or set `STYLUS_CONFIG` / `ASR_CONFIG` for custom configs).
+- Legacy `"asr-mcp"` works identically.
+
+---
+
+## Comet Model Weights (GitHub Releases `v4.1.2`)
+
+**Comet** (*COndensed Matter Exposition Transformer*) consists of lightweight `r=16` `f16` GGUF LoRA adapters trained on **`google/gemma-4-12B` Base** (**Apache-2.0 — Base ONLY, never `-it`!**) and verified on unchanged 80-row held-out blind evaluations plus 4-referee double-blind comparisons:
+
+| Model | Style Key (`lora_id`) | Target Journal | Release Asset (`configs/styles.yaml` default) | Size | 80-Row Blind Eval | 4-Referee Double-Blind |
+|---|---|---|---|---:|---|---|
+| **`Comet-3.7-L-12B`** | `prl` (`0`) | *Physical Review Letters* (Short Letter) | [`comet-3.7-L-12B-f16.gguf`](https://github.com/Misaka16384/stylus/releases/download/v4.1.2/comet-3.7-L-12B-f16.gguf) (`models/loras/comet-3.7-L-12B-f16.gguf`) | **126 MB** | **Pass@1: 97.50%** (78/80) · **Pass@4: 100.0%** (80/80) · cand_pass: 98.44% (315/320) · AI-ism: **0.00%** | **46–34** vs. prior champion (**22–12** strong wins) |
+| **`Comet-3.6-B-12B`** | `prb_prx` (`1`) | *Physical Review B / X* (Long Paper) | [`comet-3.6-B-12B-f16.gguf`](https://github.com/Misaka16384/stylus/releases/download/v4.1.2/comet-3.6-B-12B-f16.gguf) (`models/loras/comet-3.6-B-12B-f16.gguf`) | **126 MB** | **Pass@1: 98.75%** (79/80) · **Pass@4: 100.0%** (80/80) · cand_pass: 96.88% (310/320) · AI-ism: **0.00%** | Retained over `v3.7` (**44–36** blind eval) |
+
+**SHA-256 Checksums** ([`SHA256SUMS.txt`](https://github.com/Misaka16384/stylus/releases/download/v4.1.2/SHA256SUMS.txt)):
+
+```text
+63e1210c06f9a0b5823402829e832d2f867f8fc3538831da96bf1baa5a41edfa  comet-3.7-L-12B-f16.gguf
+eebea89aa842485e1545c19821960600bd6cfb6e582c742afb234d678daa43ea  comet-3.6-B-12B-f16.gguf
+```
+
+### Download & Verify Comet LoRA Weights
+
+**Option A — One-command via GitHub CLI (`gh`):**
+
+```bash
+mkdir -p models/loras
+gh release download v4.1.2 -R Misaka16384/stylus -D models/loras
+(cd models/loras && sha256sum -c SHA256SUMS.txt)   # macOS: shasum -a 256 -c SHA256SUMS.txt
+```
+
+**Option B — Direct `curl -fL` (macOS / Linux):**
+
+```bash
+mkdir -p models/loras
+curl -fL -o models/loras/comet-3.7-L-12B-f16.gguf \
+  https://github.com/Misaka16384/stylus/releases/download/v4.1.2/comet-3.7-L-12B-f16.gguf
+curl -fL -o models/loras/comet-3.6-B-12B-f16.gguf \
+  https://github.com/Misaka16384/stylus/releases/download/v4.1.2/comet-3.6-B-12B-f16.gguf
+curl -fL -o models/loras/SHA256SUMS.txt \
+  https://github.com/Misaka16384/stylus/releases/download/v4.1.2/SHA256SUMS.txt
+(cd models/loras && sha256sum -c SHA256SUMS.txt)
+```
+
+**Windows (PowerShell):**
+
+```powershell
+New-Item -ItemType Directory -Force models\loras | Out-Null
+Invoke-WebRequest -Uri https://github.com/Misaka16384/stylus/releases/download/v4.1.2/comet-3.7-L-12B-f16.gguf -OutFile models\loras\comet-3.7-L-12B-f16.gguf
+Invoke-WebRequest -Uri https://github.com/Misaka16384/stylus/releases/download/v4.1.2/comet-3.6-B-12B-f16.gguf -OutFile models\loras\comet-3.6-B-12B-f16.gguf
+Get-FileHash models\loras\comet-3.7-L-12B-f16.gguf, models\loras\comet-3.6-B-12B-f16.gguf -Algorithm SHA256
+```
+
+### Download the Base Model (`google/gemma-4-12B` Base GGUF)
+
+> **CRITICAL — Base Checkpoint ONLY:** Always use **`google/gemma-4-12B` Base** (Apache-2.0, ungated) — **NEVER** `gemma-4-12B-it`! Comet LoRAs are trained strictly on the Base model's completion distribution; loading an instruction-tuned (`-it`) checkpoint degrades prose fidelity and placeholder conservation.
+
+Download a quantized GGUF of **`google/gemma-4-12B` Base** (e.g., from `Xylolabs/gemma-4-12B-GGUF`) matching your VRAM/RAM tier and place or symlink it at `models/base.gguf` *(or pass `--model <path>` to `stylus serve-cmd`)*:
+
+```bash
+mkdir -p models
+# 12–24 GB+ VRAM or 24 GB+ Apple Silicon Mac (6.87 GiB):
+curl -fL -o models/gemma-4-12B-Q4_K_M.gguf \
+  https://huggingface.co/Xylolabs/gemma-4-12B-GGUF/resolve/main/gemma-4-12B-Q4_K_M.gguf
+ln -sf gemma-4-12B-Q4_K_M.gguf models/base.gguf
+
+# 8 GB discrete GPU or 16 GB Apple Silicon Mac (6.18 GiB):
+# curl -fL -o models/gemma-4-12B-IQ4_XS.gguf \
+#   https://huggingface.co/Xylolabs/gemma-4-12B-GGUF/resolve/main/gemma-4-12B-IQ4_XS.gguf
+# ln -sf gemma-4-12B-IQ4_XS.gguf models/base.gguf
+```
+
+### Zero-Local-GPU Quickstart (`stylus colab-serve`)
+
+No local GPU and don't want to download 7 GB locally? If you have a **Google AI Pro / Ultra (Gemini)** or **Google Colab** subscription, **`stylus colab-serve start`** automatically fetches **`google/gemma-4-12B` Base** *and* both **`Comet-3.7-L-12B`** / **`Comet-3.6-B-12B`** GGUFs directly from GitHub Releases `v4.1.2` onto an on-demand Colab GPU and tunnels it privately to `http://127.0.0.1:8080`:
+
+```bash
+uv tool install --with keyrings.alt google-colab-cli
+colab login
+stylus colab-serve start --gpu T4 --no-json   # auto-fetches Comet v4.1.2 GGUFs if local files are absent
+stylus colab-serve tunnel                     # run in a second terminal (Colab :18080 -> local :8080)
+# ... draft normally with `stylus draft` or `stylus-mcp` ...
+stylus colab-serve stop --no-json             # stop immediately when done (0.00 CU/hr!)
 ```
 
 ---
 
-## Local Serving Quickstart (`llama-server` Multi-LoRA — Windows / macOS / Linux / CPU)
+## Local Serving Quickstart (`llama-server` Multi-LoRA)
 
-Ollama `>= 0.34.1` removed Modelfile `ADAPTER` support. Run **`llama-server` (`llama.cpp >= 1.1`)** to serve **1 shared Base GGUF + multiple hot-swapped LoRA adapters** with concurrent Best-of-N batching. *(No local GPU? Jump to [Cloud Option: Hugging Face Spaces (ZeroGPU)](#cloud-option-hugging-face-spaces-zerogpu).)*
+Ollama `>= 0.34.1` removed Modelfile `ADAPTER` support. Run **`llama-server` (`llama.cpp >= 1.1`)** to serve **1 shared Base GGUF + multiple hot-swapped Comet LoRA adapters** with concurrent Best-of-N batching.
 
-### Critical `llama.cpp >= 1.1` Rules (Verified Live on `llama.cpp 1.1.1-dev`)
+### Critical `llama.cpp >= 1.1` Rules
 
 1. **Base checkpoint ONLY:** Always load `google/gemma-4-12B` Base GGUF — **never** `gemma-4-12B-it`.
 2. **Comma-separated multi-LoRA:** Pass all adapters in a **single** `--lora` flag separated by commas:
-   `--lora models/loras/asr-prl.gguf,models/loras/asr-prb_prx.gguf`
+   `--lora models/loras/comet-3.7-L-12B-f16.gguf,models/loras/comet-3.6-B-12B-f16.gguf`
    *(Repeating `--lora` twice drops the first adapter! In Windows PowerShell, wrap the comma-separated list in double quotes `"..."` so `,` is not parsed as PowerShell's array operator.)*
-3. **Context per slot:** `--ctx-size` is split across `--parallel` slots. Always keep `ctx_size / parallel >= 1024` (e.g., `--ctx-size 4096 --parallel 4` or `--ctx-size 2048 --parallel 2`) together with `--flash-attn on --cache-type-k q8_0 --cache-type-v q8_0`.
+3. **Context per slot:** `--ctx-size` is split across `--parallel` slots. Always keep `ctx_size / parallel >= 1024` (e.g., `--ctx-size 4096 --parallel 4` or `--ctx-size 2048 --parallel 2`) with `--flash-attn on --cache-type-k q8_0 --cache-type-v q8_0`.
 
 ### Hardware & Quantization Matrix
 
 | Platform / Hardware Tier | Recommended Base Model (`google/gemma-4-12B`) | Preset / Backend | Key Flags | Memory & Verified Benchmark |
 |---|---|---|---|---|
-| **8 GB Discrete GPU** *(Windows/Linux: NVIDIA CUDA, AMD RDNA / Intel Vulkan)* | `gemma-4-12B-IQ4_XS.gguf` (6.18 GiB) | `--preset 8gb` | `--n-gpu-layers 99 --ctx-size 2048 --parallel 2` | Verified **7,308 MiB** VRAM, **64/64 (100.0%)** pass (`prose_penalty = 0.0`, zero drop vs bf16) |
+| **8 GB Discrete GPU** *(Windows/Linux: NVIDIA CUDA, AMD RDNA / Intel Vulkan)* | `gemma-4-12B-IQ4_XS.gguf` (6.18 GiB) | `--preset 8gb` | `--n-gpu-layers 99 --ctx-size 2048 --parallel 2` | Verified **7,308 MiB** VRAM, **64/64 (100.0%)** pass (`prose_penalty = 0.0`, zero drop vs. bf16) |
 | **8 GB Discrete GPU — Tight Desktop Fallback** *(if OS desktop uses >1 GB VRAM)* | `gemma-4-12B-Q3_K_M.gguf` (5.67 GiB) | `--preset 8gb` | `--n-gpu-layers 99 --ctx-size 2048 --parallel 2` | Verified **6,786 MiB** VRAM, **98.4%** cand pass / **100%** Pass@4 |
-| **16 GB Apple Silicon Mac** *(M1/M2/M3/M4, Metal unified memory)* | `gemma-4-12B-IQ4_XS.gguf` (6.18 GiB) | `--preset apple-16gb` | `--n-gpu-layers 99 --ctx-size 2048 --parallel 2` | ~7.3 GB unified memory (comfortable headroom for macOS + editor) |
+| **16 GB Apple Silicon Mac** *(M1/M2/M3/M4, Metal unified memory)* | `gemma-4-12B-IQ4_XS.gguf` (6.18 GiB) | `--preset apple-16gb` | `--n-gpu-layers 99 --ctx-size 2048 --parallel 2` | ~7.3 GB unified memory (headroom for macOS + editor) |
 | **12–24 GB+ Discrete GPU** *(Windows/Linux: CUDA / Vulkan / ROCm)* **or 24 GB+ Apple Silicon Mac** *(Metal)* | `gemma-4-12B-Q4_K_M.gguf` (6.87 GiB) | `--preset 12gb` *(or `default`)* | `--n-gpu-layers 99 --ctx-size 4096 --parallel 4` | Verified **8,376 MiB** VRAM, **64/64 (100.0%)** pass, ~10–13 s per Best-of-4 |
-| **CPU-Only Fallback** *(Windows / macOS / Linux, 16+ GB RAM)* | `gemma-4-12B-IQ4_XS.gguf` or `Q4_K_M.gguf` | `--preset cpu` | `--n-gpu-layers 0 --ctx-size 2048 --parallel 1` | Works without a GPU (slower; consider `--n 2` when drafting) |
-| **Cloud — Hugging Face Spaces (ZeroGPU)** *(no local GPU required)* | `google/gemma-4-12B` Base (bf16 PEFT) | `--backend hf_space` ([`deploy/hf_space/`](deploy/hf_space/)) | Local masking before HTTP; optional `HF_TOKEN` | Uses your HF ZeroGPU quota; Space only sees `<MATH_k>` placeholders |
-| **Cloud — On-Demand Google Colab** *(T4 16 GB / L4 24 GB)* | `gemma-4-12B-Q4_K_M.gguf` | [`colab_serve_llama.sh`](scripts/colab_serve_llama.sh) | `--n-gpu-layers 99 --ctx-size 4096 --parallel 4` | Remote GPU over local SSH tunnel (`PORT=18080` default) |
+| **CPU-Only Fallback** *(Windows / macOS / Linux, 16+ GB RAM)* | `gemma-4-12B-IQ4_XS.gguf` or `Q4_K_M.gguf` | `--preset cpu` | `--n-gpu-layers 0 --ctx-size 2048 --parallel 1` | Works without a GPU (slower; consider `--n 2`) |
+| **Cloud — On-Demand Google Colab** *(T4 16 GB / L4 24 GB)* | `gemma-4-12B-Q4_K_M.gguf` | `stylus colab-serve` | Auto-fetches Comet `v4.1.2` GGUFs; SSH tunnel `:18080` → `:8080` | Fast ~7 s binary boot, zero local GPU or downloads |
+| **Cloud — Hugging Face Spaces (ZeroGPU)** *(no local GPU required)* | `google/gemma-4-12B` Base (bf16 PEFT) | `--backend hf_space` ([`deploy/hf_space/`](deploy/hf_space/)) | Local masking before HTTP; optional `HF_TOKEN` | Space only sees `<MATH_k>` placeholders |
 
-### Step 1: Install `llama-server` (`llama.cpp >= 1.1`)
+### Install & Launch `llama-server`
 
-- **macOS (Apple Silicon / Metal):** `brew install llama.cpp` *(Metal GPU acceleration is enabled automatically)*.
-- **Windows (NVIDIA CUDA / AMD & Intel Vulkan / CPU):** Download the official prebuilt `llama.cpp` GitHub Release zip matching your GPU (`cuda` for NVIDIA, `vulkan` for AMD/Intel GPUs — no ROCm setup needed, or CPU) and add the extracted folder to `PATH`.
-- **Linux (NVIDIA CUDA / AMD & Intel Vulkan / ROCm / CPU):** Download the official prebuilt `llama.cpp` GitHub Release (`cuda` or `vulkan` — no ROCm setup needed for AMD Vulkan), or build with CMake (`-DGGML_CUDA=ON`, `-DGGML_VULKAN=ON`, or `-DGGML_HIP=ON` for ROCm).
+- **macOS (Apple Silicon / Metal):** `brew install llama.cpp` *(Metal enabled automatically)*.
+- **Windows / Linux:** Download the official prebuilt `llama.cpp` GitHub Release (`cuda` for NVIDIA, `vulkan` for AMD/Intel GPUs — no ROCm needed, or CPU) and add to `PATH`, or build with CMake (`-DGGML_CUDA=ON`, `-DGGML_VULKAN=ON`, or `-DGGML_HIP=ON`).
 
-### Step 2: Place Models Locally
-
-Download **`google/gemma-4-12B` (Base)** GGUF (e.g., `gemma-4-12B-IQ4_XS.gguf` or `gemma-4-12B-Q4_K_M.gguf` from `Xylolabs/gemma-4-12B-GGUF`) and the two Active Champion LoRA GGUFs from Google Drive `releases/`, then place them where [`configs/styles.yaml`](configs/styles.yaml) expects them *(or pass `--model <path>` to `asr serve-cmd`)*:
-
-**macOS / Linux (Bash / Zsh):**
-```bash
-mkdir -p models/loras
-ln -sf /path/to/gemma-4-12B-IQ4_XS.gguf models/base.gguf                                # or Q4_K_M for 12–24 GB+ / 24 GB+ Mac
-ln -sf /path/to/asr-gemma4-12b-prl-dpo-v3_7-f16.gguf models/loras/asr-prl.gguf          # lora_id: 0
-ln -sf /path/to/asr-gemma4-12b-prb_prx-dpo-v3_6_2x-f16.gguf models/loras/asr-prb_prx.gguf  # lora_id: 1
-```
-
-**Windows (PowerShell):**
-```powershell
-New-Item -ItemType Directory -Force models\loras | Out-Null
-Copy-Item C:\path\to\gemma-4-12B-IQ4_XS.gguf models\base.gguf                                # or Q4_K_M for 12+ GB VRAM
-Copy-Item C:\path\to\asr-gemma4-12b-prl-dpo-v3_7-f16.gguf models\loras\asr-prl.gguf          # lora_id: 0
-Copy-Item C:\path\to\asr-gemma4-12b-prb_prx-dpo-v3_6_2x-f16.gguf models\loras\asr-prb_prx.gguf  # lora_id: 1
-```
-
-### Step 3: Generate & Run the Exact Launch Command (`asr serve-cmd`)
-
-`asr serve-cmd` emits the exact command for your hardware preset and shell (`--shell auto` automatically selects PowerShell on Windows and POSIX on macOS/Linux):
+Generate the exact launch command for your hardware preset and shell (`--shell auto` selects PowerShell on Windows and POSIX on macOS/Linux):
 
 ```bash
-# Auto-detect shell and print launch command for your hardware tier:
-uv run asr serve-cmd                    # default preset from styles.yaml (--n-gpu-layers 99, ctx=4096, parallel=4)
-uv run asr serve-cmd --preset 8gb       # 8 GB discrete GPU (--n-gpu-layers 99, ctx=2048, parallel=2)
-uv run asr serve-cmd --preset apple-16gb  # 16 GB Apple Silicon Mac (--n-gpu-layers 99, ctx=2048, parallel=2)
-uv run asr serve-cmd --preset 12gb      # 12–24 GB+ GPU or 24 GB+ Mac (--n-gpu-layers 99, ctx=4096, parallel=4)
-uv run asr serve-cmd --preset cpu       # CPU-only fallback (--n-gpu-layers 0, ctx=2048, parallel=1)
+stylus serve-cmd                    # default preset from configs/styles.yaml (ctx=4096, parallel=4)
+stylus serve-cmd --preset 8gb       # 8 GB discrete GPU (ctx=2048, parallel=2)
+stylus serve-cmd --preset apple-16gb  # 16 GB Apple Silicon Mac (ctx=2048, parallel=2)
+stylus serve-cmd --preset 12gb      # 12–24 GB+ GPU or 24 GB+ Mac (ctx=4096, parallel=4)
+stylus serve-cmd --preset cpu       # CPU-only fallback (--n-gpu-layers 0, parallel=1)
 
-# Override shell formatting or base GGUF path explicitly:
-uv run asr serve-cmd --preset 8gb --shell posix --model models/gemma-4-12B-IQ4_XS.gguf
-uv run asr serve-cmd --preset 8gb --shell powershell --model models/gemma-4-12B-IQ4_XS.gguf
+# Override shell or base GGUF path explicitly:
+stylus serve-cmd --preset 8gb --shell powershell --model models/gemma-4-12B-IQ4_XS.gguf
 ```
 
-**Direct Copy-Paste Example — macOS (Metal) / Linux (CUDA or Vulkan), 8 GB GPU or 16 GB Mac:**
+**Direct Copy-Paste — macOS (Metal) / Linux (CUDA or Vulkan), 8 GB GPU or 16 GB Mac:**
+
 ```bash
 llama-server \
   --model models/base.gguf \
@@ -130,13 +275,13 @@ llama-server \
   --cache-type-k q8_0 \
   --cache-type-v q8_0 \
   --lora-init-without-apply \
-  --lora models/loras/asr-prl.gguf,models/loras/asr-prb_prx.gguf \
+  --lora models/loras/comet-3.7-L-12B-f16.gguf,models/loras/comet-3.6-B-12B-f16.gguf \
   --host 127.0.0.1 \
   --port 8080
 ```
-*(For 12–24 GB+ GPUs or 24 GB+ Apple Silicon Macs with `Q4_K_M`, change to `--ctx-size 4096 --parallel 4`.)*
 
-**Direct Copy-Paste Example — Windows PowerShell (NVIDIA CUDA / AMD or Intel Vulkan), 8 GB GPU:**
+**Direct Copy-Paste — Windows PowerShell (CUDA / Vulkan), 8 GB GPU:**
+
 ```powershell
 llama-server `
   --model models/base.gguf `
@@ -147,173 +292,159 @@ llama-server `
   --cache-type-k q8_0 `
   --cache-type-v q8_0 `
   --lora-init-without-apply `
-  --lora "models/loras/asr-prl.gguf,models/loras/asr-prb_prx.gguf" `
+  --lora "models/loras/comet-3.7-L-12B-f16.gguf,models/loras/comet-3.6-B-12B-f16.gguf" `
   --host 127.0.0.1 `
   --port 8080
 ```
-*(For 12+ GB VRAM with `Q4_K_M`, change to `--ctx-size 4096 --parallel 4`; for CPU-only fallback, use `--n-gpu-layers 0 --ctx-size 2048 --parallel 1`.)*
 
-### Step 4: Verify OS, Server & Workspace Detection
+*(For 12–24 GB+ GPUs or 24 GB+ Apple Silicon Macs with `Q4_K_M`, use `--ctx-size 4096 --parallel 4`; for CPU-only, use `--n-gpu-layers 0 --ctx-size 2048 --parallel 1`.)*
+
+Verify OS, workspace detection, and server readiness:
 
 ```bash
-uv run asr detect-env --no-json
+stylus detect-env --no-json
 ```
-Confirm detected platform/backend info (`platform_os`, `arch`, `serving_backend`, `hardware_backend_hint`) and `server: http://127.0.0.1:8080 (reachable, 2 LoRA(s))` for local `llama-server` *(or `server: https://<user>-<space>.hf.space (reachable, hf_space)` when configured with `serving.backend: hf_space`)* before drafting.
+
+Confirm `server: http://127.0.0.1:8080 (reachable, 2 LoRA(s))` *(or `(reachable, hf_space)` when configured for HF Spaces)* before drafting.
 
 ---
 
-## Cloud Option: Hugging Face Spaces (ZeroGPU)
+## Cloud Serving Options (Zero Local GPU)
 
-No local GPU (or want to share a hosted Brush with collaborators)? Deploy ASR's standalone Gradio 5 + ZeroGPU Space from [`deploy/hf_space/`](deploy/hf_space/) — runs **`google/gemma-4-12B` Base** natively in `bf16` on 48 GB+ ZeroGPU *(optional `ASR_LOAD_IN_4BIT=1` is for dedicated CUDA Spaces only)* with both hot-swapped Active Champion PEFT LoRAs (`prl` `v3_7` & `prb_prx` `v3_6_2x`) using your own Hugging Face ZeroGPU quota.
+### Cloud Option A: Google Colab CLI (`stylus colab-serve`)
 
-### Privacy-First Architecture
+Backed by [`google-colab-cli`](https://pypi.org/project/google-colab-cli/) for **Google AI Pro / Ultra (Gemini)** and **Colab** subscribers across Windows, macOS, and Linux:
 
-When called from your local machine via `asr draft --backend hf_space`, **local `asr` runs deterministic LaTeX masking (`mask_text`) BEFORE any HTTP request leaves your computer**:
-- The cloud Space **ONLY receives opaque placeholders** (`<MATH_k>`, `<DMATH_k>`, `<CITE_k>`, `<REF_k>`, `<NUM_k>`) — never your raw unpublished equations, numerical results, or BibTeX keys.
-- Hard-gate validation, lossless unmasking, and cross-step `asr audit` all stay **100% local**.
-- Uses pure `httpx` (already a core dependency — zero `gradio_client` bloat) over Gradio 5's `/gradio_api/call/generate_candidates` SSE API.
-- *(Do not paste confidential unmasked equations directly into a public Space Web UI tab; use local `asr draft --backend hf_space` or a Private Space.)*
-
-### Quick Setup & Usage
-
-1. **Deploy the Space:** Follow [`deploy/hf_space/README.md`](deploy/hf_space/README.md) to upload the two Active Champion PEFT adapter tarballs (`adapter_prl_dpo_v3_7` & `adapter_prb_prx_dpo_v3_6_2x`) to HF Hub, upload [`deploy/hf_space/`](deploy/hf_space/) (`app.py`, `requirements.txt`, `README.md`) to a ZeroGPU Space, and set `ASR_PRL_LORA` / `ASR_PRB_LORA`.
-2. **Draft from your local CLI** *(accepts either `https://<user>-<space>.hf.space` or `https://huggingface.co/spaces/<user>/<space>`)*:
-
-**macOS / Linux (Bash / Zsh):**
-```bash
-# Optional: set HF_TOKEN for Private Spaces or Hugging Face PRO 8x daily ZeroGPU quota
-export HF_TOKEN="hf_..."
-
-uv run asr draft --backend hf_space --base-url https://<user>-<space>.hf.space --style prl --n 4 --input skeleton.txt
-```
-
-**Windows (PowerShell):**
-```powershell
-# Optional: Private Spaces or Hugging Face PRO 8x daily ZeroGPU quota
-$env:HF_TOKEN = "hf_..."
-
-uv run asr draft --backend hf_space --base-url https://<user>-<space>.hf.space --style prl --n 4 --input skeleton.txt
-```
-
-3. **Use with `asr-mcp` & `asr detect-env` (zero local GPU agent workflow):** Set `serving.backend: hf_space` and `serving.base_url: "https://<user>-<space>.hf.space"` in a custom `styles.yaml` (passed via `asr-mcp --config` / `ASR_CONFIG`, and verifiable with `uv run asr detect-env --config <hf-styles.yaml> --no-json`, which prints `(reachable, hf_space)` without requiring `llama-server` on `PATH`).
-
----
-
-## Cloud Option B: Google Colab CLI (`asr colab-serve` — Ideal for Gemini / Google AI Pro & Colab Subscribers)
-
-Have a **Google AI Pro / Ultra (Gemini)** or **Google Colab** subscription and no local GPU (or on a thin laptop across **Windows, macOS, or Linux**)? Use `asr colab-serve` backed by [`google-colab-cli`](https://pypi.org/project/google-colab-cli/) to launch `google/gemma-4-12B` Base + both Champion LoRAs on an on-demand Colab **T4 (~1.3 CU/hr)** or **L4 (~2.7 CU/hr)** GPU and bridge it privately to `http://127.0.0.1:8080`:
-
-- **Fast ~7-second boot:** Downloads the official prebuilt `llama.cpp` Ubuntu CUDA binary and pulls `gemma-4-12B-Q4_K_M.gguf` directly on Colab's datacenter link (~12 s, zero home upload for the 6.9 GB base model!).
-- **T4 vs L4 auto-tuning:** Automatically detects GPU SM compute capability (`--flash-attn auto` on T4 SM 7.5 to prevent slow non-MMA `q8_0` fallback; `--flash-attn on --cache-type-k q8_0 --cache-type-v q8_0` on L4/A100/G4).
-- **Zero `styles.yaml` edits:** Remote `llama-server` binds `127.0.0.1:18080` (avoiding Colab's port `8080` proxy) and tunnels locally to `http://127.0.0.1:8080` over OpenSSH `ProxyCommand` (`colab ssh --proxy-mode`) so `asr draft`, `asr detect-env`, and `asr-mcp` work seamlessly out of the box.
+- **Zero local weights required:** If `models/loras/comet-3.7-L-12B-f16.gguf` or `comet-3.6-B-12B-f16.gguf` are absent locally, `stylus colab-serve start` automatically downloads them on Colab directly from GitHub Releases `v4.1.2` (or uploads your local GGUFs if present; explicit `--prl-url` / `--prb-url` also supported).
+- **Fast ~7 s boot & SM auto-tuning:** Fetches official prebuilt `llama.cpp` Ubuntu CUDA binaries + `gemma-4-12B-Q4_K_M.gguf` on Colab's datacenter link; automatically uses `--flash-attn off` on Turing T4 (SM 7.5) and `--flash-attn on --cache-type-k q8_0 --cache-type-v q8_0` on L4/A100/G4 (SM `>= 8.0`).
+- **Zero `styles.yaml` edits:** Remote `llama-server` listens on `127.0.0.1:18080` and tunnels privately to `http://127.0.0.1:8080` via OpenSSH `ProxyCommand` (`colab ssh --proxy-mode`).
 
 ```bash
-# 1. One-time install & sign-in with your Google / Gemini account
+# 1. One-time install & Google/Gemini login
 uv tool install --with keyrings.alt google-colab-cli
-colab login   # or verify with `colab whoami`
+colab login
 
 # 2. Boot multi-LoRA llama-server on Colab T4 (~1.3 CU/hr) or L4 (~2.7 CU/hr)
-#    Uploads local models/loras/*.gguf (or pass --prl-url / --prb-url for zero local model files)
-uv run asr colab-serve start --gpu T4 --no-json
-# (or faster L4: `uv run asr colab-serve start --gpu L4 --no-json`)
+stylus colab-serve start --gpu T4 --no-json   # or --gpu L4
 
-# 3. Open the private local SSH tunnel (in a second terminal; forwards Colab :18080 -> local :8080)
-uv run asr colab-serve tunnel
-# (Or print the cross-platform ssh command for PowerShell/POSIX: `uv run asr colab-serve cmd`)
+# 3. Open private SSH tunnel (in a second terminal; or print command via `stylus colab-serve cmd`)
+stylus colab-serve tunnel
 
 # 4. Draft normally — zero config changes!
-uv run asr detect-env --no-json
-uv run asr draft --style prl --n 4 --input skeleton.txt
+stylus detect-env --no-json
+stylus draft --style prl --n 4 --input skeleton.txt
 
 # 5. Check CU burn rate / health anytime, and STOP immediately when done (0.00 CU/hr!)
-uv run asr colab-serve status --no-json
-uv run asr colab-serve stop --no-json
+stylus colab-serve status --no-json
+stylus colab-serve stop --no-json
 ```
 
 *(Manual Colab VM script also available at [`scripts/colab_serve_llama.sh`](scripts/colab_serve_llama.sh).)*
 
+### Cloud Option B: Hugging Face Spaces (ZeroGPU)
+
+Deploy Stylus's standalone Gradio 5 + ZeroGPU Space from [`deploy/hf_space/`](deploy/hf_space/) — runs **`google/gemma-4-12B` Base** in `bf16` on 48 GB+ ZeroGPU *(optional `ASR_LOAD_IN_4BIT=1` is for dedicated CUDA Spaces only)* with hot-swapped **`Comet-3.7-L-12B`** (`prl`) and **`Comet-3.6-B-12B`** (`prb_prx`) PEFT LoRAs.
+
+- **Privacy-First Architecture:** `stylus draft --backend hf_space` runs deterministic LaTeX masking **locally BEFORE any HTTP request leaves your machine** — the cloud Space only ever sees opaque placeholders (`<MATH_k>`, `<DMATH_k>`, `<CITE_k>`, `<REF_k>`, `<NUM_k>`). Hard-gate validation, lossless unmasking, and `stylus audit` stay 100% local. Uses pure `httpx` (zero `gradio_client` dependency).
+- Follow [`deploy/hf_space/README.md`](deploy/hf_space/README.md) to deploy the Space, then draft locally:
+
+```bash
+# Optional: set HF_TOKEN for Private Spaces or HF PRO 8x daily ZeroGPU quota
+# (PowerShell: $env:HF_TOKEN = "hf_...")
+export HF_TOKEN="hf_..."
+
+stylus draft --backend hf_space --base-url https://<user>-<space>.hf.space --style prl --n 4 --input skeleton.txt
+```
+
+To use HF Spaces with `stylus-mcp` and `stylus detect-env`, set `serving.backend: hf_space` and `serving.base_url: "https://<user>-<space>.hf.space"` in a custom `styles.yaml` (passed via `stylus-mcp --config` or `ASR_CONFIG`).
+
 ---
 
-## CLI Quick Reference
+## CLI Quickstart
 
-All CLI commands normalize UTF-8 and LF/CRLF line endings automatically across Windows, macOS, and Linux.
-
-### Whole-Manuscript Macro Review (Phase 1 — Layers A + B + C)
+All CLI commands normalize UTF-8 and LF/CRLF line endings automatically across Windows, macOS, and Linux. Every `stylus` command works identically under the backward-compatible `asr` alias.
 
 ```bash
-# Scan entire multi-file manuscript (+ optional Supplemental Material & .asr-rules.yaml) and export paper_context.json
-uv run asr scan-paper main.tex [--sm supplement.tex] [--rules .asr-rules.yaml] --export-context paper_context.json [--json | --no-json]
-
-# Render compiled PDF pages to PNGs for multimodal layout, equation-overflow & figure legibility review (NO color policing)
-uv run asr render-pages main.pdf --out ./_asr_pages [--pages 1-8] [--dpi 150] [--max-pages 20] [--json | --no-json]
+# Version, organized help panels, workspace/server check, configured styles & cross-platform agent skill/MCP installer
+stylus --version
+stylus --help
+stylus detect-env [WORKSPACE] [--no-check-server] [--json | --no-json]
+stylus styles [--json]
+stylus install-agent [--agent auto|claude|antigravity|codex|cursor|copilot|windsurf|opencode|generic|all] \
+  [--scope user|project] [--workspace DIR] [--with-mcp | --no-mcp] [--dry-run] [--json | --no-json]
 ```
 
-> **Optional Group / Project Rulebook (`.asr-rules.yaml`):** Place `.asr-rules.yaml` in your manuscript directory (or a parent folder) to add optional group-specific conventions (`banned_phrases`, `preferred_terms`, `known_acronyms`, `known_symbols`, `allowed_compounds`, `notation_rules.uppercase_dimension_d`, `notation_rules.max_chained_equalities`). See [`configs/rules/group_rules.example.yaml`](configs/rules/group_rules.example.yaml) for a ready-to-copy template. Without `.asr-rules.yaml`, only universal scientific readability defaults apply.
-
-### Micro Prose Workflow (Phase 2 — Draft-First, Style-First Best-of-4)
+### Phase 1 — Whole-Manuscript Macro Review (Layers A + B + C)
 
 ```bash
-# 0. Auto-detect environment mode, .asr-rules.yaml, PDF renderer, OS/backend & server health
-uv run asr detect-env [WORKSPACE] [--no-check-server] [--json | --no-json]
+# Multi-file LaTeX scan (+ optional Supplemental Material & .asr-rules.yaml) and paper_context.json export
+stylus scan-paper main.tex [--sm supplement.tex] [--rules .asr-rules.yaml] --export-context paper_context.json [--json | --no-json]
 
-# Print cross-platform llama-server launch command
-uv run asr serve-cmd [--preset default|8gb|12gb|apple-16gb|cpu] [--shell auto|posix|powershell] [--model PATH]
+# Render compiled PDF pages to PNGs for multimodal layout, equation-overflow & figure legibility review (zero color policing)
+stylus render-pages main.pdf --out ./_asr_pages [--pages 1-8] [--dpi 150] [--max-pages 20] [--json | --no-json]
+```
 
-# List configured journal style profiles
-uv run asr styles [--json]
+> **Optional Group / Project Rulebook (`.asr-rules.yaml`):** Copy [`configs/rules/group_rules.example.yaml`](configs/rules/group_rules.example.yaml) to `.asr-rules.yaml` in your manuscript directory (or a parent folder) to add optional group-specific conventions (`banned_phrases`, `preferred_terms`, `known_acronyms`, `known_symbols`, `allowed_compounds`, `notation_rules.uppercase_dimension_d`, `notation_rules.max_chained_equalities`). Without `.asr-rules.yaml`, only universal scientific readability defaults apply.
 
+### Phase 2 — Style-First Best-of-4 Drafting, `[[...]]` Locking & Cross-Step Audit
+
+```bash
 # Deterministic LaTeX mask / lossless unmask (omit file or pass '-' for stdin)
-uv run asr mask paragraph.tex
-uv run asr mask paragraph.tex | uv run asr unmask
+stylus mask paragraph.tex
+stylus mask paragraph.tex | stylus unmask
 
-# 1. Step-1 Gate: verify Original Draft -> Skeleton IR entity conservation, [[...]] term locks, drift alerts & input vague phrases (exit 2 on fail)
-uv run asr check-skeleton --original draft.tex --skeleton skeleton.txt [--context paper_context.json] [--rules .asr-rules.yaml] [--variant auto|physanchor_ir|plain_bullets]
+# Step 1 Gate: verify Original Draft -> Skeleton IR entity conservation, [[...]] term locks, drift alerts & vague phrases (exit 2 on fail)
+stylus check-skeleton --original draft.tex --skeleton skeleton.txt \
+  [--context paper_context.json] [--rules .asr-rules.yaml] [--variant auto|physanchor_ir|plain_bullets]
 
-# 2. Step-2 Brush: Style-First Best-of-N guarded drafting (alias: `asr rewrite`; exit 3 if 0 non-catastrophic candidates)
-#    Supports inline `[[term]]` / `[LOCKED_TERMS]` in skeleton, `--locked-term`, `--selection-mode style_first|clean_first`,
-#    and optional Mixed-Adapter Best-of-N (`--mix prb_prx:2,prl:2` or `mix_styles` / `lora_adapters` in configs/styles.yaml)
-uv run asr draft --style prl --n 4 --input skeleton.txt [--seed 42] \
+# Step 2 Brush: Style-First Best-of-4 drafting (alias: `stylus rewrite`; exit 3 if 0 non-catastrophic candidates)
+#   Supports inline `[[term]]` / `[LOCKED_TERMS]` in skeleton, repeatable `--locked-term`,
+#   `--selection-mode style_first|clean_first`, and Mixed-Adapter Best-of-N (`--mix prb_prx:2,prl:2`)
+stylus draft --style prl --n 4 --input skeleton.txt [--seed 42] \
   [--selection-mode style_first|clean_first] [--mix prb_prx:2,prl:2] [--locked-term "TERM"] [--top-k K] \
-  [--context paper_context.json] [--rules .asr-rules.yaml] [--backend llama_server|openai_compat|hf_space] [--base-url URL] [--json | --no-json]
+  [--context paper_context.json] [--rules .asr-rules.yaml] \
+  [--backend llama_server|openai_compat|hf_space] [--base-url URL] [--json | --no-json]
 
-# 3. Step-3 Cross-Step Audit: Original <-> Candidate conservation, 8 drift alerts (incl. hard-failing MISSING_LOCKED_TERM & approved_rephrases), readability lint, claim_checklist
-# Simplest form (direct Original <-> Candidate without intermediate skeleton; add --no-json for compact terminal summary):
-uv run asr audit --original draft.tex --candidate cand.tex --style prl [--context paper_context.json] [--no-json]
+# Step 3 Cross-Step Audit: Original <-> Candidate conservation, 8 drift alerts (incl. hard-failing MISSING_LOCKED_TERM), readability lint & claim_checklist
+# Simplest form (direct Original <-> Candidate):
+stylus audit --original draft.tex --candidate cand.tex --style prl [--context paper_context.json] [--no-json]
 
-# Full form (with intermediate skeleton, locked terms, paper context, project rules, optional PhysAnchor, strict high-alert exit 2):
-uv run asr audit --original draft.tex --candidate cand.tex --skeleton skeleton.txt --style prl [--locked-term "TERM"] [--context paper_context.json] [--rules .asr-rules.yaml] [--physanchor path/to/physanchor.toml] [--known-acronyms "MPS,DMRG"] [--strict-alerts] [--json | --no-json]
+# Full form (with skeleton, locked terms, paper context, rules, optional PhysAnchor, strict high-alert exit 2):
+stylus audit --original draft.tex --candidate cand.tex --skeleton skeleton.txt --style prl \
+  [--locked-term "TERM"] [--context paper_context.json] [--rules .asr-rules.yaml] \
+  [--physanchor path/to/physanchor.toml] [--known-acronyms "MPS,DMRG"] [--strict-alerts] [--json | --no-json]
 
 # Standalone masked hard-gate check (exit 2 on fail) & advisory universal readability + `.asr-rules.yaml` lint
-uv run asr validate --source skeleton_masked.txt --candidate cand_masked.txt --style prl
-uv run asr lint cand.tex [--masked] [--context paper_context.json] [--rules .asr-rules.yaml] [--known-acronyms "MPS,DMRG"]
+stylus validate --source skeleton_masked.txt --candidate cand_masked.txt --style prl
+stylus lint cand.tex [--masked] [--context paper_context.json] [--rules .asr-rules.yaml] [--known-acronyms "MPS,DMRG"]
 ```
 
-### Compile-Loop Gate & Post-Section Refresh (`asr check-build`)
+### Compile-Loop Gate & Post-Section Refresh (`stylus check-build`)
 
 ```bash
-# Refresh paper_context.json after editing a section so symbol/acronym state stays synchronized across sections
-uv run asr scan-paper main.tex [--sm supplement.tex] --export-context paper_context.json
+# Refresh paper_context.json after editing a section so symbol/acronym state stays synchronized
+stylus scan-paper main.tex [--sm supplement.tex] --export-context paper_context.json
 
 # Fast `.log` regression check (`--log-only`, default) or full local compile (`--run-build`) with PRL 4-page limit check
-uv run asr check-build main.tex [--log-only | --run-build] [--engine auto|latexmk|pdflatex|xelatex|lualatex] \
+stylus check-build main.tex [--log-only | --run-build] [--engine auto|latexmk|pdflatex|xelatex|lualatex] \
   [--overfull-pt 5.0] [--page-limit 4] [--timeout 120] [--json | --no-json]
 
-# Feed non-empty `suggested_render_pages` directly into targeted visual verification:
-uv run asr render-pages main.pdf --out ./_asr_pages --pages <suggested_render_pages>
+# Visually inspect any flagged pages reported in `suggested_render_pages`:
+stylus render-pages main.pdf --out ./_asr_pages --pages <suggested_render_pages>
 ```
 
 ### Optional PhysAnchor Integration (Zero Dependency Unless Present)
 
 ```bash
 # Inspect ledger nodes
-uv run asr from-physanchor path/to/physanchor.toml --list-nodes
+stylus from-physanchor path/to/physanchor.toml --list-nodes
 
 # (When physanchor CLI is installed) Export dynamic grades + REFUTED status, then project Skeleton IR
 physanchor frontier --manifest path/to/physanchor.toml --json > frontier.json
-uv run asr from-physanchor path/to/physanchor.toml --eval-json frontier.json --nodes C-1,S-2 --role derivation
+stylus from-physanchor path/to/physanchor.toml --eval-json frontier.json --nodes C-1,S-2 --role derivation
 
 # Audit with optional closed-loop physanchor lint (gracefully skipped if physanchor CLI is absent)
-uv run asr audit --original draft.tex --candidate cand.tex --skeleton skeleton.txt --physanchor path/to/physanchor.toml
+stylus audit --original draft.tex --candidate cand.tex --skeleton skeleton.txt --physanchor path/to/physanchor.toml
 ```
 
 ### Exit Codes
@@ -329,33 +460,19 @@ uv run asr audit --original draft.tex --candidate cand.tex --skeleton skeleton.t
 ### Corpus & Training Utilities
 
 ```bash
-uv run asr harvest --recipe configs/corpus_recipe.yaml --work-dir .
-uv run asr export-aiize data/human_masked.jsonl data/01_to_aiize
-uv run asr gate-aiized data/02_aiized_raw/pairs.jsonl data/03_sft_ready
+stylus harvest --recipe configs/corpus_recipe.yaml --work-dir .
+stylus export-aiize data/human_masked.jsonl data/01_to_aiize
+stylus gate-aiized data/02_aiized_raw/pairs.jsonl data/03_sft_ready
 ```
 
 ---
 
-## MCP Server Setup (`asr-mcp`, 11 Tools)
+## MCP Server Setup & 11-Tool Reference (`stylus-mcp`)
 
-ASR ships a thin, zero-duplicated-logic MCP stdio server (`asr-mcp`) compatible with both **`mcp 2.x` (`MCPServer`)** and **`mcp 1.x` (`FastMCP`)** across Windows, macOS, and Linux (passing strings directly with zero temp files).
+Run directly via stdio (also available under the legacy `asr-mcp` alias):
 
 ```bash
-uv sync --extra mcp
-uv run asr-mcp [--config path/to/styles.yaml]   # or set ASR_CONFIG=/path/to/styles.yaml
-```
-
-Example MCP client configuration *(on Windows, use forward slashes like `C:/path/to/academic-style-rewriter` or escaped backslashes in JSON)*:
-
-```json
-{
-  "mcpServers": {
-    "academic-style-rewriter": {
-      "command": "uv",
-      "args": ["run", "--directory", "/path/to/academic-style-rewriter", "asr-mcp"]
-    }
-  }
-}
+stylus-mcp [--config path/to/styles.yaml]   # or set STYLUS_CONFIG / ASR_CONFIG=/path/to/styles.yaml
 ```
 
 ### Registered MCP Tools (11)
@@ -376,13 +493,21 @@ Example MCP client configuration *(on Windows, use forward slashes like `C:/path
 
 ---
 
-## Optional Cloud Sync Layout (`stylus/` / `academic-style-rewriter/`)
+## Optional Cloud Sync Layout
 
-See [`configs/drive_manifest.example.json`](configs/drive_manifest.example.json) for a template layout (copy to `configs/drive_manifest.json`, which is gitignored):
+See [`configs/drive_manifest.example.json`](configs/drive_manifest.example.json) for a clean template layout (copy to gitignored `configs/drive_manifest.json` with your own folder IDs if syncing private runs):
+
 - `code/` — repository snapshots, `styles.yaml`, `SKILL.md`
 - `data/group_tex/{prl,prb_prx}/` — optional private local `.tex` manuscripts
-- `data/01_to_aiize/` — masked paragraphs + skeleton extraction templates (kept private)
-- `data/02_aiized_raw/` — externally extracted skeleton pairs returned for admission gating (kept private)
-- `data/03_sft_ready/` — gated, paper-disjoint SFT JSONL splits (kept private)
-- `runs/` — Colab LoRA/DPO training runs, logs, metrics, and blind evaluation reports
-- `releases/` — final Active Champion GGUF LoRA adapters (`asr-gemma4-12b-prl-dpo-v3_7-f16.gguf`, `asr-gemma4-12b-prb_prx-dpo-v3_6_2x-f16.gguf`), checksums, CLI/MCP bundle, and `SKILL.md`
+- `data/01_to_aiize/`, `data/02_aiized_raw/`, `data/03_sft_ready/` — private masked skeleton & gated training splits
+- `runs/` — LoRA/DPO training runs, logs, metrics, and blind evaluation reports
+- `releases/` — release GGUF LoRA adapters (`comet-3.7-L-12B-f16.gguf`, `comet-3.6-B-12B-f16.gguf`), `SHA256SUMS.txt`, and `SKILL.md`
+
+---
+
+## License, Attribution & Responsible Use
+
+- **Code:** Licensed under the **Apache License 2.0** ([`LICENSE`](LICENSE)).
+- **Base Model:** Stylus's Comet adapters target **`google/gemma-4-12B` Base**, released by Google under the **Apache License 2.0**. Users are responsible for complying with the base model license when downloading and running weights.
+- **Comet LoRA Weights (`Comet-3.7-L-12B` & `Comet-3.6-B-12B`):** Trained on placeholder-masked public arXiv condensed-matter and theoretical physics LaTeX prose (`<MATH_k>`, `<CITE_k>`, `<REF_k>`, `<NUM_k>`), intended for academic and research use. The raw training corpus is **not** redistributed in this repository or its release assets.
+- **Responsible Scientific Use:** Stylus is designed strictly as a readability reviewer and style-first drafting assistant — it enforces deterministic LaTeX entity conservation and claim-by-claim auditing so equations, numbers, citations, and physical claims are never fabricated. Authors remain solely responsible for scientific accuracy, originality, and compliance with target venue AI-assistance policies.

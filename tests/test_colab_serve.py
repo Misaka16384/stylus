@@ -154,3 +154,45 @@ def test_colab_lifecycle_mocked_start_status_stop_and_cli(
 
     # detect_colab_cli doesn't crash on real host
     _ = detect_colab_cli()
+
+
+def test_colab_start_auto_falls_back_to_release_urls_when_local_ggufs_absent(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from asr.colab import DEFAULT_PRB_LORA_URL, DEFAULT_PRL_LORA_URL
+
+    calls: list[list[str]] = []
+    uploaded_scripts: list[str] = []
+
+    def _fake_run_colab(colab_bin: str, args: list[str], *, timeout: float = 120.0):
+        calls.append(args)
+        if args == ["sessions"]:
+            return subprocess.CompletedProcess([colab_bin, *args], 0, stdout="[asr-serve] T4\n", stderr="")
+        if args == ["usage"]:
+            return subprocess.CompletedProcess([colab_bin, *args], 0, stdout="Usage rate: 1.30/hr\n", stderr="")
+        if args[0] == "upload" and args[-1].endswith(".sh"):
+            uploaded_scripts.append(Path(args[-2]).read_text(encoding="utf-8"))
+        return subprocess.CompletedProcess([colab_bin, *args], 0, stdout="READY\n", stderr="")
+
+    monkeypatch.setattr("asr.colab.detect_colab_cli", lambda: "/usr/local/bin/colab")
+    monkeypatch.setattr("asr.colab._run_colab", _fake_run_colab)
+
+    cfg = load_config()
+    started = start_colab_server(
+        cfg,
+        session="asr-serve",
+        gpu="T4",
+        quant="Q4_K_M",
+        prl_lora_path=tmp_path / "missing_prl.gguf",
+        prb_lora_path=tmp_path / "missing_prb.gguf",
+        shell="posix",
+    )
+
+    assert started["prl_lora_source"] == DEFAULT_PRL_LORA_URL
+    assert started["prb_lora_source"] == DEFAULT_PRB_LORA_URL
+    # No local LoRA uploads should occur when falling back to GitHub Release URLs
+    assert not any(c[0] == "upload" and c[-1].endswith(".gguf") for c in calls)
+    assert len(uploaded_scripts) == 1
+    assert DEFAULT_PRL_LORA_URL in uploaded_scripts[0]
+    assert DEFAULT_PRB_LORA_URL in uploaded_scripts[0]
+

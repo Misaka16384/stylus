@@ -1,8 +1,10 @@
-"""Thin MCP server shell wrapping the deterministic ASR pipeline.
+"""Thin MCP server shell (`stylus-mcp`, alias `asr-mcp`) wrapping the deterministic Stylus pipeline.
 
 Zero duplicated business logic: delegates directly to `asr.env`, `asr.audit`,
 `asr.build_check`, `asr.physanchor`, `asr.pipeline`, `asr.masker`, `asr.validator`,
-`asr.mentor_lint`, and `asr.config`. Requires optional dependency group `.[mcp]`.
+`asr.mentor_lint`, `asr.scanner`, `asr.pdf_render`, and `asr.config`, powered by
+Comet-3.7-L-12B (PRL) and Comet-3.6-B-12B (PRB/PRX). Requires optional dependency
+group `.[mcp]`.
 """
 
 from __future__ import annotations
@@ -10,6 +12,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 import importlib
+import inspect
 import json
 import os
 from pathlib import Path
@@ -17,6 +20,7 @@ from typing import NoReturn
 
 import httpx
 
+from asr import __version__
 from asr.audit import (
     _canonicalize_masked_pair,
     _compare_entities,
@@ -25,7 +29,7 @@ from asr.audit import (
     check_skeleton_drift,
 )
 from asr.build_check import SUPPORTED_ENGINES, check_latex_build as _check_latex_build
-from asr.config import DEFAULT_CONFIG_PATH, load_config
+from asr.config import load_config, resolve_default_config_path
 from asr.env import detect_environment as _detect_environment
 from asr.masker import extract_placeholders, mask_text
 from asr.mentor_lint import lint_physics_prose
@@ -64,7 +68,7 @@ def _resolve_tool_error_cls() -> type[Exception]:
 
 
 def build_mcp_server(config_path: Path | None = None):
-    """Instantiate MCP server exposing ASR tools (supports both mcp 2.x MCPServer and 1.x FastMCP)."""
+    """Instantiate the Stylus MCP server exposing all 11 tools (supports mcp 2.x MCPServer and 1.x FastMCP)."""
     try:
         from mcp.server.mcpserver import MCPServer as _ServerCls  # mcp >= 2.0
     except ImportError:
@@ -111,17 +115,29 @@ def build_mcp_server(config_path: Path | None = None):
                 _fail(f"Invalid project rules file ({rules_path}): {exc}")
         return loaded_rules, loaded_ctx
 
-    env_cfg = os.environ.get("ASR_CONFIG")
-    resolved_config_path = config_path or (Path(env_cfg) if env_cfg else DEFAULT_CONFIG_PATH)
+    resolved_config_path = config_path or resolve_default_config_path()
     cfg = load_config(resolved_config_path)
-    mcp = _ServerCls("academic-style-rewriter")
+
+    server_kwargs: dict[str, str] = {}
+    init_params = inspect.signature(_ServerCls.__init__).parameters
+    if "instructions" in init_params:
+        server_kwargs["instructions"] = (
+            "Stylus MCP server (11 deterministic tools) powered by Comet-3.7-L-12B (PRL) and "
+            "Comet-3.6-B-12B (PRB/PRX). Run Phase 1 whole-manuscript review "
+            "(detect_environment, scan_latex_paper, render_pdf_for_visual_review, check_latex_build) "
+            "before Phase 2 Style-First drafting (check_skeleton_draft, draft_latex_paragraph, "
+            "audit_latex_rewrite)."
+        )
+    if "version" in init_params:
+        server_kwargs["version"] = __version__
+    mcp = _ServerCls("stylus", **server_kwargs)
 
     @mcp.tool()
     async def detect_environment(
         workspace_dir: str = ".",
         check_server: bool = True,
     ) -> str:
-        """Detect workspace mode (draft_only | physanchor_static | physanchor_full), `.asr-rules.yaml`, PDF renderer, and server status."""
+        """Detect Stylus workspace mode (`draft_only` | `physanchor_static` | `physanchor_full`), `.asr-rules.yaml`, PDF renderer, and Comet inference server status."""
         ws = Path(workspace_dir)
         if not ws.exists():
             _fail(f"Workspace path not found: {workspace_dir}")
@@ -138,7 +154,7 @@ def build_mcp_server(config_path: Path | None = None):
 
     @mcp.tool()
     async def list_styles() -> str:
-        """List available academic journal style profiles and LoRA metadata."""
+        """List configured Stylus journal style profiles (`prl` / Comet-3.7-L-12B, `prb_prx` / Comet-3.6-B-12B) and LoRA metadata."""
         return json.dumps(
             {
                 name: {
@@ -160,7 +176,7 @@ def build_mcp_server(config_path: Path | None = None):
         rules_path: str | None = None,
         export_context: str | None = None,
     ) -> str:
-        """Deterministically scan an entire multi-file LaTeX manuscript across Layers A (symbols/acronyms/jargon), B (narrative structure & SM), and C (figure captions & visual review readiness)."""
+        """Deterministically scan a multi-file LaTeX manuscript across Layers A (symbols/acronyms/jargon), B (narrative structure & SM), and C (figure captions & visual review readiness)."""
         p_main = Path(main_tex)
         if not p_main.is_file():
             _fail(f"Main LaTeX file not found: {main_tex}")
@@ -192,7 +208,7 @@ def build_mcp_server(config_path: Path | None = None):
         dpi: int = 150,
         max_pages: int = 20,
     ) -> str:
-        """Render compiled PDF pages to PNG images for multimodal layout, typesetting & figure readability review (NO color policing)."""
+        """Render compiled PDF pages to PNG images for multimodal layout, typesetting, and figure readability review (pure scientific readability only)."""
         p_pdf = Path(pdf_path)
         if not p_pdf.is_file():
             _fail(f"PDF file not found: {pdf_path}")
@@ -219,7 +235,7 @@ def build_mcp_server(config_path: Path | None = None):
         eval_json: str | None = None,
         allow_refuted: bool = False,
     ) -> str:
-        """Deterministically project a PhysAnchor (`physanchor.toml`) subgraph into Paragraph Skeleton IR."""
+        """Deterministically project a PhysAnchor (`physanchor.toml`) deductive subgraph into Paragraph Skeleton IR."""
         p_toml = Path(toml_path)
         if not p_toml.exists():
             _fail(f"PhysAnchor manifest not found: {toml_path}")
@@ -250,7 +266,7 @@ def build_mcp_server(config_path: Path | None = None):
         context_path: str | None = None,
         rules_path: str | None = None,
     ) -> str:
-        """Deterministically check Step-1 drift (Original Draft -> Skeleton IR) and surface input vague phrases before drafting."""
+        """Deterministically check Step-1 drift (Original Draft -> Paragraph Skeleton IR) and surface vague input phrases before drafting."""
         if variant not in {"auto", "physanchor_ir", "plain_bullets"}:
             _fail(
                 f"Invalid variant '{variant}'. Expected one of: auto, physanchor_ir, plain_bullets."
@@ -278,13 +294,13 @@ def build_mcp_server(config_path: Path | None = None):
         locked_terms: list[str] | None = None,
         top_k: int | None = None,
     ) -> str:
-        """Draft one academic LaTeX paragraph in the target journal style from a Paragraph Skeleton IR.
+        """Draft one journal-style LaTeX paragraph with Comet-3.7-L-12B (PRL) or Comet-3.6-B-12B (PRB/PRX) from Paragraph Skeleton IR.
 
-        Returns structured JSON with gated, lossless unmasked candidates ranked by `style_penalty`,
+        Returns structured JSON with gated, losslessly unmasked candidates ranked by `style_penalty`,
         repairability metadata, and epistemic warnings. Supports `selection_mode` (`style_first` |
-        `clean_first`), multi-adapter `mix` (e.g. `'prb_prx:2,prl:2'`), explicit `locked_terms`,
-        and `top_k` truncation. Upstream agent MUST apply Style-First / Minimal-Span Repair
-        (never rewrite full sentences).
+        `clean_first`), multi-adapter `mix` (e.g. `'prb_prx:2,prl:2'`), explicit `locked_terms`
+        (and inline `[[...]]` locking), and `top_k` truncation. Upstream agent MUST apply
+        Style-First / Minimal-Span Repair (never rewrite full sentences).
         """
         _get_style(style)
         if top_k is not None and top_k < 1:
@@ -306,7 +322,7 @@ def build_mcp_server(config_path: Path | None = None):
         except httpx.ConnectError:
             _fail(
                 f"Could not connect to inference server at {cfg.serving.base_url}. "
-                "Start llama-server (`asr serve-cmd`) or check serving.base_url in styles.yaml."
+                "Start llama-server (`stylus serve-cmd` / `asr serve-cmd`) or check serving.base_url in styles.yaml."
             )
         except httpx.TimeoutException:
             _fail(
@@ -341,7 +357,7 @@ def build_mcp_server(config_path: Path | None = None):
         candidate: str,
         style: str = "prl",
     ) -> str:
-        """Deterministically verify LaTeX entity/placeholder integrity and epistemic redline flags."""
+        """Deterministically verify LaTeX entity/placeholder conservation and epistemic redline flags."""
         profile = _get_style(style)
         norm_skel = _normalize_text_input(skeleton)
         norm_cand = _normalize_text_input(candidate)
@@ -390,7 +406,7 @@ def build_mcp_server(config_path: Path | None = None):
         rules_path: str | None = None,
         locked_terms: list[str] | None = None,
     ) -> str:
-        """Run deterministic cross-step audit (Original Draft <-> Final Candidate) with drift alerts, locked-term checks, mentor lint, context rephrases, and claim checklist."""
+        """Run deterministic cross-step audit (Original Draft <-> Final Candidate) with entity conservation, locked-term checks, drift alerts, mentor lint, context rephrases, and claim checklist."""
         profile = _get_style(style)
         p_toml = Path(physanchor_toml) if physanchor_toml else None
         if p_toml is not None and not p_toml.exists():
@@ -420,7 +436,7 @@ def build_mcp_server(config_path: Path | None = None):
         context_path: str | None = None,
         rules_path: str | None = None,
     ) -> str:
-        """Run purely advisory universal readability lints + optional `.asr-rules.yaml` checks on a physics LaTeX paragraph."""
+        """Run advisory universal readability lints and optional `.asr-rules.yaml` checks on a physics LaTeX paragraph."""
         loaded_rules, loaded_ctx = _load_rules_ctx(rules_path, context_path)
         eff_rules, eff_acronyms, _ = merge_rules_and_context(
             rules=loaded_rules,
@@ -479,14 +495,22 @@ def build_mcp_server(config_path: Path | None = None):
 
 def main() -> None:
     parser = argparse.ArgumentParser(
-        description="Run the Academic Style Rewriter MCP server (stdio)."
+        description=(
+            "Stylus MCP server (stdio, 11 tools) — powered by Comet-3.7-L-12B / Comet-3.6-B-12B"
+        )
     )
     parser.add_argument(
         "--config",
         "-c",
         type=Path,
         default=None,
-        help="Optional path to styles.yaml config (overrides ASR_CONFIG / default).",
+        help="Optional path to styles.yaml config (overrides STYLUS_CONFIG / ASR_CONFIG / default).",
+    )
+    parser.add_argument(
+        "--version",
+        "-V",
+        action="version",
+        version=f"Stylus {__version__} (Comet-3.7-L-12B / Comet-3.6-B-12B)",
     )
     args, _ = parser.parse_known_args()
     server = build_mcp_server(config_path=args.config)

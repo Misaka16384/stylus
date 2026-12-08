@@ -1,0 +1,29 @@
+{
+  "$schema": "https://antigravity.google/schemas/v1/plugin.json",
+  "name": "stylus",
+  "displayName": "Stylus",
+  "description": "Whole-manuscript LaTeX readability reviewer & Style-First PRL/PRB drafting engine for theoretical physics, powered by Comet-3.7-L-12B & Comet-3.6-B-12B.",
+  "version": "4.1.2",
+  "logo": "assets/logo.svg",
+  "suggestedPrompts": [
+    "Review this LaTeX physics manuscript for notation consistency, narrative flow, and figure/PDF typesetting readability using Stylus.",
+    "Draft this theoretical physics paragraph in PRL style with Style-First selection and semantic conservation audit via Stylus.",
+    "Inspect the LaTeX build log for undefined citations, overfull hboxes, and typesetting regressions with Stylus."
+  ],
+  "author": {
+    "name": "Misaka16384",
+    "url": "https://github.com/Misaka16384"
+  },
+  "homepage": "https://github.com/Misaka16384/stylus",
+  "repository": "https://github.com/Misaka16384/stylus",
+  "license": "Apache-2.0",
+  "keywords": [
+    "latex",
+    "physics",
+    "academic-writing",
+    "readability",
+    "mcp",
+    "prl",
+    "prb"
+  ]
+}
