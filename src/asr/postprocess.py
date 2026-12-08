@@ -1,0 +1,1014 @@
+"""ASR v4.1 Deterministic Postprocessing, Locked-Term Enforcement & Style-First Scoring.
+
+Supports the Style-First Best-of-4 + Repair-Annotated architecture:
+- Preserves authentic theoretical physics journal voice produced by the 12B LoRA.
+- Extracts inline ``[[term]]`` annotations and optional ``[LOCKED_TERMS]`` blocks
+  from skeletons without leaking out-of-distribution tokens to the LoRA.
+- Applies 100% deterministic, zero-risk repairs on masked candidates before unmasking
+  (display-math spacing, mismatched LaTeX double quotes, parenthesized equation refs).
+- Flags non-auto-repairable placeholder syntax glitches for surgical upstream patching.
+- Verifies and canonically restores locked terminology outside LaTeX math and commands.
+- Computes pure prose style penalties (incorporating adjacent-sentence 4-gram echoing,
+  AI-isms, and parenthetical clutter excluding ``<REF_k>`` equation refs) and classifies
+  candidates into clean, repairable, or catastrophic buckets.
+"""
+
+from __future__ import annotations
+
+import re
+from dataclasses import asdict, dataclass, field
+
+from asr.masker import (
+    CITE_COMMANDS,
+    PLACEHOLDER_RE,
+    REF_COMMANDS,
+    _is_escaped,
+    _scan_delimited_pair,
+    _scan_display_env,
+    _scan_double_dollar_math,
+    _scan_inline_dollar_math,
+    _scan_macro_with_args,
+    _scan_verb,
+    mask_text,
+    unmask_text,
+)
+from asr.mentor_lint import lint_physics_prose
+from asr.validator import ABBR_DOT_RE, ValidationReport
+
+# Inline locked-term annotation outside math: `[[term]]` (no nested brackets or line breaks)
+_INLINE_LOCKED_TERM_RE = re.compile(r"\[\[([^\[\]\r\n]+?)\]\]")
+
+# Optional `[LOCKED_TERMS]` section block header & bullet lines
+_LOCKED_TERMS_HEADER_RE = re.compile(r"^\s*\[LOCKED_TERMS\]\s*$", re.IGNORECASE)
+_LOCKED_TERMS_BULLET_RE = re.compile(r"^\s*[-*•]\s+(.+?)\s*$")
+_SKELETON_SECTION_HEADER_RE = re.compile(r"^\s*\[[A-Z][A-Z0-9 _-]*\]")
+
+# Safe auto-repair regexes (masked space)
+_DMATH_LEFT_GLUE_RE = re.compile(r"([A-Za-z0-9])(<DMATH_[1-9]\d*>)")
+_DMATH_RIGHT_GLUE_RE = re.compile(r"(<DMATH_[1-9]\d*>)([A-Za-z0-9])")
+_PAREN_REF_RE = re.compile(r"\(\s*(<REF_[1-9]\d*>)\s*\)")
+_BARE_EQ_REF_RE = re.compile(r"\b(Eqs?\.(?:~|\s+))(<REF_[1-9]\d*>)", re.IGNORECASE)
+
+# Non-auto-repairable placeholder syntax glitch regexes (masked space)
+_DMATH_AS_REF_RE = re.compile(
+    r"\(\s*(?P<paren><DMATH_[1-9]\d*>)\s*\)"
+    r"|\bEqs?\.(?:~|\s+)(?P<eq><DMATH_[1-9]\d*>)",
+    re.IGNORECASE,
+)
+_REF_TOKEN_RE = re.compile(r"<REF_[1-9]\d*>")
+
+# Hyphen / en-dash equivalence & token splitting for locked terms
+_DASH_SPLIT_RE = re.compile(r"((?:--|–|-)|\s+)")
+_DASH_ONLY_RE = re.compile(r"^(?:--|–|-)$")
+
+# LaTeX commands whose required brace arguments are non-prose identifiers/keys
+_NON_PROSE_SINGLE_ARG_COMMANDS: frozenset[str] = frozenset(
+    {"label", "url", "doi", "email", "begin", "end", "bibitem", "bibliography", "bibliographystyle"}
+)
+_LATEX_CMD_NAME_RE = re.compile(r"\\[A-Za-z]+\*?")
+
+# Sentence-start detection helpers
+_LEADING_PROSE_WRAPPERS_RE = re.compile(
+    r"(?:\s+|``|`+|\"|'|\\(?:emph|textit|textbf|textrm|textsc|text)\s*\{|\{|\()+$"
+)
+_TRAILING_CLOSERS_RE = re.compile(r"(?:''|'+|\"|\)|\]|\})+$")
+_END_DISPLAY_SENTENCE_RE = re.compile(
+    r"[.!?]\s*(?:\\end\{(?:equation|align|alignat|flalign|gather|multline|eqnarray|subequations)\*?\}|\\\]|\$\$)\s*$"
+)
+
+# Catastrophic classification constants
+MIN_REPAIRABLE_WORD_RATIO = 0.40
+MAX_REPAIRABLE_WORD_RATIO = 3.50
+MAX_REPAIRABLE_PLACEHOLDER_ERRORS = 3
+
+_CATASTROPHIC_EXACT_ERRORS: frozenset[str] = frozenset(
+    {
+        "empty_output",
+        "multi_paragraph_output",
+        "template_leak",
+        "chat_or_think_leakage",
+        "ir_tag_leakage",
+        "markdown_list_or_heading_injection",
+    }
+)
+_CATASTROPHIC_PREFIX_ERRORS: tuple[str, ...] = (
+    "unexpected_paragraph_split",
+    "multi_paragraph_output",
+    "template_leak",
+)
+_PLACEHOLDER_COUNT_PREFIXES: tuple[str, ...] = (
+    "missing_placeholders:",
+    "extra_or_duplicated_placeholders:",
+    "extra_placeholders:",
+    "duplicated_placeholders:",
+)
+
+
+@dataclass
+class StyleScore:
+    """Breakdown of pure prose style penalty used for Style-First Best-of-N ranking."""
+
+    style_penalty: float
+    adj_4gram_repeats: int
+    long_paren_count: int
+    prose_penalty: float = 0.0
+    ai_ism_count: int = 0
+
+    def to_dict(self) -> dict[str, object]:
+        return asdict(self)
+
+
+@dataclass
+class CandidateRepairability:
+    """Repairability classification separating catastrophic failures from surgical-patch items."""
+
+    is_catastrophic: bool
+    is_clean: bool
+    repair_needed: list[str] = field(default_factory=list)
+
+    def to_dict(self) -> dict[str, object]:
+        return asdict(self)
+
+
+@dataclass
+class PostprocessResult:
+    """Combined postprocessing summary for a single candidate paragraph."""
+
+    repaired_masked: str
+    auto_repairs_applied: list[str] = field(default_factory=list)
+    syntax_issues: list[str] = field(default_factory=list)
+    restored_unmasked: str = ""
+    missing_locked_terms: list[str] = field(default_factory=list)
+    canonical_restorations: list[str] = field(default_factory=list)
+    style_penalty: float = 0.0
+    adj_4gram_repeats: int = 0
+    long_paren_count: int = 0
+    is_catastrophic: bool = False
+    is_clean: bool = True
+    repair_needed: list[str] = field(default_factory=list)
+
+    def to_dict(self) -> dict[str, object]:
+        return asdict(self)
+
+
+def _find_protected_spans(
+    text: str,
+    *,
+    protect_commands: bool = False,
+) -> list[tuple[int, int]]:
+    """Return sorted, non-overlapping ``(start, end)`` spans to leave untouched.
+
+    Always protects LaTeX comments, display/inline math (``$$...$$``, ``$...$``,
+    ``\\[...\\]``, ``\\(...\\)``, and display-math environments), and ``\\verb``.
+    When ``protect_commands=True``, also protects LaTeX command names (``\\foo``)
+    and non-prose macro arguments (citations, cross-references, labels, URLs,
+    ``\\begin{...}``/``\\end{...}`` tags, and ``\\href`` target URLs).
+    """
+    spans: list[tuple[int, int]] = []
+    i = 0
+    n = len(text)
+
+    while i < n:
+        ch = text[i]
+
+        # 1. LaTeX comments (% to EOL, excluding escaped \%)
+        if ch == "%" and not _is_escaped(text, i):
+            nl = text.find("\n", i)
+            end = n if nl == -1 else nl
+            spans.append((i, end))
+            i = end
+            continue
+
+        # 2. Display math $$...$$
+        if ch == "$" and i + 1 < n and text[i + 1] == "$" and not _is_escaped(text, i):
+            end = _scan_double_dollar_math(text, i)
+            if end is not None:
+                spans.append((i, end))
+                i = end
+                continue
+
+        # 3. Inline math $...$
+        if ch == "$" and not _is_escaped(text, i):
+            end = _scan_inline_dollar_math(text, i)
+            if end is not None:
+                spans.append((i, end))
+                i = end
+                continue
+
+        # 4. Backslash constructs
+        if ch == "\\" and not _is_escaped(text, i):
+            # Explicit line break `\\` — consume both backslashes so following prose stays searchable
+            if i + 1 < n and text[i + 1] == "\\":
+                i += 2
+                continue
+
+            # \[...\]
+            if text.startswith("\\[", i):
+                end = _scan_delimited_pair(text, i, "\\[", "\\]")
+                if end is not None:
+                    spans.append((i, end))
+                    i = end
+                    continue
+
+            # \(...\)
+            if text.startswith("\\(", i):
+                end = _scan_delimited_pair(text, i, "\\(", "\\)")
+                if end is not None:
+                    spans.append((i, end))
+                    i = end
+                    continue
+
+            # \begin{equation|align|...}...\end{...}
+            if text.startswith("\\begin{", i):
+                end = _scan_display_env(text, i)
+                if end is not None:
+                    spans.append((i, end))
+                    i = end
+                    continue
+
+            # \verb|...|
+            if text.startswith("\\verb", i):
+                end = _scan_verb(text, i)
+                if end is not None:
+                    spans.append((i, end))
+                    i = end
+                    continue
+
+            if protect_commands:
+                j = i + 1
+                while j < n and text[j].isalpha():
+                    j += 1
+                if j > i + 1 and j < n and text[j] == "*":
+                    j += 1
+                cmd = text[i + 1 : j]
+                if cmd:
+                    if cmd in CITE_COMMANDS:
+                        end = _scan_macro_with_args(text, i, j, optional_brackets=2, required_braces=1)
+                        spans.append((i, end if end is not None else j))
+                        i = end if end is not None else j
+                        continue
+                    if cmd in REF_COMMANDS:
+                        end = _scan_macro_with_args(text, i, j, optional_brackets=0, required_braces=1)
+                        spans.append((i, end if end is not None else j))
+                        i = end if end is not None else j
+                        continue
+                    if cmd in _NON_PROSE_SINGLE_ARG_COMMANDS:
+                        end = _scan_macro_with_args(text, i, j, optional_brackets=1, required_braces=1)
+                        spans.append((i, end if end is not None else j))
+                        i = end if end is not None else j
+                        continue
+                    if cmd == "href":
+                        # Protect `\href{url}` while leaving the visible link-text `{...}` searchable
+                        end = _scan_macro_with_args(text, i, j, optional_brackets=0, required_braces=1)
+                        spans.append((i, end if end is not None else j))
+                        i = end if end is not None else j
+                        continue
+                    # Protect the command name itself (`\emph`, `\textbf`, `\section`, etc.)
+                    spans.append((i, j))
+                    i = j
+                    continue
+
+        i += 1
+
+    return spans
+
+
+def _iter_searchable_segments(
+    text: str,
+    protected_spans: list[tuple[int, int]],
+) -> list[tuple[int, int, bool]]:
+    """Partition ``text`` into contiguous ``(start, end, is_protected)`` segments."""
+    segments: list[tuple[int, int, bool]] = []
+    cursor = 0
+    for start, end in protected_spans:
+        if start > cursor:
+            segments.append((cursor, start, False))
+        segments.append((start, end, True))
+        cursor = end
+    if cursor < len(text):
+        segments.append((cursor, len(text), False))
+    return segments
+
+
+def _extract_locked_terms_blocks(text: str) -> tuple[str, list[tuple[int, list[str]]]]:
+    """Remove optional ``[LOCKED_TERMS]`` section blocks and return ``(cleaned_text, [(pos, terms)])``."""
+    if "[locked_terms]" not in text.lower():
+        return text, []
+
+    math_spans = _find_protected_spans(text, protect_commands=False)
+
+    def _in_protected(offset: int) -> bool:
+        return any(s <= offset < e for s, e in math_spans)
+
+    lines = text.splitlines(keepends=True)
+    line_offsets: list[int] = []
+    pos = 0
+    for line in lines:
+        line_offsets.append(pos)
+        pos += len(line)
+
+    keep = [True] * len(lines)
+    blocks: list[tuple[int, list[str]]] = []
+
+    idx = 0
+    total_lines = len(lines)
+    while idx < total_lines:
+        raw_line = lines[idx]
+        if not _in_protected(line_offsets[idx]) and _LOCKED_TERMS_HEADER_RE.match(raw_line):
+            block_terms: list[str] = []
+            keep[idx] = False
+            j = idx + 1
+            while j < total_lines:
+                candidate_line = lines[j]
+                if not candidate_line.strip():
+                    # Consume blank lines inside the block only if followed by another bullet line
+                    k = j + 1
+                    while k < total_lines and not lines[k].strip():
+                        k += 1
+                    if (
+                        k < total_lines
+                        and not _in_protected(line_offsets[k])
+                        and _LOCKED_TERMS_BULLET_RE.match(lines[k])
+                    ):
+                        keep[j] = False
+                        j += 1
+                        continue
+                    break
+
+                if _SKELETON_SECTION_HEADER_RE.match(candidate_line):
+                    break
+
+                m_bullet = _LOCKED_TERMS_BULLET_RE.match(candidate_line)
+                if m_bullet and not _in_protected(line_offsets[j]):
+                    raw_term = m_bullet.group(1).strip()
+                    # Gracefully unwrap `- [[term]]` if an author double-annotated a block entry
+                    m_inline = _INLINE_LOCKED_TERM_RE.fullmatch(raw_term)
+                    if m_inline:
+                        raw_term = m_inline.group(1).strip()
+                    if raw_term:
+                        block_terms.append(raw_term)
+                    keep[j] = False
+                    j += 1
+                    continue
+                break
+
+            blocks.append((idx, block_terms))
+
+            # Clean up duplicate/dangling blank lines right around the removed block
+            has_before = any(keep[p] for p in range(idx))
+            has_after = any(keep[p] for p in range(j, total_lines))
+            if not has_after:
+                # Block was at EOF: remove blank lines immediately preceding it
+                p = idx - 1
+                while p >= 0 and keep[p] and not lines[p].strip():
+                    keep[p] = False
+                    p -= 1
+            elif not has_before:
+                # Block was at BOF: remove blank lines immediately following it
+                p = j
+                while p < total_lines and keep[p] and not lines[p].strip():
+                    keep[p] = False
+                    p += 1
+            else:
+                # Block was between content: avoid leaving consecutive blank lines
+                prev_idx = idx - 1
+                while prev_idx >= 0 and not keep[prev_idx]:
+                    prev_idx -= 1
+                if prev_idx >= 0 and not lines[prev_idx].strip():
+                    p = j
+                    while p < total_lines and keep[p] and not lines[p].strip():
+                        keep[p] = False
+                        p += 1
+
+            idx = j
+            continue
+        idx += 1
+
+    if not blocks:
+        return text, []
+
+    # Map each line index to its exact character offset in `cleaned`
+    cleaned_line_offsets: list[int] = []
+    cleaned_pos = 0
+    for line, kept in zip(lines, keep):
+        cleaned_line_offsets.append(cleaned_pos)
+        if kept:
+            cleaned_pos += len(line)
+
+    cleaned_blocks = [(cleaned_line_offsets[line_idx], terms) for line_idx, terms in blocks]
+    cleaned = "".join(line for line, k in zip(lines, keep) if k)
+    if not text.endswith(("\n", "\r")) and not keep[-1]:
+        if cleaned.endswith("\r\n"):
+            cleaned = cleaned[:-2]
+        elif cleaned.endswith("\n"):
+            cleaned = cleaned[:-1]
+    return cleaned, cleaned_blocks
+
+
+def extract_locked_terms(text: str) -> tuple[str, list[str]]:
+    """Extract inline ``[[term]]`` markers and optional ``[LOCKED_TERMS]`` blocks from a skeleton.
+
+    Strips ``[[`` and ``]]`` wrappers outside LaTeX math so plain English stays visible
+    to the drafting LoRA (zero OOD tokens), ignores empty ``[[]]``, removes any
+    ``[LOCKED_TERMS]`` block, and returns ``(stripped_text, deduplicated_ordered_terms)``.
+    """
+    cleaned, block_entries = _extract_locked_terms_blocks(text)
+
+    # Track inline terms with their approximate original offsets for natural document ordering
+    # Map cleaned positions alongside block start offsets
+    protected_spans = _find_protected_spans(cleaned, protect_commands=False)
+    segments = _iter_searchable_segments(cleaned, protected_spans)
+
+    out_parts: list[str] = []
+    inline_entries: list[tuple[int, str]] = []
+
+    for seg_start, seg_end, is_protected in segments:
+        chunk = cleaned[seg_start:seg_end]
+        if is_protected or "[[" not in chunk:
+            out_parts.append(chunk)
+            continue
+
+        def _replace_inline(match: re.Match[str], base: int = seg_start) -> str:
+            inner = match.group(1)
+            term = inner.strip()
+            if not term:
+                return match.group(0)
+            inline_entries.append((base + match.start(), term))
+            return term
+
+        out_parts.append(_INLINE_LOCKED_TERM_RE.sub(_replace_inline, chunk))
+
+    stripped_text = "".join(out_parts)
+
+    # Merge inline terms and `[LOCKED_TERMS]` block terms in document order with deduplication
+    ordered_events: list[tuple[int, int, str]] = []
+    seq = 0
+    for offset, term in inline_entries:
+        ordered_events.append((offset, seq, term))
+        seq += 1
+    for block_offset, block_terms in block_entries:
+        for term in block_terms:
+            ordered_events.append((block_offset, seq, term))
+            seq += 1
+
+    ordered_events.sort(key=lambda item: (item[0], item[1]))
+
+    seen: set[str] = set()
+    dedup_terms: list[str] = []
+    for _, _, term in ordered_events:
+        if term not in seen:
+            seen.add(term)
+            dedup_terms.append(term)
+
+    return stripped_text, dedup_terms
+
+
+def _repair_latex_quote_balance(text: str) -> tuple[str, bool]:
+    """Replace closing straight ``"`` with ``''`` when paired with an open LaTeX `` `` ``."""
+    if "``" not in text or '"' not in text:
+        return text, False
+
+    out: list[str] = []
+    i = 0
+    n = len(text)
+    in_latex_quote = False
+    changed = False
+
+    while i < n:
+        # Paragraph break resets unmatched quote state
+        if text[i] == "\n" and i + 1 < n and text[i + 1] == "\n":
+            in_latex_quote = False
+            out.append("\n\n")
+            i += 2
+            continue
+
+        # Preserve backslash-escaped characters (notably umlauts like \"o, \"{o})
+        if text[i] == "\\" and i + 1 < n:
+            out.append(text[i : i + 2])
+            i += 2
+            continue
+
+        # Opening LaTeX double quote `` (excluding triple+ backtick fences ```)
+        if text[i] == "`" and i + 1 < n and text[i + 1] == "`":
+            run_end = i + 2
+            while run_end < n and text[run_end] == "`":
+                run_end += 1
+            run_len = run_end - i
+            out.append(text[i:run_end])
+            if run_len == 2:
+                in_latex_quote = True
+            i = run_end
+            continue
+
+        # Properly closed LaTeX double quote ''
+        if in_latex_quote and text[i] == "'" and i + 1 < n and text[i + 1] == "'":
+            in_latex_quote = False
+            out.append("''")
+            i += 2
+            continue
+
+        # Mismatched straight closing quote " while inside `` ...
+        if in_latex_quote and text[i] == '"':
+            in_latex_quote = False
+            out.append("''")
+            changed = True
+            i += 1
+            continue
+
+        out.append(text[i])
+        i += 1
+
+    return ("".join(out) if changed else text), changed
+
+
+def apply_safe_auto_repairs(
+    masked_candidate: str,
+    masked_skeleton: str,
+) -> tuple[str, list[str]]:
+    """Apply 100% deterministic, zero-risk repairs on a masked candidate before unmasking.
+
+    Repairs applied (when triggered):
+    - ``dmath_spacing``: inserts a space between ``<DMATH_k>`` and an adjacent alphanumeric
+      word while leaving punctuation (``,``, ``.``, ``;``, ``:``, ``)``) untouched.
+    - ``latex_quote_balance``: closes mismatched `` ``...\" `` quotes with ``''`` while
+      respecting LaTeX umlauts (``\\\"``) and already-balanced `` ``...'' `` quotes.
+    - ``eqref_parens``: restores parentheses on bare ``Eq.~<REF_k>`` / ``Eq. <REF_k>``
+      (and ``Eqs.~`` / ``Eqs. ``) whenever ``masked_skeleton`` parenthesized ``(<REF_k>)``.
+
+    Returns ``(repaired_masked, applied_repair_tags)``.
+    """
+    repaired = masked_candidate
+    applied_tags: list[str] = []
+
+    # 1. dmath_spacing
+    after_left = _DMATH_LEFT_GLUE_RE.sub(r"\1 \2", repaired)
+    after_right = _DMATH_RIGHT_GLUE_RE.sub(r"\1 \2", after_left)
+    if after_right != repaired:
+        repaired = after_right
+        applied_tags.append("dmath_spacing")
+
+    # 2. latex_quote_balance
+    after_quotes, quotes_fixed = _repair_latex_quote_balance(repaired)
+    if quotes_fixed:
+        repaired = after_quotes
+        applied_tags.append("latex_quote_balance")
+
+    # 3. eqref_parens (only for <REF_k> tokens that were parenthesized in masked_skeleton)
+    paren_refs = set(_PAREN_REF_RE.findall(masked_skeleton))
+    if paren_refs:
+        eqref_changed = False
+
+        def _restore_eqref_parens(match: re.Match[str]) -> str:
+            nonlocal eqref_changed
+            prefix, ref_tok = match.group(1), match.group(2)
+            if ref_tok in paren_refs:
+                eqref_changed = True
+                return f"{prefix}({ref_tok})"
+            return match.group(0)
+
+        after_eqref = _BARE_EQ_REF_RE.sub(_restore_eqref_parens, repaired)
+        if eqref_changed:
+            repaired = after_eqref
+            applied_tags.append("eqref_parens")
+
+    return repaired, applied_tags
+
+
+def detect_placeholder_syntax_issues(
+    masked_candidate: str,
+    masked_skeleton: str,
+) -> list[str]:
+    """Flag non-auto-repairable placeholder syntax glitches for surgical Agent patching.
+
+    Detects:
+    - ``dmath_as_ref:<DMATH_k>`` when ``<DMATH_k>`` is wrapped like an equation reference
+      (e.g. ``Eq.~(<DMATH_k>)``, ``Eq. (<DMATH_k>)``, ``Eqs.~(<DMATH_k>)``, ``(<DMATH_k>)``,
+      or ``Eq.~<DMATH_k>``).
+    - ``bare_ref_parens:<REF_k>`` when a ``<REF_k>`` that was parenthesized as ``(<REF_k>)``
+      in ``masked_skeleton`` still appears without surrounding parentheses (e.g. bare
+      ``Eq.~<REF_k>`` or unparenthesized ``<REF_k>``) in ``masked_candidate``.
+    """
+    issues: list[str] = []
+    seen: set[str] = set()
+
+    def _add(tag: str) -> None:
+        if tag not in seen:
+            seen.add(tag)
+            issues.append(tag)
+
+    # 1. Display math wrapped as an equation reference
+    for match in _DMATH_AS_REF_RE.finditer(masked_candidate):
+        tok = match.group("paren") or match.group("eq")
+        if tok:
+            _add(f"dmath_as_ref:{tok}")
+
+    # 2. Bare unparenthesized <REF_k> when masked_skeleton parenthesized (<REF_k>)
+    paren_refs = set(_PAREN_REF_RE.findall(masked_skeleton))
+    if paren_refs:
+        cand_len = len(masked_candidate)
+        for match in _REF_TOKEN_RE.finditer(masked_candidate):
+            ref_tok = match.group(0)
+            if ref_tok not in paren_refs:
+                continue
+            # Check whether this occurrence is immediately enclosed in `(...)` (ignoring spaces)
+            left = match.start() - 1
+            while left >= 0 and masked_candidate[left] in " \t":
+                left -= 1
+            right = match.end()
+            while right < cand_len and masked_candidate[right] in " \t":
+                right += 1
+            is_parenthesized = (
+                left >= 0
+                and masked_candidate[left] == "("
+                and right < cand_len
+                and masked_candidate[right] == ")"
+            )
+            if not is_parenthesized:
+                _add(f"bare_ref_parens:{ref_tok}")
+
+    return issues
+
+
+def _compile_locked_term_pattern(term: str) -> re.Pattern[str]:
+    """Build a case-insensitive regex matching ``term`` with flexible hyphen/en-dash equivalence."""
+    parts = _DASH_SPLIT_RE.split(term)
+    regex_pieces: list[str] = []
+    for part in parts:
+        if not part:
+            continue
+        if _DASH_ONLY_RE.match(part):
+            regex_pieces.append(r"(?:--|–|-)")
+        elif part.isspace():
+            regex_pieces.append(r"\s+")
+        else:
+            regex_pieces.append(re.escape(part))
+
+    prefix = r"(?<![A-Za-z0-9_])" if (term[0].isalnum() or term[0] == "_") else ""
+    suffix = r"(?![A-Za-z0-9_])" if (term[-1].isalnum() or term[-1] == "_") else ""
+    return re.compile(f"{prefix}{''.join(regex_pieces)}{suffix}", re.IGNORECASE)
+
+
+def _strip_latex_comments_for_sentence_check(prefix: str) -> str:
+    """Strip unescaped LaTeX ``%...`` comments from ``prefix`` while preserving ``\\%`` and ``\\verb``."""
+    normalized = prefix.replace("\r\n", "\n").replace("\r", "\n")
+    if "%" not in normalized:
+        return normalized
+
+    out: list[str] = []
+    i = 0
+    n = len(normalized)
+    while i < n:
+        ch = normalized[i]
+        if ch == "\\" and normalized.startswith("\\verb", i) and not _is_escaped(normalized, i):
+            verb_end = _scan_verb(normalized, i)
+            if verb_end is not None:
+                out.append(normalized[i:verb_end])
+                i = verb_end
+                continue
+        if ch == "%" and not _is_escaped(normalized, i):
+            nl = normalized.find("\n", i)
+            # Detect whether this comment occupies its own full line (only spaces/tabs since last \n)
+            line_start = normalized.rfind("\n", 0, i) + 1
+            is_full_line = normalized[line_start:i].strip(" \t") == ""
+            if is_full_line:
+                # Trim horizontal whitespace already emitted for this comment-only line
+                trim_len = i - line_start
+                while trim_len > 0 and out:
+                    if len(out[-1]) <= trim_len:
+                        trim_len -= len(out[-1])
+                        out.pop()
+                    else:
+                        out[-1] = out[-1][:-trim_len]
+                        trim_len = 0
+                i = (nl + 1) if nl != -1 else n
+            else:
+                i = nl if nl != -1 else n
+            continue
+        out.append(ch)
+        i += 1
+    return "".join(out)
+
+
+def _is_sentence_start(text: str, pos: int) -> bool:
+    """Return True if character offset ``pos`` begins a new sentence in LaTeX prose."""
+    prefix = _strip_latex_comments_for_sentence_check(text[:pos])
+    # Strip trailing whitespace, opening quotes, and inline formatting wrappers (\emph{, etc.)
+    stripped = _LEADING_PROSE_WRAPPERS_RE.sub("", prefix)
+    if not stripped:
+        return True
+
+    # Blank line (paragraph boundary)
+    if "\n\n" in prefix[len(stripped) :]:
+        return True
+
+    # Sentence ending right inside a preceding display-math block (`... . \end{equation}`)
+    if _END_DISPLAY_SENTENCE_RE.search(stripped):
+        return True
+
+    # Strip closing quotes/parens/braces after punctuation (e.g. `foo.'' Bar` or `(see Fig. 1). Bar`)
+    core = _TRAILING_CLOSERS_RE.sub("", stripped)
+    if not core:
+        return True
+
+    last_ch = core[-1]
+    if last_ch in "!?":
+        return True
+    if last_ch == ".":
+        # Exclude standard physics abbreviations (Eq., Fig., Ref., Sec., i.e., e.g., et al., ...)
+        tail = core[-20:]
+        for abbr_match in ABBR_DOT_RE.finditer(tail):
+            if abbr_match.end() == len(tail):
+                return False
+        return True
+
+    return False
+
+
+def check_and_restore_locked_terms(
+    unmasked_text: str,
+    locked_terms: list[str],
+) -> tuple[str, list[str], list[str]]:
+    """Verify locked terms outside LaTeX math/commands and restore exact canonical spellings.
+
+    Matches each locked term case-insensitively with flexible ``-`` / ``--`` / ``–``
+    equivalence outside math environments and LaTeX command names. Whenever a match
+    differs in casing or dash style from the canonical term, deterministically restores
+    the canonical spelling — preserving sentence-initial capitalization ONLY when the
+    canonical term starts lowercase and the match occurs at sentence start.
+
+    Returns ``(restored_text, missing_terms, canonical_restorations_applied)``.
+    """
+    cleaned_terms: list[str] = []
+    seen_terms: set[str] = set()
+    for raw_term in locked_terms:
+        t = raw_term.strip()
+        if t and t not in seen_terms:
+            seen_terms.add(t)
+            cleaned_terms.append(t)
+
+    if not cleaned_terms:
+        return unmasked_text, [], []
+
+    protected_spans = _find_protected_spans(unmasked_text, protect_commands=True)
+    searchable_ranges = [
+        (start, end)
+        for start, end, is_protected in _iter_searchable_segments(unmasked_text, protected_spans)
+        if not is_protected
+    ]
+
+    compiled = [(term, _compile_locked_term_pattern(term)) for term in cleaned_terms]
+
+    # Collect candidate matches across searchable ranges; prioritize longer terms on overlaps
+    found_terms: set[str] = set()
+    raw_matches: list[tuple[int, int, str, str]] = []  # (abs_start, abs_end, term, surface)
+
+    for term, pattern in compiled:
+        for seg_start, seg_end in searchable_ranges:
+            chunk = unmasked_text[seg_start:seg_end]
+            for m in pattern.finditer(chunk):
+                found_terms.add(term)
+                raw_matches.append((seg_start + m.start(), seg_start + m.end(), term, m.group(0)))
+
+    missing_terms = [term for term in cleaned_terms if term not in found_terms]
+
+    # Select non-overlapping matches preferring longest span (then earliest position)
+    raw_matches.sort(key=lambda item: (-(item[1] - item[0]), item[0]))
+    selected: list[tuple[int, int, str, str]] = []
+    for start, end, term, surface in raw_matches:
+        if any(not (end <= s or start >= e) for s, e, _, _ in selected):
+            continue
+        selected.append((start, end, term, surface))
+
+    selected.sort(key=lambda item: item[0])
+
+    out_parts: list[str] = []
+    restorations_applied: list[str] = []
+    cursor = 0
+
+    for start, end, term, surface in selected:
+        out_parts.append(unmasked_text[cursor:start])
+        expected = term
+        if (
+            term[0].islower()
+            and surface
+            and surface[0].isupper()
+            and _is_sentence_start(unmasked_text, start)
+        ):
+            expected = term[0].upper() + term[1:]
+
+        normalized_surface = re.sub(r"\s+", " ", surface)
+        if normalized_surface != expected:
+            out_parts.append(expected)
+            restorations_applied.append(f"{normalized_surface}->{expected}")
+        else:
+            out_parts.append(surface)
+        cursor = end
+
+    out_parts.append(unmasked_text[cursor:])
+    restored_text = "".join(out_parts)
+    return restored_text, missing_terms, restorations_applied
+
+
+def _split_sentences_for_ngrams(text: str) -> list[str]:
+    """Split prose into sentences while masking raw LaTeX math/refs and respecting abbreviations."""
+    if not text or not text.strip():
+        return []
+
+    # Mask any raw LaTeX math, citations, refs, labels, or protected macros first
+    masked = mask_text(text, mask_numbers=False, preserve_comments=False).masked
+    # Temporarily keep placeholder positions as a neutral uppercase token for split lookahead
+    split_prep = PLACEHOLDER_RE.sub(" __PH__ ", masked)
+    # Protect abbreviation dots without introducing alphabetic characters
+    split_prep = ABBR_DOT_RE.sub(lambda m: m.group(0).replace(".", "\x00"), split_prep)
+    raw_sentences = [
+        s.replace("\x00", ".").strip()
+        for s in re.split(r"(?<=[.!?])(?:''|\"|\))?\s+(?=[A-Z0-9(\[_`\"\\])", split_prep)
+        if s.strip()
+    ]
+    return raw_sentences
+
+
+def count_adjacent_4gram_repeats(text: str) -> int:
+    """Count consecutive sentence pairs sharing at least one identical 4-word alphabetic n-gram.
+
+    Strips placeholders and LaTeX commands before extracting lowercase alphabetic words,
+    directly catching mechanical skeleton echoing between neighboring sentences.
+    """
+    sentences = _split_sentences_for_ngrams(text)
+    if len(sentences) < 2:
+        return 0
+
+    sent_4grams: list[set[tuple[str, str, str, str]]] = []
+    for sent in sentences:
+        cleaned = sent.replace("__PH__", " ")
+        cleaned = PLACEHOLDER_RE.sub(" ", cleaned)
+        cleaned = _LATEX_CMD_NAME_RE.sub(" ", cleaned)
+        words = re.findall(r"[a-z]+", cleaned.lower())
+        if len(words) < 4:
+            sent_4grams.append(set())
+        else:
+            sent_4grams.append(
+                {(words[i], words[i + 1], words[i + 2], words[i + 3]) for i in range(len(words) - 3)}
+            )
+
+    repeats = 0
+    for i in range(len(sent_4grams) - 1):
+        if sent_4grams[i] and sent_4grams[i + 1] and (sent_4grams[i] & sent_4grams[i + 1]):
+            repeats += 1
+    return repeats
+
+
+def _count_ai_ism_warnings(warnings: list[str]) -> int:
+    """Count individual ``residual_ai_isms`` entries reported in ``ValidationReport.warnings``."""
+    count = 0
+    for warning in warnings:
+        if warning.startswith("residual_ai_isms:"):
+            payload = warning.split(":", 1)[1]
+            items = [tok.strip() for tok in payload.split(",") if tok.strip()]
+            count += len(items)
+        elif warning == "residual_ai_isms":
+            count += 1
+    return count
+
+
+_MULTI_PAREN_REF_RE = re.compile(
+    r"\(\s*(<REF_[1-9]\d*>(?:\s*(?:,|;|--|-|and)\s*<REF_[1-9]\d*>)*)\s*\)"
+)
+
+
+def _strip_ref_parentheses_for_lint(text: str) -> str:
+    """Remove parentheses strictly wrapping ``<REF_k>`` equation refs before parenthetical linting."""
+    if not text or "(" not in text:
+        return text
+
+    masked_res = mask_text(text, mask_numbers=True, preserve_comments=True)
+    stripped_masked = _MULTI_PAREN_REF_RE.sub(r"\1", masked_res.masked)
+    if stripped_masked == masked_res.masked:
+        return text
+    return unmask_text(stripped_masked, masked_res.mapping, strict=False)
+
+
+def compute_style_score(
+    masked_text: str,
+    unmasked_text: str,
+    report: ValidationReport,
+) -> tuple[float, int, int]:
+    """Compute pure prose style penalty for Style-First Best-of-N reranking (lower is better).
+
+    Formula:
+        ``report.prose_penalty + 0.35 * adj_4gram_repeats + 0.60 * ai_ism_count + 0.20 * long_paren_count``
+
+    where ``ai_ism_count`` counts ``residual_ai_isms`` warnings in ``report.warnings`` and
+    ``long_paren_count`` counts ``R7_long_parenthetical`` / ``R7_parenthetical_clutter``
+    from ``asr.mentor_lint.lint_physics_prose(unmasked_text)`` excluding ``<REF_k>``
+    equation references.
+
+    Returns ``(style_penalty_rounded_3, adj_4gram_repeats, long_paren_count)``.
+    """
+    adj_4gram_repeats = count_adjacent_4gram_repeats(masked_text or unmasked_text)
+    ai_ism_count = _count_ai_ism_warnings(report.warnings)
+
+    lint_input = _strip_ref_parentheses_for_lint(unmasked_text)
+    lint_report = lint_physics_prose(lint_input)
+    long_paren_count = sum(
+        1
+        for issue in lint_report.issues
+        if issue.rule_id in ("R7_long_parenthetical", "R7_parenthetical_clutter")
+    )
+
+    style_penalty = round(
+        report.prose_penalty
+        + 0.35 * adj_4gram_repeats
+        + 0.60 * ai_ism_count
+        + 0.20 * long_paren_count,
+        3,
+    )
+    return style_penalty, adj_4gram_repeats, long_paren_count
+
+
+def _count_placeholder_error_tokens(hard_errors: list[str]) -> int:
+    """Count total individual missing + extra/duplicated placeholder tokens in ``hard_errors``."""
+    total = 0
+    for err in hard_errors:
+        for prefix in _PLACEHOLDER_COUNT_PREFIXES:
+            if err.startswith(prefix):
+                payload = err[len(prefix) :]
+                tokens = [tok.strip() for tok in payload.split(",") if tok.strip()]
+                total += len(tokens)
+                break
+    return total
+
+
+def _is_catastrophic_error_tag(err: str) -> bool:
+    """Return True if a hard-error tag represents a catastrophic structural failure."""
+    if err in _CATASTROPHIC_EXACT_ERRORS:
+        return True
+    return any(err.startswith(prefix) for prefix in _CATASTROPHIC_PREFIX_ERRORS)
+
+
+def classify_candidate_repairability(
+    report: ValidationReport,
+    locked_missing: list[str],
+    syntax_issues: list[str],
+) -> tuple[bool, bool, list[str]]:
+    """Classify a candidate into catastrophic, repairable, or completely clean.
+
+    Catastrophic (``is_catastrophic=True``) if ANY of:
+    - ``empty_output``, ``multi_paragraph_output`` / ``unexpected_paragraph_split``,
+      or ``template_leak`` / ``chat_or_think_leakage`` / ``ir_tag_leakage`` /
+      ``markdown_list_or_heading_injection`` in ``report.hard_errors``;
+    - ``report.word_ratio`` outside ``[0.40, 3.50]`` (ignoring an unset ``0.0`` default
+      when ``source_word_count == 0`` and no empty/too_short error is present);
+    - total missing + extra/duplicated placeholder tokens across ``report.hard_errors`` > 3.
+
+    Collects human-actionable non-catastrophic repair tags into ``repair_needed``:
+    - non-catastrophic entries from ``report.hard_errors``,
+    - ``missing_locked_term:<term>`` for each term in ``locked_missing``,
+    - each entry in ``syntax_issues``.
+
+    Returns ``(is_catastrophic, is_clean, repair_needed)``.
+    """
+    has_catastrophic_tag = any(_is_catastrophic_error_tag(err) for err in report.hard_errors)
+
+    ratio = report.word_ratio
+    ratio_meaningful = (
+        ratio != 0.0
+        or report.source_word_count > 0
+        or any(err.startswith("too_short") for err in report.hard_errors)
+    )
+    ratio_catastrophic = ratio_meaningful and (
+        ratio < MIN_REPAIRABLE_WORD_RATIO or ratio > MAX_REPAIRABLE_WORD_RATIO
+    )
+
+    ph_error_count = _count_placeholder_error_tokens(report.hard_errors)
+    ph_catastrophic = ph_error_count > MAX_REPAIRABLE_PLACEHOLDER_ERRORS
+
+    is_catastrophic = has_catastrophic_tag or ratio_catastrophic or ph_catastrophic
+
+    repair_needed: list[str] = []
+    seen: set[str] = set()
+
+    def _add_repair(tag: str) -> None:
+        if tag and tag not in seen:
+            seen.add(tag)
+            repair_needed.append(tag)
+
+    for err in report.hard_errors:
+        if _is_catastrophic_error_tag(err):
+            continue
+        if ratio_catastrophic and (err.startswith("too_short") or err.startswith("too_long")):
+            continue
+        if ph_catastrophic and any(err.startswith(p) for p in _PLACEHOLDER_COUNT_PREFIXES):
+            continue
+        _add_repair(err)
+
+    for term in locked_missing:
+        cleaned_term = term.strip()
+        if cleaned_term:
+            _add_repair(f"missing_locked_term:{cleaned_term}")
+
+    for issue in syntax_issues:
+        _add_repair(issue)
+
+    is_clean = (not is_catastrophic) and (len(repair_needed) == 0)
+    return is_catastrophic, is_clean, repair_needed

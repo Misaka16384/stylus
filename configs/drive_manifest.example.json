@@ -1,0 +1,13 @@
+{
+  "root": {"name": "stylus", "id": "<YOUR_ROOT_FOLDER_ID>", "url": "https://drive.google.com/drive/folders/<YOUR_ROOT_FOLDER_ID>"},
+  "data": {"name": "data", "id": "<YOUR_DATA_FOLDER_ID>"},
+  "data_01_to_aiize": {"name": "01_to_aiize", "id": "<YOUR_01_FOLDER_ID>"},
+  "data_02_aiized_raw": {"name": "02_aiized_raw", "id": "<YOUR_02_FOLDER_ID>"},
+  "data_03_sft_ready": {"name": "03_sft_ready", "id": "<YOUR_03_FOLDER_ID>"},
+  "data_group_tex": {"name": "group_tex", "id": "<YOUR_GROUP_TEX_FOLDER_ID>"},
+  "data_group_tex_prl": {"name": "prl", "id": "<YOUR_GROUP_PRL_FOLDER_ID>"},
+  "data_group_tex_prb_prx": {"name": "prb_prx", "id": "<YOUR_GROUP_PRB_FOLDER_ID>"},
+  "runs": {"name": "runs", "id": "<YOUR_RUNS_FOLDER_ID>"},
+  "releases": {"name": "releases", "id": "<YOUR_RELEASES_FOLDER_ID>"},
+  "code": {"name": "code", "id": "<YOUR_CODE_FOLDER_ID>"}
+}

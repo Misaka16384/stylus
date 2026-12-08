@@ -1,0 +1,12 @@
+gradio>=5.0
+spaces
+torch>=2.4
+transformers>=5.5.0
+peft>=0.14
+accelerate>=1.0
+safetensors>=0.4
+huggingface_hub>=0.28
+sentencepiece
+protobuf
+# Optional: uncomment ONLY on dedicated CUDA GPU Spaces (not ZeroGPU) when setting ASR_LOAD_IN_4BIT=1
+# bitsandbytes>=0.45

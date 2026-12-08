@@ -1,0 +1,500 @@
+"""Thin MCP server shell wrapping the deterministic ASR pipeline.
+
+Zero duplicated business logic: delegates directly to `asr.env`, `asr.audit`,
+`asr.build_check`, `asr.physanchor`, `asr.pipeline`, `asr.masker`, `asr.validator`,
+`asr.mentor_lint`, and `asr.config`. Requires optional dependency group `.[mcp]`.
+"""
+
+from __future__ import annotations
+
+import argparse
+import asyncio
+import importlib
+import json
+import os
+from pathlib import Path
+from typing import NoReturn
+
+import httpx
+
+from asr.audit import (
+    _canonicalize_masked_pair,
+    _compare_entities,
+    _extract_entities_from_mask,
+    audit_draft,
+    check_skeleton_drift,
+)
+from asr.build_check import SUPPORTED_ENGINES, check_latex_build as _check_latex_build
+from asr.config import DEFAULT_CONFIG_PATH, load_config
+from asr.env import detect_environment as _detect_environment
+from asr.masker import extract_placeholders, mask_text
+from asr.mentor_lint import lint_physics_prose
+from asr.pdf_render import render_pdf_pages
+from asr.physanchor import RefutedNodeError, export_physanchor_skeleton
+from asr.pipeline import draft_paragraph
+from asr.rules import (
+    PaperContext,
+    ProjectRules,
+    load_paper_context,
+    load_project_rules,
+    merge_rules_and_context,
+    save_paper_context,
+)
+from asr.scanner import scan_paper
+from asr.validator import validate_candidate
+
+
+def _normalize_text_input(text: str) -> str:
+    if text.startswith("\ufeff"):
+        text = text[1:]
+    return text.replace("\r\n", "\n").replace("\r", "\n")
+
+
+def _resolve_tool_error_cls() -> type[Exception]:
+    """Resolve `ToolError` on mcp 2.x / 1.x so MCP clients receive actionable messages."""
+    for mod_name in ("mcp.server.mcpserver.exceptions", "mcp.server.fastmcp.exceptions"):
+        try:
+            mod = importlib.import_module(mod_name)
+            cls = getattr(mod, "ToolError", None)
+            if isinstance(cls, type) and issubclass(cls, Exception):
+                return cls
+        except ImportError:
+            continue
+    return RuntimeError
+
+
+def build_mcp_server(config_path: Path | None = None):
+    """Instantiate MCP server exposing ASR tools (supports both mcp 2.x MCPServer and 1.x FastMCP)."""
+    try:
+        from mcp.server.mcpserver import MCPServer as _ServerCls  # mcp >= 2.0
+    except ImportError:
+        try:
+            from mcp.server.fastmcp import FastMCP as _ServerCls  # mcp 1.x
+        except ImportError as exc:
+            raise RuntimeError(
+                "Optional dependency 'mcp' is not installed. Run `uv sync --extra mcp`."
+            ) from exc
+
+    tool_error_cls = _resolve_tool_error_cls()
+
+    def _fail(message: str) -> NoReturn:
+        raise tool_error_cls(message)
+
+    def _get_style(style: str):
+        try:
+            return cfg.get_style(style)
+        except KeyError as exc:
+            msg = exc.args[0] if exc.args else str(exc)
+            _fail(msg)
+
+    def _load_rules_ctx(
+        rules_path: str | None,
+        context_path: str | None,
+    ) -> tuple[ProjectRules | None, PaperContext | None]:
+        loaded_rules: ProjectRules | None = None
+        loaded_ctx: PaperContext | None = None
+        if context_path:
+            p_ctx = Path(context_path)
+            if not p_ctx.is_file():
+                _fail(f"Paper context JSON not found: {context_path}")
+            try:
+                loaded_ctx = load_paper_context(p_ctx)
+            except (OSError, json.JSONDecodeError, ValueError) as exc:
+                _fail(f"Invalid paper context file ({context_path}): {exc}")
+        if rules_path:
+            p_rules = Path(rules_path)
+            if not p_rules.is_file():
+                _fail(f"Project rules YAML not found: {rules_path}")
+            try:
+                loaded_rules = load_project_rules(p_rules)
+            except (OSError, ValueError) as exc:
+                _fail(f"Invalid project rules file ({rules_path}): {exc}")
+        return loaded_rules, loaded_ctx
+
+    env_cfg = os.environ.get("ASR_CONFIG")
+    resolved_config_path = config_path or (Path(env_cfg) if env_cfg else DEFAULT_CONFIG_PATH)
+    cfg = load_config(resolved_config_path)
+    mcp = _ServerCls("academic-style-rewriter")
+
+    @mcp.tool()
+    async def detect_environment(
+        workspace_dir: str = ".",
+        check_server: bool = True,
+    ) -> str:
+        """Detect workspace mode (draft_only | physanchor_static | physanchor_full), `.asr-rules.yaml`, PDF renderer, and server status."""
+        ws = Path(workspace_dir)
+        if not ws.exists():
+            _fail(f"Workspace path not found: {workspace_dir}")
+        try:
+            report = await asyncio.to_thread(
+                _detect_environment,
+                workspace_dir,
+                config_path=resolved_config_path,
+                check_server=check_server,
+            )
+        except (OSError, ValueError, RuntimeError) as exc:
+            _fail(f"Failed to detect environment: {exc}")
+        return json.dumps(report.to_dict(), indent=2, ensure_ascii=False)
+
+    @mcp.tool()
+    async def list_styles() -> str:
+        """List available academic journal style profiles and LoRA metadata."""
+        return json.dumps(
+            {
+                name: {
+                    "display_name": p.display_name,
+                    "description": p.description,
+                    "lora_id": p.lora_id,
+                    "default_n": p.sampling.n,
+                }
+                for name, p in cfg.styles.items()
+            },
+            indent=2,
+            ensure_ascii=False,
+        )
+
+    @mcp.tool()
+    async def scan_latex_paper(
+        main_tex: str,
+        sm_tex: str | None = None,
+        rules_path: str | None = None,
+        export_context: str | None = None,
+    ) -> str:
+        """Deterministically scan an entire multi-file LaTeX manuscript across Layers A (symbols/acronyms/jargon), B (narrative structure & SM), and C (figure captions & visual review readiness)."""
+        p_main = Path(main_tex)
+        if not p_main.is_file():
+            _fail(f"Main LaTeX file not found: {main_tex}")
+        if sm_tex and not Path(sm_tex).is_file():
+            _fail(f"Supplemental Material LaTeX file not found: {sm_tex}")
+        if rules_path and not Path(rules_path).is_file():
+            _fail(f"Project rules YAML not found: {rules_path}")
+        try:
+            report, effective_rules = await asyncio.to_thread(
+                scan_paper,
+                p_main,
+                sm_tex=sm_tex,
+                rules_path=rules_path,
+            )
+            payload = report.to_dict()
+            if export_context:
+                ctx = report.build_paper_context(effective_rules)
+                saved = await asyncio.to_thread(save_paper_context, ctx, export_context)
+                payload["exported_context_path"] = str(saved.resolve())
+        except (FileNotFoundError, OSError, ValueError, RuntimeError) as exc:
+            _fail(f"Failed to scan LaTeX paper: {exc}")
+        return json.dumps(payload, indent=2, ensure_ascii=False)
+
+    @mcp.tool()
+    async def render_pdf_for_visual_review(
+        pdf_path: str,
+        out_dir: str,
+        pages: str | None = None,
+        dpi: int = 150,
+        max_pages: int = 20,
+    ) -> str:
+        """Render compiled PDF pages to PNG images for multimodal layout, typesetting & figure readability review (NO color policing)."""
+        p_pdf = Path(pdf_path)
+        if not p_pdf.is_file():
+            _fail(f"PDF file not found: {pdf_path}")
+        try:
+            res = await asyncio.to_thread(
+                render_pdf_pages,
+                p_pdf,
+                out_dir,
+                pages=pages,
+                dpi=dpi,
+                max_pages=max_pages,
+            )
+        except (FileNotFoundError, ValueError, RuntimeError, OSError) as exc:
+            _fail(f"Failed to render PDF pages: {exc}")
+        return json.dumps(res.to_dict(), indent=2, ensure_ascii=False)
+
+    @mcp.tool()
+    async def physanchor_to_skeleton(
+        toml_path: str,
+        node_ids: list[str] | None = None,
+        role: str = "derivation",
+        transition: str = "",
+        include_closure: bool = True,
+        eval_json: str | None = None,
+        allow_refuted: bool = False,
+    ) -> str:
+        """Deterministically project a PhysAnchor (`physanchor.toml`) subgraph into Paragraph Skeleton IR."""
+        p_toml = Path(toml_path)
+        if not p_toml.exists():
+            _fail(f"PhysAnchor manifest not found: {toml_path}")
+        p_eval = Path(eval_json) if eval_json else None
+        if p_eval is not None and not p_eval.exists():
+            _fail(f"PhysAnchor eval JSON not found: {eval_json}")
+        try:
+            res = export_physanchor_skeleton(
+                p_toml,
+                node_ids=node_ids,
+                include_closure=include_closure,
+                role=role,
+                transition=_normalize_text_input(transition),
+                eval_json=p_eval,
+                allow_refuted=allow_refuted,
+            )
+        except RefutedNodeError as exc:
+            _fail(f"Blocked REFUTED PhysAnchor node: {exc}")
+        except (FileNotFoundError, KeyError, ValueError, OSError) as exc:
+            _fail(f"Failed to export PhysAnchor skeleton: {exc}")
+        return json.dumps(res.__dict__, indent=2, ensure_ascii=False)
+
+    @mcp.tool()
+    async def check_skeleton_draft(
+        original: str,
+        skeleton: str,
+        variant: str = "auto",
+        context_path: str | None = None,
+        rules_path: str | None = None,
+    ) -> str:
+        """Deterministically check Step-1 drift (Original Draft -> Skeleton IR) and surface input vague phrases before drafting."""
+        if variant not in {"auto", "physanchor_ir", "plain_bullets"}:
+            _fail(
+                f"Invalid variant '{variant}'. Expected one of: auto, physanchor_ir, plain_bullets."
+            )
+        loaded_rules, loaded_ctx = _load_rules_ctx(rules_path, context_path)
+        report = check_skeleton_drift(
+            _normalize_text_input(original),
+            _normalize_text_input(skeleton),
+            variant=variant,
+            rules=loaded_rules,
+            context=loaded_ctx,
+        )
+        return json.dumps(report.to_dict(), indent=2, ensure_ascii=False)
+
+    @mcp.tool()
+    async def draft_latex_paragraph(
+        skeleton: str,
+        style: str = "prl",
+        n: int = 4,
+        seed: int = 42,
+        context_path: str | None = None,
+        rules_path: str | None = None,
+        selection_mode: str = "style_first",
+        mix: str | None = None,
+        locked_terms: list[str] | None = None,
+        top_k: int | None = None,
+    ) -> str:
+        """Draft one academic LaTeX paragraph in the target journal style from a Paragraph Skeleton IR.
+
+        Returns structured JSON with gated, lossless unmasked candidates ranked by `style_penalty`,
+        repairability metadata, and epistemic warnings. Supports `selection_mode` (`style_first` |
+        `clean_first`), multi-adapter `mix` (e.g. `'prb_prx:2,prl:2'`), explicit `locked_terms`,
+        and `top_k` truncation. Upstream agent MUST apply Style-First / Minimal-Span Repair
+        (never rewrite full sentences).
+        """
+        _get_style(style)
+        if top_k is not None and top_k < 1:
+            _fail(f"top_k must be >= 1, got {top_k}.")
+        loaded_rules, loaded_ctx = _load_rules_ctx(rules_path, context_path)
+        norm_skel = _normalize_text_input(skeleton)
+        try:
+            resp = await draft_paragraph(
+                norm_skel,
+                style,
+                cfg,
+                n=n,
+                base_seed=seed,
+                locked_terms=locked_terms,
+                selection_mode=selection_mode,
+                mix=mix,
+                top_k=top_k,
+            )
+        except httpx.ConnectError:
+            _fail(
+                f"Could not connect to inference server at {cfg.serving.base_url}. "
+                "Start llama-server (`asr serve-cmd`) or check serving.base_url in styles.yaml."
+            )
+        except httpx.TimeoutException:
+            _fail(
+                f"Inference server at {cfg.serving.base_url} timed out after "
+                f"{cfg.serving.timeout_seconds:g}s."
+            )
+        except httpx.HTTPStatusError as exc:
+            detail = exc.response.text.strip()[:240]
+            _fail(
+                f"Inference server at {cfg.serving.base_url} returned HTTP "
+                f"{exc.response.status_code}" + (f": {detail}" if detail else ".")
+            )
+        except KeyError as exc:
+            msg = exc.args[0] if exc.args else str(exc)
+            _fail(msg)
+        except (RuntimeError, ValueError) as exc:
+            _fail(str(exc))
+        payload = resp.to_dict()
+        if (loaded_rules is not None or loaded_ctx is not None) and resp.best_text:
+            eff_rules, eff_acronyms, _ = merge_rules_and_context(rules=loaded_rules, context=loaded_ctx)
+            payload["context_lint"] = lint_physics_prose(
+                resp.best_text,
+                is_raw_latex=True,
+                known_acronyms=eff_acronyms or None,
+                rules=eff_rules,
+            ).to_dict()
+        return json.dumps(payload, indent=2, ensure_ascii=False)
+
+    @mcp.tool()
+    async def validate_latex_draft(
+        skeleton: str,
+        candidate: str,
+        style: str = "prl",
+    ) -> str:
+        """Deterministically verify LaTeX entity/placeholder integrity and epistemic redline flags."""
+        profile = _get_style(style)
+        norm_skel = _normalize_text_input(skeleton)
+        norm_cand = _normalize_text_input(candidate)
+        skel_m = mask_text(norm_skel, mask_numbers=True, preserve_comments=True)
+        cand_m = mask_text(norm_cand, mask_numbers=True, preserve_comments=True)
+
+        if skel_m.mapping or cand_m.mapping:
+            canon_skel, canon_cand = _canonicalize_masked_pair(skel_m, cand_m)
+            report = validate_candidate(canon_skel, canon_cand, config=profile.validation)
+            _, entity_errors = _compare_entities(
+                _extract_entities_from_mask(skel_m),
+                _extract_entities_from_mask(cand_m),
+            )
+            skel_has_premasked = any(
+                tok not in skel_m.mapping for tok in extract_placeholders(skel_m.masked)
+            )
+            cand_has_premasked = any(
+                tok not in cand_m.mapping for tok in extract_placeholders(cand_m.masked)
+            )
+            if not skel_has_premasked and not cand_has_premasked:
+                report.hard_errors = [
+                    err
+                    for err in report.hard_errors
+                    if not err.startswith(
+                        ("missing_placeholders:", "extra_or_duplicated_placeholders:")
+                    )
+                ]
+            for err in entity_errors:
+                if err not in report.hard_errors:
+                    report.hard_errors.append(err)
+            report.passed = len(report.hard_errors) == 0
+        else:
+            report = validate_candidate(skel_m.masked, cand_m.masked, config=profile.validation)
+
+        return json.dumps(report.__dict__, indent=2, ensure_ascii=False)
+
+    @mcp.tool()
+    async def audit_latex_rewrite(
+        original: str,
+        candidate: str,
+        skeleton: str | None = None,
+        style: str = "prl",
+        physanchor_toml: str | None = None,
+        known_acronyms: list[str] | None = None,
+        context_path: str | None = None,
+        rules_path: str | None = None,
+        locked_terms: list[str] | None = None,
+    ) -> str:
+        """Run deterministic cross-step audit (Original Draft <-> Final Candidate) with drift alerts, locked-term checks, mentor lint, context rephrases, and claim checklist."""
+        profile = _get_style(style)
+        p_toml = Path(physanchor_toml) if physanchor_toml else None
+        if p_toml is not None and not p_toml.exists():
+            _fail(f"PhysAnchor manifest not found: {physanchor_toml}")
+        loaded_rules, loaded_ctx = _load_rules_ctx(rules_path, context_path)
+        try:
+            report = await asyncio.to_thread(
+                audit_draft,
+                _normalize_text_input(original),
+                _normalize_text_input(candidate),
+                skeleton_text=_normalize_text_input(skeleton) if skeleton is not None else None,
+                validation_config=profile.validation,
+                physanchor_toml=p_toml,
+                known_acronyms=set(known_acronyms) if known_acronyms else None,
+                rules=loaded_rules,
+                context=loaded_ctx,
+                locked_terms=locked_terms,
+            )
+        except (FileNotFoundError, OSError, ValueError, RuntimeError) as exc:
+            _fail(f"Audit failed: {exc}")
+        return json.dumps(report.to_dict(), indent=2, ensure_ascii=False)
+
+    @mcp.tool()
+    async def mentor_lint_draft(
+        text: str,
+        known_acronyms: list[str] | None = None,
+        context_path: str | None = None,
+        rules_path: str | None = None,
+    ) -> str:
+        """Run purely advisory universal readability lints + optional `.asr-rules.yaml` checks on a physics LaTeX paragraph."""
+        loaded_rules, loaded_ctx = _load_rules_ctx(rules_path, context_path)
+        eff_rules, eff_acronyms, _ = merge_rules_and_context(
+            rules=loaded_rules,
+            context=loaded_ctx,
+            extra_known_acronyms=set(known_acronyms) if known_acronyms else None,
+        )
+        rep = lint_physics_prose(
+            _normalize_text_input(text),
+            is_raw_latex=True,
+            known_acronyms=eff_acronyms or None,
+            rules=eff_rules,
+        )
+        return json.dumps(rep.to_dict(), indent=2, ensure_ascii=False)
+
+    @mcp.tool()
+    async def check_latex_build(
+        tex_path: str,
+        run_build: bool = False,
+        engine: str = "auto",
+        overfull_threshold_pt: float = 5.0,
+        page_limit: int | None = None,
+        timeout_seconds: int = 120,
+    ) -> str:
+        """Inspect a LaTeX `.log` file (or compile `tex_path` when `run_build=True`) for build errors, undefined refs/citations, multiply-defined labels, overfull hboxes, and page-limit regressions."""
+        p_tex = Path(tex_path)
+        if p_tex.is_dir():
+            _fail(f"Expected a LaTeX file path but got a directory: {tex_path}")
+        if run_build and not p_tex.is_file():
+            _fail(f"LaTeX file not found: {tex_path}")
+        if engine.strip().lower() not in {"auto", *SUPPORTED_ENGINES}:
+            _fail(
+                f"Unsupported LaTeX engine {engine!r}; expected 'auto' or one of {', '.join(SUPPORTED_ENGINES)}."
+            )
+        if overfull_threshold_pt < 0:
+            _fail(f"overfull_threshold_pt must be >= 0, got {overfull_threshold_pt}.")
+        if page_limit is not None and page_limit < 1:
+            _fail(f"page_limit must be >= 1, got {page_limit}.")
+        if timeout_seconds < 1:
+            _fail(f"timeout_seconds must be >= 1, got {timeout_seconds}.")
+        try:
+            report = await asyncio.to_thread(
+                _check_latex_build,
+                p_tex,
+                run_build=run_build,
+                engine=engine,
+                overfull_threshold_pt=overfull_threshold_pt,
+                page_limit=page_limit,
+                timeout_seconds=timeout_seconds,
+            )
+        except (FileNotFoundError, OSError, ValueError, RuntimeError) as exc:
+            _fail(f"Failed to check LaTeX build: {exc}")
+        return json.dumps(report.to_dict(), indent=2, ensure_ascii=False)
+
+    return mcp
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(
+        description="Run the Academic Style Rewriter MCP server (stdio)."
+    )
+    parser.add_argument(
+        "--config",
+        "-c",
+        type=Path,
+        default=None,
+        help="Optional path to styles.yaml config (overrides ASR_CONFIG / default).",
+    )
+    args, _ = parser.parse_known_args()
+    server = build_mcp_server(config_path=args.config)
+    server.run()
+
+
+if __name__ == "__main__":
+    main()
+
+
+

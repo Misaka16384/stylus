@@ -1,0 +1,1514 @@
+"""Deterministic CLI (`asr`) — core guardrail layer for humans and upstream Agents."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import subprocess
+import sys
+from pathlib import Path
+from typing import Annotated, Optional
+
+import httpx
+import typer
+import yaml
+from pydantic import ValidationError
+
+from asr.audit import audit_draft, check_skeleton_drift
+from asr.backend import SERVE_PRESETS, SERVE_SHELLS, format_llama_server_shell
+from asr.build_check import SUPPORTED_ENGINES, BuildCheckReport, check_latex_build
+from asr.colab import (
+    DEFAULT_BASE_GGUF_REPO,
+    DEFAULT_COLAB_GPU,
+    DEFAULT_COLAB_SESSION,
+    DEFAULT_LOCAL_PORT,
+    DEFAULT_REMOTE_PORT,
+    build_colab_tunnel_command,
+    detect_colab_cli,
+    format_colab_tunnel_shell,
+    start_colab_server,
+    status_colab_server,
+    stop_colab_server,
+)
+from asr.config import DEFAULT_CONFIG_PATH, AppConfig, StyleProfile, load_config
+from asr.corpus.aiize_io import export_aiize_pack, gate_aiized_jsonl
+from asr.corpus.arxiv_harvester import harvest_corpus
+from asr.env import detect_environment
+from asr.masker import mask_text, unmask_text
+from asr.mentor_lint import lint_physics_prose
+from asr.pdf_render import render_pdf_pages
+from asr.physanchor import RefutedNodeError, export_physanchor_skeleton, list_physanchor_nodes
+from asr.pipeline import DraftResponse, draft_paragraph
+from asr.rules import (
+    PaperContext,
+    ProjectRules,
+    find_project_rules,
+    load_paper_context,
+    load_project_rules,
+    merge_rules_and_context,
+    save_paper_context,
+)
+from asr.scanner import scan_paper
+from asr.validator import validate_candidate
+
+app = typer.Typer(
+    name="stylus",
+    help=(
+        "Stylus (ASR v4.1) — Powered by Comet-12B (COndensed Matter Exposition Transformer): "
+        "Whole-manuscript A+B+C review (`scan-paper`, `render-pages`, `check-build`) + "
+        "Style-First Best-of-N drafting with `[[...]]` term locking + deterministic LaTeX guardrails & drift audit "
+        "(CLI: `stylus` / `asr`; optional PhysAnchor & `.asr-rules.yaml`)."
+    ),
+    no_args_is_help=True,
+)
+
+
+def _normalize_newlines(text: str) -> str:
+    return text.replace("\r\n", "\n").replace("\r", "\n")
+
+
+def _read_text(input_path: Optional[Path]) -> str:
+    if input_path is None or str(input_path) == "-":
+        raw = sys.stdin.read()
+        if raw.startswith("\ufeff"):
+            raw = raw[1:]
+        return _normalize_newlines(raw)
+    if not input_path.exists():
+        typer.echo(f"Error: file not found: {input_path}", err=True)
+        raise typer.Exit(code=1)
+    if input_path.is_dir():
+        typer.echo(f"Error: expected a file but got a directory: {input_path}", err=True)
+        raise typer.Exit(code=1)
+    try:
+        raw = input_path.read_text(encoding="utf-8-sig")
+    except UnicodeDecodeError as exc:
+        typer.echo(f"Error: file is not valid UTF-8 ({input_path}): {exc}", err=True)
+        raise typer.Exit(code=1)
+    return _normalize_newlines(raw)
+
+
+def _load_cfg(config_path: Optional[Path]) -> AppConfig:
+    path = config_path or DEFAULT_CONFIG_PATH
+    if not path.exists():
+        typer.echo(f"Error: config file not found: {path}", err=True)
+        raise typer.Exit(code=1)
+    if path.is_dir():
+        typer.echo(f"Error: expected a config file but got a directory: {path}", err=True)
+        raise typer.Exit(code=1)
+    try:
+        return load_config(path)
+    except (yaml.YAMLError, ValidationError, ValueError, OSError) as exc:
+        typer.echo(f"Error: invalid config file ({path}): {exc}", err=True)
+        raise typer.Exit(code=1)
+
+
+def _resolve_style(cfg: AppConfig, style: str) -> StyleProfile:
+    try:
+        return cfg.get_style(style)
+    except KeyError as exc:
+        msg = exc.args[0] if exc.args else str(exc)
+        typer.echo(f"Error: {msg}", err=True)
+        raise typer.Exit(code=1)
+
+
+def _load_optional_rules_and_context(
+    rules_path: Optional[Path],
+    context_path: Optional[Path],
+    *,
+    auto_discover_from: Optional[Path] = None,
+) -> tuple[Optional[ProjectRules], Optional[PaperContext]]:
+    """Load explicit `--rules` / `--context`, or auto-discover `.asr-rules.yaml` upward."""
+    loaded_rules: Optional[ProjectRules] = None
+    loaded_ctx: Optional[PaperContext] = None
+
+    if context_path is not None:
+        if not context_path.exists():
+            typer.echo(f"Error: paper context file not found: {context_path}", err=True)
+            raise typer.Exit(code=1)
+        if context_path.is_dir():
+            typer.echo(f"Error: expected a context JSON file but got a directory: {context_path}", err=True)
+            raise typer.Exit(code=1)
+        try:
+            loaded_ctx = load_paper_context(context_path)
+        except (OSError, json.JSONDecodeError, ValueError) as exc:
+            typer.echo(f"Error: invalid paper context file ({context_path}): {exc}", err=True)
+            raise typer.Exit(code=1)
+
+    if rules_path is not None:
+        if not rules_path.exists():
+            typer.echo(f"Error: project rules file not found: {rules_path}", err=True)
+            raise typer.Exit(code=1)
+        if rules_path.is_dir():
+            typer.echo(f"Error: expected a rules YAML file but got a directory: {rules_path}", err=True)
+            raise typer.Exit(code=1)
+        try:
+            loaded_rules = load_project_rules(rules_path)
+        except (OSError, yaml.YAMLError, ValueError) as exc:
+            typer.echo(f"Error: invalid project rules file ({rules_path}): {exc}", err=True)
+            raise typer.Exit(code=1)
+    elif loaded_ctx is None and auto_discover_from is not None and str(auto_discover_from) != "-":
+        if auto_discover_from.exists():
+            discovered = find_project_rules(auto_discover_from)
+            if discovered is not None:
+                try:
+                    loaded_rules = load_project_rules(discovered)
+                except (OSError, yaml.YAMLError, ValueError) as exc:
+                    typer.echo(f"Error: invalid auto-discovered rules file ({discovered}): {exc}", err=True)
+                    raise typer.Exit(code=1)
+
+    return loaded_rules, loaded_ctx
+
+
+@app.command()
+def styles(
+    config_path: Annotated[Optional[Path], typer.Option("--config", "-c")] = None,
+    as_json: Annotated[bool, typer.Option("--json")] = False,
+) -> None:
+    """List configured journal/author style profiles."""
+    cfg = _load_cfg(config_path)
+    if as_json:
+        payload = {
+            name: {
+                "display_name": p.display_name,
+                "description": p.description,
+                "lora_id": p.lora_id,
+                "lora_path": p.lora_path,
+                "default_n": p.sampling.n,
+            }
+            for name, p in cfg.styles.items()
+        }
+        typer.echo(json.dumps(payload, indent=2, ensure_ascii=False))
+        return
+    for name, p in cfg.styles.items():
+        typer.echo(f"{name:10s}  [lora_id={p.lora_id}]  {p.display_name} — {p.description}")
+
+
+@app.command("serve-cmd")
+def serve_cmd(
+    config_path: Annotated[Optional[Path], typer.Option("--config", "-c", help="Path to styles.yaml config")] = None,
+    preset: Annotated[
+        str,
+        typer.Option(
+            "--preset",
+            "-p",
+            help="Hardware preset: default|8gb|12gb|apple-16gb|cpu",
+        ),
+    ] = "default",
+    shell: Annotated[
+        str,
+        typer.Option(
+            "--shell",
+            help="Shell syntax for quoting & line continuation: auto|posix|powershell",
+        ),
+    ] = "auto",
+    model_path: Annotated[
+        Optional[str],
+        typer.Option("--model", "-m", help="Optional base GGUF path override"),
+    ] = None,
+) -> None:
+    """Print the best-practice `llama-server` multi-LoRA launch command."""
+    if preset not in SERVE_PRESETS:
+        valid = ", ".join(SERVE_PRESETS.keys())
+        typer.echo(f"Error: invalid --preset '{preset}'. Expected one of: {valid}.", err=True)
+        raise typer.Exit(code=2)
+    if shell not in SERVE_SHELLS:
+        valid = ", ".join(SERVE_SHELLS)
+        typer.echo(f"Error: invalid --shell '{shell}'. Expected one of: {valid}.", err=True)
+        raise typer.Exit(code=2)
+    cfg = _load_cfg(config_path)
+    typer.echo(format_llama_server_shell(cfg, preset=preset, shell=shell, model_path=model_path))
+
+
+@app.command("from-physanchor")
+def from_physanchor_cmd(
+    toml_path: Annotated[Path, typer.Argument(help="Path to physanchor.toml ledger")],
+    nodes: Annotated[Optional[str], typer.Option("--nodes", "-n", help="Comma-separated PhysAnchor node IDs (default: core claims)")] = None,
+    role: Annotated[str, typer.Option("--role", "-r", help="Paragraph role: abstract|intro|setup|derivation|result|discussion")] = "derivation",
+    transition: Annotated[str, typer.Option("--transition", "-t", help="Optional 1-line transition link from previous paragraph")] = "",
+    closure: Annotated[bool, typer.Option("--closure/--no-closure", help="Include deductive dependency closure")] = True,
+    eval_json: Annotated[Optional[Path], typer.Option("--eval-json", "-e", help="Authoritative JSON from `physanchor frontier --json` or `physanchor report --json`")] = None,
+    allow_refuted: Annotated[bool, typer.Option("--allow-refuted", help="Permit exporting refuted nodes with explicit DO-NOT-DRAFT caveat")] = False,
+    list_nodes: Annotated[bool, typer.Option("--list-nodes", help="List available node IDs in physanchor.toml and exit")] = False,
+    as_json: Annotated[bool, typer.Option("--json", help="Emit JSON metadata + skeleton instead of plain skeleton text")] = False,
+) -> None:
+    """Deterministically project a PhysAnchor (`physanchor.toml`) subgraph into Paragraph Skeleton IR."""
+    if not toml_path.exists():
+        typer.echo(f"Error: physanchor manifest not found: {toml_path}", err=True)
+        raise typer.Exit(code=1)
+    if eval_json is not None and not eval_json.exists():
+        typer.echo(f"Error: eval JSON file not found: {eval_json}", err=True)
+        raise typer.Exit(code=1)
+    if list_nodes:
+        try:
+            items = list_physanchor_nodes(toml_path)
+        except (OSError, ValueError, KeyError) as exc:
+            typer.echo(f"Error: failed to read physanchor manifest ({toml_path}): {exc}", err=True)
+            raise typer.Exit(code=1)
+        if as_json:
+            typer.echo(json.dumps(items, indent=2, ensure_ascii=False))
+        else:
+            for it in items:
+                lbl = f" [{it['label']}]" if it["label"] else ""
+                typer.echo(f"{it['id']:16s} ({it['type']:10s}){lbl}  {it['preview']}")
+        return
+
+    node_list = [x.strip() for x in nodes.split(",") if x.strip()] if nodes else None
+    try:
+        res = export_physanchor_skeleton(
+            toml_path,
+            node_ids=node_list,
+            include_closure=closure,
+            role=role,
+            transition=transition,
+            eval_json=eval_json,
+            allow_refuted=allow_refuted,
+        )
+    except RefutedNodeError as exc:
+        typer.echo(f"ERROR: {exc}", err=True)
+        raise typer.Exit(code=4)
+    except (FileNotFoundError, OSError, ValueError, KeyError) as exc:
+        typer.echo(f"Error: failed to export physanchor skeleton: {exc}", err=True)
+        raise typer.Exit(code=1)
+    if as_json:
+        typer.echo(json.dumps(res.__dict__, indent=2, ensure_ascii=False))
+    else:
+        typer.echo(res.skeleton_text)
+
+
+@app.command()
+def mask(
+    input_file: Annotated[Optional[Path], typer.Argument(help="Input skeleton or .tex/Markdown file (omit or '-' for stdin)")] = None,
+    mask_numbers: Annotated[bool, typer.Option("--mask-numbers/--no-mask-numbers")] = True,
+    preserve_comments: Annotated[bool, typer.Option("--preserve-comments/--strip-comments")] = True,
+) -> None:
+    """Mask LaTeX math, citations, references, macros, and numbers into deterministic placeholders."""
+    text = _read_text(input_file)
+    res = mask_text(text, mask_numbers=mask_numbers, preserve_comments=preserve_comments)
+    typer.echo(
+        json.dumps(
+            {
+                "masked": res.masked,
+                "mapping": res.mapping,
+                "counts": res.counts,
+                "total_placeholders": res.total_placeholders,
+            },
+            indent=2,
+            ensure_ascii=False,
+        )
+    )
+
+
+@app.command()
+def unmask(
+    payload_file: Annotated[Optional[Path], typer.Argument(help="JSON file with 'masked' and 'mapping' (or stdin)")] = None,
+    strict: Annotated[bool, typer.Option("--strict/--no-strict")] = True,
+) -> None:
+    """Losslessly restore placeholders back to LaTeX/Markdown from a mask JSON payload."""
+    raw = _read_text(payload_file)
+    try:
+        data = json.loads(raw)
+        restored = unmask_text(data["masked"], data["mapping"], strict=strict)
+    except (json.JSONDecodeError, KeyError, TypeError, ValueError) as exc:
+        typer.echo(f"Unmask failed: {exc}", err=True)
+        raise typer.Exit(code=1)
+    typer.echo(restored, nl=False)
+
+
+@app.command()
+def validate(
+    source_masked: Annotated[Path, typer.Option("--source", "-s", help="Path to masked skeleton/source text")],
+    candidate_masked: Annotated[Path, typer.Option("--candidate", "-t", help="Path to masked candidate paragraph")],
+    style: Annotated[str, typer.Option("--style")] = "prl",
+    config_path: Annotated[Optional[Path], typer.Option("--config", "-c")] = None,
+) -> None:
+    """Run deterministic hard-gate validation + epistemic redline checks."""
+    cfg = _load_cfg(config_path)
+    profile = _resolve_style(cfg, style)
+    report = validate_candidate(
+        _read_text(source_masked),
+        _read_text(candidate_masked),
+        config=profile.validation,
+    )
+    typer.echo(json.dumps(report.__dict__, indent=2, ensure_ascii=False))
+    if not report.passed:
+        raise typer.Exit(code=2)
+
+
+def _format_draft_human(result: DraftResponse, context_lint: dict | None = None) -> str:
+    """Format a `DraftResponse` for human inspection (`asr draft --no-json`)."""
+    lines: list[str] = []
+    mix_str = (
+        ", ".join(f"{sname}:{cnt}" for sname, cnt in result.mix_plan)
+        if result.mix_plan
+        else "single"
+    )
+    lines.append(
+        f"style: {result.style} | selection_mode: {result.selection_mode} | mix: {mix_str}"
+    )
+    lines.append(
+        f"candidates: {len(result.candidates)} returned "
+        f"(passed={result.passed_count}, clean_count={result.clean_count}, "
+        f"repairable_count={result.repairable_count}, rejected={result.rejected_count}, "
+        f"requested_n={result.requested_n})"
+    )
+    best_style_str = (
+        str(result.best_style_index) if result.best_style_index is not None else "none"
+    )
+    best_clean_str = (
+        str(result.best_clean_index) if result.best_clean_index is not None else "none"
+    )
+    lines.append(
+        f"best_style_index: {best_style_str} | best_clean_index: {best_clean_str}"
+    )
+    locked_str = ", ".join(result.locked_terms) if result.locked_terms else "none"
+    lines.append(f"locked_terms: {locked_str}")
+
+    if not result.candidates:
+        lines.append("no passing candidates.")
+    for rank_idx, cand in enumerate(result.candidates):
+        status_tag = "CLEAN" if cand.is_clean else "NEEDS_REPAIR"
+        adapter = cand.adapter_label or result.style
+        lines.append(
+            f"\n[{rank_idx}] {status_tag} (is_clean={cand.is_clean}) | "
+            f"adapter_label={adapter} | seed={cand.seed} | "
+            f"style_penalty={cand.style_penalty:.3f} | "
+            f"adjacent_4gram_repeats={cand.adjacent_4gram_repeats} | "
+            f"word_ratio={cand.word_ratio:.2f}"
+        )
+        if cand.auto_repairs_applied:
+            lines.append(
+                f"  auto_repairs_applied: {', '.join(cand.auto_repairs_applied)}"
+            )
+        if cand.canonical_restorations:
+            lines.append(
+                f"  canonical_restorations: {', '.join(cand.canonical_restorations)}"
+            )
+        if cand.repair_needed:
+            lines.append("  repair_needed:")
+            for item in cand.repair_needed:
+                lines.append(f"    - {item}")
+        if cand.warnings:
+            lines.append(f"  warnings: {', '.join(cand.warnings)}")
+        lines.append(f"  text: {cand.unmasked_text}")
+
+    if result.rejected:
+        lines.append(f"\nrejected ({len(result.rejected)}):")
+        for rej in result.rejected:
+            adapter = rej.adapter_label or result.style
+            errs = ", ".join(rej.hard_errors) if rej.hard_errors else "unknown"
+            lines.append(
+                f"  - idx={rej.candidate_index} adapter_label={adapter} seed={rej.seed}: {errs}"
+            )
+
+    if context_lint is not None:
+        issues = context_lint.get("issues", []) if isinstance(context_lint, dict) else []
+        lines.append(f"\ncontext_lint (advisory): {len(issues)} finding(s)")
+    return "\n".join(lines)
+
+
+def _run_draft(
+    style: str,
+    input_file: Optional[Path],
+    n: Optional[int],
+    seed: int,
+    base_url: Optional[str],
+    backend_type: Optional[str],
+    mask_numbers: bool,
+    config_path: Optional[Path],
+    context_path: Optional[Path] = None,
+    rules_path: Optional[Path] = None,
+    selection_mode: str = "style_first",
+    mix: Optional[str] = None,
+    locked_terms: Optional[list[str]] = None,
+    top_k: Optional[int] = None,
+    as_json: bool = True,
+) -> None:
+    if selection_mode not in {"style_first", "clean_first"}:
+        typer.echo(
+            f"Error: invalid --selection-mode '{selection_mode}'. "
+            "Expected one of: style_first, clean_first.",
+            err=True,
+        )
+        raise typer.Exit(code=2)
+    if top_k is not None and top_k < 1:
+        typer.echo(f"Error: --top-k must be >= 1, got {top_k}.", err=True)
+        raise typer.Exit(code=2)
+    cfg = _load_cfg(config_path)
+    _resolve_style(cfg, style)
+    loaded_rules, loaded_ctx = _load_optional_rules_and_context(
+        rules_path,
+        context_path,
+        auto_discover_from=input_file,
+    )
+    if base_url:
+        cfg.serving.base_url = base_url
+    if backend_type:
+        if backend_type not in {"llama_server", "openai_compat", "hf_space"}:
+            typer.echo(
+                f"Error: invalid --backend '{backend_type}'. "
+                "Expected 'llama_server', 'openai_compat', or 'hf_space'.",
+                err=True,
+            )
+            raise typer.Exit(code=2)
+        cfg.serving.backend = backend_type  # type: ignore[assignment]
+    skeleton = _read_text(input_file)
+    try:
+        result = asyncio.run(
+            draft_paragraph(
+                skeleton,
+                style,
+                cfg,
+                n=n,
+                base_seed=seed,
+                mask_numbers=mask_numbers,
+                locked_terms=locked_terms,
+                selection_mode=selection_mode,
+                mix=mix,
+                top_k=top_k,
+            )
+        )
+    except httpx.ConnectError:
+        typer.echo(
+            f"Error: could not connect to inference server at {cfg.serving.base_url}.\n"
+            "Start llama-server first (run `asr serve-cmd` to print the launch command) "
+            "or pass `--base-url http://<host>:<port>`.",
+            err=True,
+        )
+        raise typer.Exit(code=1)
+    except httpx.TimeoutException:
+        typer.echo(
+            f"Error: inference server at {cfg.serving.base_url} timed out after "
+            f"{cfg.serving.timeout_seconds:g}s.",
+            err=True,
+        )
+        raise typer.Exit(code=1)
+    except httpx.HTTPStatusError as exc:
+        detail = exc.response.text.strip()[:240]
+        typer.echo(
+            f"Error: inference server at {cfg.serving.base_url} returned HTTP "
+            f"{exc.response.status_code}" + (f": {detail}" if detail else "."),
+            err=True,
+        )
+        raise typer.Exit(code=1)
+    except KeyError as exc:
+        msg = exc.args[0] if exc.args else str(exc)
+        typer.echo(f"Error: {msg}", err=True)
+        raise typer.Exit(code=1)
+    except (RuntimeError, ValueError) as exc:
+        typer.echo(f"Error: {exc}", err=True)
+        raise typer.Exit(code=1)
+
+    context_lint: dict | None = None
+    if (loaded_rules is not None or loaded_ctx is not None) and result.best_text:
+        eff_rules, eff_acronyms, _ = merge_rules_and_context(rules=loaded_rules, context=loaded_ctx)
+        context_lint = lint_physics_prose(
+            result.best_text,
+            is_raw_latex=True,
+            known_acronyms=eff_acronyms or None,
+            rules=eff_rules,
+        ).to_dict()
+
+    if as_json:
+        payload = result.to_dict()
+        if context_lint is not None:
+            payload["context_lint"] = context_lint
+        typer.echo(json.dumps(payload, indent=2, ensure_ascii=False))
+    else:
+        typer.echo(_format_draft_human(result, context_lint=context_lint))
+
+    if result.passed_count == 0:
+        raise typer.Exit(code=3)
+
+
+@app.command()
+def draft(
+    style: Annotated[str, typer.Option("--style", "-s", help="Target journal style profile (e.g. prl, prb_prx)")] = "prl",
+    input_file: Annotated[Optional[Path], typer.Option("--input", "-i", help="Input Paragraph Skeleton IR file (default: stdin)")] = None,
+    n: Annotated[Optional[int], typer.Option("--n", "-n", help="Best-of-N candidate count")] = None,
+    seed: Annotated[int, typer.Option("--seed")] = 42,
+    base_url: Annotated[Optional[str], typer.Option("--base-url", help="Override serving endpoint URL")] = None,
+    backend_type: Annotated[Optional[str], typer.Option("--backend", help="Override backend: llama_server | openai_compat | hf_space")] = None,
+    mask_numbers: Annotated[bool, typer.Option("--mask-numbers/--no-mask-numbers")] = True,
+    selection_mode: Annotated[
+        str,
+        typer.Option(
+            "--selection-mode",
+            help="Candidate ranking/filtering mode: style_first (default) | clean_first",
+        ),
+    ] = "style_first",
+    mix: Annotated[
+        Optional[str],
+        typer.Option(
+            "--mix",
+            help="Optional multi-adapter mix spec, e.g. 'prb_prx:2,prl:2' or 'prb_prx,prl'",
+        ),
+    ] = None,
+    locked_terms: Annotated[
+        Optional[list[str]],
+        typer.Option(
+            "--locked-term",
+            help="Terminology that must be preserved verbatim (repeatable)",
+        ),
+    ] = None,
+    top_k: Annotated[
+        Optional[int],
+        typer.Option(
+            "--top-k",
+            help="Optional maximum number of ranked candidates to return",
+        ),
+    ] = None,
+    context_path: Annotated[Optional[Path], typer.Option("--context", help="Optional paper_context.json from `asr scan-paper --export-context` (advisory lint only)")] = None,
+    rules_path: Annotated[Optional[Path], typer.Option("--rules", help="Optional `.asr-rules.yaml` project rulebook (advisory lint only)")] = None,
+    config_path: Annotated[Optional[Path], typer.Option("--config", "-c")] = None,
+    as_json: Annotated[
+        bool,
+        typer.Option("--json/--no-json", help="Emit JSON report (default) or concise human-readable summary"),
+    ] = True,
+) -> None:
+    """Draft one journal-style LaTeX paragraph from a Paragraph Skeleton IR (Mask -> Best-of-N -> Gate -> Unmask)."""
+    _run_draft(
+        style,
+        input_file,
+        n,
+        seed,
+        base_url,
+        backend_type,
+        mask_numbers,
+        config_path,
+        context_path=context_path,
+        rules_path=rules_path,
+        selection_mode=selection_mode,
+        mix=mix,
+        locked_terms=locked_terms,
+        top_k=top_k,
+        as_json=as_json,
+    )
+
+
+@app.command()
+def rewrite(
+    style: Annotated[str, typer.Option("--style", "-s", help="Target journal style profile (e.g. prl, prb_prx)")] = "prl",
+    input_file: Annotated[Optional[Path], typer.Option("--input", "-i", help="Input skeleton file (default: stdin)")] = None,
+    n: Annotated[Optional[int], typer.Option("--n", "-n", help="Best-of-N candidate count")] = None,
+    seed: Annotated[int, typer.Option("--seed")] = 42,
+    base_url: Annotated[Optional[str], typer.Option("--base-url", help="Override serving endpoint URL")] = None,
+    backend_type: Annotated[Optional[str], typer.Option("--backend", help="Override backend: llama_server | openai_compat | hf_space")] = None,
+    mask_numbers: Annotated[bool, typer.Option("--mask-numbers/--no-mask-numbers")] = True,
+    selection_mode: Annotated[
+        str,
+        typer.Option(
+            "--selection-mode",
+            help="Candidate ranking/filtering mode: style_first (default) | clean_first",
+        ),
+    ] = "style_first",
+    mix: Annotated[
+        Optional[str],
+        typer.Option(
+            "--mix",
+            help="Optional multi-adapter mix spec, e.g. 'prb_prx:2,prl:2' or 'prb_prx,prl'",
+        ),
+    ] = None,
+    locked_terms: Annotated[
+        Optional[list[str]],
+        typer.Option(
+            "--locked-term",
+            help="Terminology that must be preserved verbatim (repeatable)",
+        ),
+    ] = None,
+    top_k: Annotated[
+        Optional[int],
+        typer.Option(
+            "--top-k",
+            help="Optional maximum number of ranked candidates to return",
+        ),
+    ] = None,
+    context_path: Annotated[Optional[Path], typer.Option("--context", help="Optional paper_context.json from `asr scan-paper --export-context`")] = None,
+    rules_path: Annotated[Optional[Path], typer.Option("--rules", help="Optional `.asr-rules.yaml` project rulebook")] = None,
+    config_path: Annotated[Optional[Path], typer.Option("--config", "-c")] = None,
+    as_json: Annotated[
+        bool,
+        typer.Option("--json/--no-json", help="Emit JSON report (default) or concise human-readable summary"),
+    ] = True,
+) -> None:
+    """Alias for `asr draft` (retained for backward compatibility)."""
+    _run_draft(
+        style,
+        input_file,
+        n,
+        seed,
+        base_url,
+        backend_type,
+        mask_numbers,
+        config_path,
+        context_path=context_path,
+        rules_path=rules_path,
+        selection_mode=selection_mode,
+        mix=mix,
+        locked_terms=locked_terms,
+        top_k=top_k,
+        as_json=as_json,
+    )
+
+
+@app.command("export-aiize")
+def export_aiize_cmd(
+    human_jsonl: Annotated[Path, typer.Argument(help="Clean masked human paragraphs JSONL")],
+    out_dir: Annotated[Path, typer.Argument(help="Output directory for 01_to_aiize handoff pack")],
+) -> None:
+    """Package masked human paragraphs + v3 lossless skeleton extraction templates for Drive handoff."""
+    if not human_jsonl.exists():
+        typer.echo(f"Error: file not found: {human_jsonl}", err=True)
+        raise typer.Exit(code=1)
+    if human_jsonl.is_dir():
+        typer.echo(f"Error: expected a JSONL file but got a directory: {human_jsonl}", err=True)
+        raise typer.Exit(code=1)
+    try:
+        summary = export_aiize_pack(human_jsonl, out_dir)
+    except (FileNotFoundError, OSError, json.JSONDecodeError, ValueError) as exc:
+        typer.echo(f"Error: export-aiize failed: {exc}", err=True)
+        raise typer.Exit(code=1)
+    typer.echo(json.dumps(summary, indent=2, ensure_ascii=False))
+
+
+@app.command("gate-aiized")
+def gate_aiized_cmd(
+    aiized_jsonl: Annotated[Path, typer.Argument(help="Extracted skeleton pairs JSONL from 02_aiized_raw")],
+    out_dir: Annotated[Path, typer.Argument(help="Output directory for gated SFT-ready JSONL")],
+    config_path: Annotated[Optional[Path], typer.Option("--config", "-c")] = None,
+) -> None:
+    """Run Phase 2 admission gate on `(skeleton_masked, human_masked)` pairs and emit SFT JSONL."""
+    if not aiized_jsonl.exists():
+        typer.echo(f"Error: file not found: {aiized_jsonl}", err=True)
+        raise typer.Exit(code=1)
+    if aiized_jsonl.is_dir():
+        typer.echo(f"Error: expected a JSONL file but got a directory: {aiized_jsonl}", err=True)
+        raise typer.Exit(code=1)
+    cfg = _load_cfg(config_path)
+    try:
+        summary = gate_aiized_jsonl(aiized_jsonl, out_dir, cfg)
+    except (FileNotFoundError, OSError, json.JSONDecodeError, ValueError) as exc:
+        typer.echo(f"Error: gate-aiized failed: {exc}", err=True)
+        raise typer.Exit(code=1)
+    typer.echo(json.dumps(summary, indent=2, ensure_ascii=False))
+
+
+@app.command("harvest")
+def harvest_cmd(
+    recipe_path: Annotated[
+        Path,
+        typer.Option("--recipe", "-r", help="Path to corpus_recipe.yaml"),
+    ] = Path("configs/corpus_recipe.yaml"),
+    work_dir: Annotated[
+        Path,
+        typer.Option("--work-dir", "-w", help="Project root directory containing data/"),
+    ] = Path("."),
+    seed: Annotated[int, typer.Option("--seed")] = 42,
+) -> None:
+    """Harvest clean published PRL & PRB/PRX .tex paragraphs from arXiv + group pool and export 01_to_aiize."""
+    if not recipe_path.exists():
+        typer.echo(f"Error: recipe file not found: {recipe_path}", err=True)
+        raise typer.Exit(code=1)
+    if recipe_path.is_dir():
+        typer.echo(f"Error: expected a recipe file but got a directory: {recipe_path}", err=True)
+        raise typer.Exit(code=1)
+    try:
+        stats = harvest_corpus(recipe_path, work_dir, seed=seed)
+    except (FileNotFoundError, OSError, yaml.YAMLError, ValueError) as exc:
+        typer.echo(f"Error: harvest failed: {exc}", err=True)
+        raise typer.Exit(code=1)
+    typer.echo(json.dumps(stats, indent=2, ensure_ascii=False))
+
+
+@app.command("lint")
+def lint_cmd(
+    input_file: Annotated[Optional[Path], typer.Argument(help="Input LaTeX or prose file (omit or '-' for stdin)")] = None,
+    masked: Annotated[bool, typer.Option("--masked", help="Treat input as already placeholder-masked")] = False,
+    known_acronyms: Annotated[Optional[str], typer.Option("--known-acronyms", help="Comma-separated acronyms already defined earlier in main text")] = None,
+    context_path: Annotated[Optional[Path], typer.Option("--context", help="Optional paper_context.json from `asr scan-paper --export-context`")] = None,
+    rules_path: Annotated[Optional[Path], typer.Option("--rules", help="Optional `.asr-rules.yaml` project rulebook")] = None,
+) -> None:
+    """Run purely advisory universal readability lints + optional `.asr-rules.yaml` checks."""
+    text = _read_text(input_file)
+    known = {x.strip() for x in known_acronyms.split(",") if x.strip()} if known_acronyms else None
+    loaded_rules, loaded_ctx = _load_optional_rules_and_context(
+        rules_path,
+        context_path,
+        auto_discover_from=input_file,
+    )
+    eff_rules, eff_acronyms, _ = merge_rules_and_context(
+        rules=loaded_rules,
+        context=loaded_ctx,
+        extra_known_acronyms=known,
+    )
+    rep = lint_physics_prose(
+        text,
+        is_raw_latex=(not masked),
+        known_acronyms=eff_acronyms or None,
+        rules=eff_rules,
+    )
+    typer.echo(json.dumps(rep.to_dict(), indent=2, ensure_ascii=False))
+
+
+@app.command("detect-env")
+def detect_env_cmd(
+    workspace: Annotated[
+        Path,
+        typer.Argument(help="Workspace directory to inspect for optional physanchor.toml / .asr-rules.yaml (default: '.')"),
+    ] = Path("."),
+    config_path: Annotated[
+        Optional[Path],
+        typer.Option("--config", "-c", help="Path to styles.yaml config"),
+    ] = None,
+    check_server: Annotated[
+        bool,
+        typer.Option("--check-server/--no-check-server", help="Probe configured inference server health/adapters"),
+    ] = True,
+    as_json: Annotated[
+        bool,
+        typer.Option("--json/--no-json", help="Emit JSON report (default) or concise human-readable summary"),
+    ] = True,
+) -> None:
+    """Detect workspace mode (draft_only | physanchor_static | physanchor_full), rules, PDF renderer, and server status."""
+    if not workspace.exists():
+        typer.echo(f"Error: workspace path not found: {workspace}", err=True)
+        raise typer.Exit(code=1)
+    if config_path is not None:
+        _load_cfg(config_path)
+    report = detect_environment(
+        workspace,
+        config_path=config_path,
+        check_server=check_server,
+    )
+    if as_json:
+        typer.echo(json.dumps(report.to_dict(), indent=2, ensure_ascii=False))
+        return
+
+    serving_backend = getattr(report, "serving_backend", "llama_server")
+    typer.echo(f"mode: {report.mode}")
+    typer.echo(f"workspace: {report.workspace_dir}")
+    if report.platform_os or report.arch:
+        typer.echo(f"platform: {' '.join(p for p in (report.platform_os, report.arch) if p)}")
+    if report.hardware_backend_hint:
+        typer.echo(f"backend hint: {report.hardware_backend_hint}")
+    if serving_backend != "hf_space":
+        typer.echo(f"llama-server: {report.llama_server_path or 'not found on PATH'}")
+    typer.echo(f"colab CLI: {report.colab_cli_path or 'not installed'}")
+    typer.echo(f"project rules: {report.project_rules_path or 'none'}")
+    typer.echo(f"pdf renderer: {report.pdf_renderer or 'not installed'}")
+    typer.echo(f"physanchor.toml: {report.physanchor_toml or 'none'}")
+    if report.physanchor_cli_installed:
+        ver = f" ({report.physanchor_version})" if report.physanchor_version else ""
+        typer.echo(f"physanchor CLI: {report.physanchor_cli_path or 'installed'}{ver}")
+    else:
+        typer.echo("physanchor CLI: not installed")
+    if check_server:
+        status = "reachable" if report.server_reachable else "unreachable"
+        if report.server_reachable and serving_backend == "hf_space":
+            extra = ", hf_space"
+        elif report.server_reachable and serving_backend == "openai_compat":
+            extra = ", openai_compat"
+        elif report.server_reachable:
+            extra = f", {len(report.server_lora_adapters)} LoRA(s)"
+        else:
+            extra = f", {serving_backend}" if serving_backend != "llama_server" else ""
+        typer.echo(f"server: {report.server_url} ({status}{extra})")
+    else:
+        backend_note = f", {serving_backend}" if serving_backend != "llama_server" else ""
+        typer.echo(f"server: {report.server_url} (not checked{backend_note})")
+    if report.recommended_workflow:
+        typer.echo("recommended workflow:")
+        for idx, step in enumerate(report.recommended_workflow, 1):
+            stripped = step.lstrip()
+            if stripped.startswith(f"{idx}."):
+                typer.echo(f"  {stripped}")
+            else:
+                typer.echo(f"  {idx}. {stripped}")
+    if report.notes:
+        typer.echo("notes:")
+        for note in report.notes:
+            typer.echo(f"  - {note}")
+
+
+@app.command("check-skeleton")
+def check_skeleton_cmd(
+    original: Annotated[
+        Path,
+        typer.Option("--original", "-o", help="Path to original draft paragraph (raw LaTeX or masked)"),
+    ],
+    skeleton: Annotated[
+        Path,
+        typer.Option("--skeleton", "-s", help="Path to extracted Skeleton IR or plain bullet notes"),
+    ],
+    variant: Annotated[
+        str,
+        typer.Option("--variant", "-v", help="Skeleton variant: auto|physanchor_ir|plain_bullets"),
+    ] = "auto",
+    mask_numbers: Annotated[
+        bool,
+        typer.Option("--mask-numbers/--no-mask-numbers", help="Enforce numeric/unit conservation"),
+    ] = True,
+    context_path: Annotated[
+        Optional[Path],
+        typer.Option("--context", help="Optional paper_context.json from `asr scan-paper --export-context`"),
+    ] = None,
+    rules_path: Annotated[
+        Optional[Path],
+        typer.Option("--rules", help="Optional `.asr-rules.yaml` project rulebook"),
+    ] = None,
+) -> None:
+    """Deterministically check Step-1 drift (Original Draft -> Skeleton) before drafting."""
+    if variant not in {"auto", "physanchor_ir", "plain_bullets"}:
+        typer.echo(
+            f"Error: invalid --variant '{variant}'. Expected one of: auto, physanchor_ir, plain_bullets.",
+            err=True,
+        )
+        raise typer.Exit(code=2)
+    orig_text = _read_text(original)
+    skel_text = _read_text(skeleton)
+    loaded_rules, loaded_ctx = _load_optional_rules_and_context(
+        rules_path,
+        context_path,
+        auto_discover_from=original,
+    )
+    report = check_skeleton_drift(
+        orig_text,
+        skel_text,
+        variant=variant,
+        mask_numbers=mask_numbers,
+        rules=loaded_rules,
+        context=loaded_ctx,
+    )
+    typer.echo(json.dumps(report.to_dict(), indent=2, ensure_ascii=False))
+    if not report.passed:
+        raise typer.Exit(code=2)
+
+
+@app.command("audit")
+def audit_cmd(
+    original: Annotated[
+        Path,
+        typer.Option("--original", "-o", help="Path to original draft paragraph"),
+    ],
+    candidate: Annotated[
+        Path,
+        typer.Option("--candidate", "-t", help="Path to drafted/rewritten candidate paragraph"),
+    ],
+    skeleton: Annotated[
+        Optional[Path],
+        typer.Option("--skeleton", "-s", help="Optional path to intermediate Skeleton IR"),
+    ] = None,
+    style: Annotated[
+        str,
+        typer.Option("--style", help="Target journal style profile (e.g. prl, prb_prx)"),
+    ] = "prl",
+    physanchor: Annotated[
+        Optional[Path],
+        typer.Option("--physanchor", "-p", help="Optional path to physanchor.toml for dynamic lint"),
+    ] = None,
+    known_acronyms: Annotated[
+        Optional[str],
+        typer.Option("--known-acronyms", help="Comma-separated acronyms already defined earlier in main text"),
+    ] = None,
+    locked_terms: Annotated[
+        Optional[list[str]],
+        typer.Option(
+            "--locked-term",
+            help="Terminology that must appear in the candidate paragraph (repeatable)",
+        ),
+    ] = None,
+    context_path: Annotated[
+        Optional[Path],
+        typer.Option("--context", help="Optional paper_context.json from `asr scan-paper --export-context`"),
+    ] = None,
+    rules_path: Annotated[
+        Optional[Path],
+        typer.Option("--rules", help="Optional `.asr-rules.yaml` project rulebook"),
+    ] = None,
+    mask_numbers: Annotated[
+        bool,
+        typer.Option("--mask-numbers/--no-mask-numbers", help="Enforce numeric/unit entity conservation"),
+    ] = True,
+    strict_alerts: Annotated[
+        bool,
+        typer.Option("--strict-alerts", help="Also exit with code 2 if any high-severity drift alerts exist"),
+    ] = False,
+    config_path: Annotated[
+        Optional[Path],
+        typer.Option("--config", "-c", help="Path to styles.yaml config"),
+    ] = None,
+    as_json: Annotated[
+        bool,
+        typer.Option("--json/--no-json", help="Emit JSON report (default) or compact human-readable summary"),
+    ] = True,
+) -> None:
+    """Run deterministic cross-step audit (Original <-> Candidate) with entity conservation, drift alerts, mentor lint, and claim checklist."""
+    cfg = _load_cfg(config_path)
+    profile = _resolve_style(cfg, style)
+    orig_text = _read_text(original)
+    cand_text = _read_text(candidate)
+    skel_text = _read_text(skeleton) if skeleton is not None else None
+    known = {x.strip() for x in known_acronyms.split(",") if x.strip()} if known_acronyms else None
+    loaded_rules, loaded_ctx = _load_optional_rules_and_context(
+        rules_path,
+        context_path,
+        auto_discover_from=original,
+    )
+
+    report = audit_draft(
+        orig_text,
+        cand_text,
+        skeleton_text=skel_text,
+        validation_config=profile.validation,
+        physanchor_toml=physanchor,
+        known_acronyms=known,
+        mask_numbers=mask_numbers,
+        rules=loaded_rules,
+        context=loaded_ctx,
+        locked_terms=locked_terms,
+    )
+    has_high_alert = any(a.severity == "high" for a in report.drift_alerts)
+    if as_json:
+        typer.echo(json.dumps(report.to_dict(), indent=2, ensure_ascii=False))
+    else:
+        if not report.hard_passed:
+            verdict = "FAIL"
+        elif strict_alerts and has_high_alert:
+            verdict = "FAIL (strict-alerts)"
+        else:
+            verdict = "PASS"
+        typer.echo(f"audit verdict: {verdict} (word_ratio={report.word_ratio:.2f})")
+        if report.hard_errors:
+            typer.echo("hard errors:")
+            for err in report.hard_errors:
+                typer.echo(f"  - {err}")
+        if report.locked_terms:
+            typer.echo(f"locked_terms: {', '.join(report.locked_terms)}")
+        if report.missing_locked_terms:
+            typer.echo(f"missing_locked_terms: {', '.join(report.missing_locked_terms)}")
+        if report.drift_alerts:
+            typer.echo(f"drift alerts ({len(report.drift_alerts)}):")
+            for alert in report.drift_alerts:
+                typer.echo(f"  - [{alert.severity.upper()}] {alert.code}: {alert.detail}")
+        else:
+            typer.echo("drift alerts: none")
+        ent_parts = [
+            f"{cls}={counts.get('original_count', 0)}->{counts.get('candidate_count', 0)}"
+            + (
+                f" (miss={counts.get('missing', 0)}, extra={counts.get('extra', 0)})"
+                if counts.get("missing", 0) or counts.get("extra", 0)
+                else ""
+            )
+            for cls, counts in report.entity_summary.items()
+            if counts.get("original_count", 0) or counts.get("candidate_count", 0)
+        ]
+        if ent_parts:
+            typer.echo(f"entities: {', '.join(ent_parts)}")
+        mentor_issues = report.mentor_lint.get("issues", []) if isinstance(report.mentor_lint, dict) else []
+        if mentor_issues:
+            rule_ids = ", ".join(
+                sorted(
+                    {
+                        str(i.get("rule_id") or i.get("rule") or "")
+                        for i in mentor_issues
+                        if i.get("rule_id") or i.get("rule")
+                    }
+                )
+            )
+            typer.echo(
+                f"mentor lint (advisory): {len(mentor_issues)} finding(s)"
+                + (f" [{rule_ids}]" if rule_ids else "")
+            )
+        else:
+            typer.echo("mentor lint (advisory): 0 findings")
+        if report.physanchor_lint is not None:
+            pa = report.physanchor_lint
+            pa_status = (
+                f"ran (rc={pa.get('returncode')})"
+                if pa.get("ran")
+                else f"skipped ({pa.get('note', 'unavailable')})"
+            )
+            typer.echo(f"physanchor lint: {pa_status}")
+        if report.claim_checklist:
+            typer.echo(f"claim checklist ({len(report.claim_checklist)} items):")
+            for item in report.claim_checklist:
+                tags = f" [alerts: {', '.join(item.related_alerts)}]" if item.related_alerts else ""
+                snippet = item.text if len(item.text) <= 110 else item.text[:107] + "..."
+                typer.echo(f"  {item.id} ({item.source}): {snippet}{tags}")
+
+    if not report.hard_passed or (strict_alerts and has_high_alert):
+        raise typer.Exit(code=2)
+
+
+@app.command("scan-paper")
+def scan_paper_cmd(
+    main_tex: Annotated[Path, typer.Argument(help="Path to main LaTeX manuscript (e.g. main.tex)")],
+    sm_tex: Annotated[
+        Optional[Path],
+        typer.Option("--sm", help="Optional path to Supplemental Material LaTeX file"),
+    ] = None,
+    rules_path: Annotated[
+        Optional[Path],
+        typer.Option("--rules", help="Optional `.asr-rules.yaml` project rulebook (otherwise auto-discovered upward)"),
+    ] = None,
+    export_context: Annotated[
+        Optional[Path],
+        typer.Option("--export-context", help="Export cross-paragraph `paper_context.json` for `asr audit`/`draft`/`lint`"),
+    ] = None,
+    as_json: Annotated[
+        bool,
+        typer.Option("--json/--no-json", help="Emit JSON report (default) or concise executive summary"),
+    ] = True,
+) -> None:
+    """Whole-manuscript deterministic X-ray across Layers A (symbols/acronyms/jargon), B (structure/SM), and C (figures/captions/visual readiness)."""
+    if not main_tex.exists() or main_tex.is_dir():
+        typer.echo(f"Error: main LaTeX file not found: {main_tex}", err=True)
+        raise typer.Exit(code=1)
+    if sm_tex is not None and (not sm_tex.exists() or sm_tex.is_dir()):
+        typer.echo(f"Error: Supplemental Material file not found: {sm_tex}", err=True)
+        raise typer.Exit(code=1)
+    if rules_path is not None and (not rules_path.exists() or rules_path.is_dir()):
+        typer.echo(f"Error: project rules file not found: {rules_path}", err=True)
+        raise typer.Exit(code=1)
+
+    try:
+        report, effective_rules = scan_paper(main_tex, sm_tex=sm_tex, rules_path=rules_path)
+    except (FileNotFoundError, OSError, yaml.YAMLError, ValueError) as exc:
+        typer.echo(f"Error: scan-paper failed: {exc}", err=True)
+        raise typer.Exit(code=1)
+
+    exported_path: str | None = None
+    if export_context is not None:
+        try:
+            ctx = report.build_paper_context(effective_rules)
+            saved = save_paper_context(ctx, export_context)
+            exported_path = str(saved.resolve())
+        except OSError as exc:
+            typer.echo(f"Error: failed to export paper context ({export_context}): {exc}", err=True)
+            raise typer.Exit(code=1)
+
+    if as_json:
+        payload = report.to_dict()
+        if exported_path is not None:
+            payload["exported_context_path"] = exported_path
+        typer.echo(json.dumps(payload, indent=2, ensure_ascii=False))
+        return
+
+    typer.echo(f"paper: {report.main_tex}")
+    if report.sm_tex:
+        typer.echo(f"supplement: {report.sm_tex}")
+    typer.echo(f"rules: {report.rules_path or 'universal defaults only'}")
+    typer.echo(f"files scanned: {len(report.files_scanned)} (missing includes: {len(report.missing_includes)})")
+    if report.total_word_counts:
+        wc_str = ", ".join(f"{k}={v}" for k, v in sorted(report.total_word_counts.items()))
+        typer.echo(f"word counts: {wc_str}")
+
+    typer.echo(
+        f"Layer A — symbols: {len(report.suspect_undefined_symbols)} suspect / {len(report.defined_symbols)} defined | "
+        f"acronyms: {len(report.acronym_issues)} issue(s) | jargon/rules: {len(report.jargon_findings)} finding(s)"
+    )
+    for sym in report.suspect_undefined_symbols[:8]:
+        typer.echo(
+            f"  [SYM] {sym.symbol} ({sym.suspect_reason}) "
+            f"first={sym.first_main or sym.first_abstract} count={sym.occurrences_main}"
+        )
+    for acr in report.acronym_issues[:8]:
+        typer.echo(f"  [ACR] {acr.acronym} ({acr.issue}) first_main={acr.first_main} abs_exp={acr.expanded_in_abstract}")
+    for jf in report.jargon_findings[:10]:
+        locs = ", ".join(jf.locations[:3])
+        typer.echo(f"  [JARGON:{jf.category}] '{jf.term}' x{jf.count} ({locs})")
+
+    ss = report.structure_summary
+    typer.echo(
+        f"Layer B — main sections: {ss.get('main_section_count', 0)}, "
+        f"SM/appendix headings: {ss.get('sm_and_appendix_heading_count', 0)} (depth {ss.get('sm_max_nesting_depth', 0)}), "
+        f"words before 1st theorem: {ss.get('words_before_first_theorem')}"
+    )
+    for al in report.structure_alerts:
+        typer.echo(f"  [STRUCT] {al}")
+
+    vr = report.visual_review_readiness
+    typer.echo(
+        f"Layer C — figures: {len(report.figures)}, compiled PDFs: {len(vr.get('compiled_pdfs', []))}, "
+        f"pdf renderer: {vr.get('pdf_renderer_backend') or 'none'}"
+    )
+    for fig in report.figures[:8]:
+        if fig.caption_issues:
+            typer.echo(f"  [FIG {fig.label or fig.line_no}] {'; '.join(fig.caption_issues)}")
+    if exported_path:
+        typer.echo(f"exported context: {exported_path}")
+
+
+@app.command("render-pages")
+def render_pages_cmd(
+    pdf_path: Annotated[Path, typer.Argument(help="Path to compiled manuscript PDF")],
+    out_dir: Annotated[Path, typer.Option("--out", "-o", help="Output directory for rendered PNG pages")],
+    pages: Annotated[
+        Optional[str],
+        typer.Option("--pages", "-p", help="1-indexed page selection, e.g. '1-4,7' (default: all up to --max-pages)"),
+    ] = None,
+    dpi: Annotated[int, typer.Option("--dpi", help="Render resolution in DPI (72-400)")] = 150,
+    max_pages: Annotated[int, typer.Option("--max-pages", help="Maximum pages to render")] = 20,
+    as_json: Annotated[
+        bool,
+        typer.Option("--json/--no-json", help="Emit JSON report (default) or concise summary"),
+    ] = True,
+) -> None:
+    """Render compiled PDF pages to PNGs for multimodal layout, typesetting & figure readability review."""
+    if not pdf_path.exists() or pdf_path.is_dir():
+        typer.echo(f"Error: PDF file not found: {pdf_path}", err=True)
+        raise typer.Exit(code=1)
+    try:
+        res = render_pdf_pages(pdf_path, out_dir, pages=pages, dpi=dpi, max_pages=max_pages)
+    except ValueError as exc:
+        typer.echo(f"Error: {exc}", err=True)
+        raise typer.Exit(code=2)
+    except (FileNotFoundError, RuntimeError, OSError) as exc:
+        typer.echo(f"Error: {exc}", err=True)
+        raise typer.Exit(code=1)
+
+    if as_json:
+        typer.echo(json.dumps(res.to_dict(), indent=2, ensure_ascii=False))
+        return
+    typer.echo(
+        f"rendered {len(res.pages_rendered)} page(s) via {res.backend} ({res.dpi} DPI) -> {res.out_dir}"
+    )
+    for img in res.image_paths:
+        typer.echo(f"  - {img}")
+    for note in res.notes:
+        typer.echo(f"note: {note}")
+
+
+def _format_build_check_human(report: BuildCheckReport) -> str:
+    """Format a `BuildCheckReport` for human inspection (`asr check-build --no-json`)."""
+    lines: list[str] = []
+    lines.append(
+        f"status: {report.status} | engine: {report.engine} | compiled_ok: {report.compiled_ok}"
+    )
+    lines.append(f"tex: {report.tex_path}")
+    lines.append(f"log: {report.log_path or 'missing'}")
+
+    if report.page_count is not None and report.page_limit is not None:
+        limit_flag = " (EXCEEDED)" if report.page_limit_exceeded else " (within limit)"
+        lines.append(f"pages: {report.page_count}/{report.page_limit}{limit_flag}")
+    elif report.page_count is not None:
+        lines.append(f"pages: {report.page_count}")
+    elif report.page_limit is not None:
+        lines.append(f"pages: unknown (limit={report.page_limit})")
+
+    if report.errors:
+        lines.append(f"errors ({len(report.errors)}):")
+        for err in report.errors:
+            lines.append(f"  - {err}")
+    else:
+        lines.append("errors: none")
+
+    if report.undefined_refs:
+        lines.append(
+            f"undefined_refs ({len(report.undefined_refs)}): {', '.join(report.undefined_refs)}"
+        )
+    if report.undefined_citations:
+        lines.append(
+            f"undefined_citations ({len(report.undefined_citations)}): "
+            f"{', '.join(report.undefined_citations)}"
+        )
+    if report.multiply_defined_labels:
+        lines.append(
+            f"multiply_defined_labels ({len(report.multiply_defined_labels)}): "
+            f"{', '.join(report.multiply_defined_labels)}"
+        )
+    if report.overfull_hboxes:
+        lines.append(
+            f"overfull_hboxes (>= {report.overfull_threshold_pt:g}pt, "
+            f"{len(report.overfull_hboxes)}):"
+        )
+        for box in report.overfull_hboxes:
+            loc_parts: list[str] = []
+            if box.page is not None:
+                loc_parts.append(f"p.{box.page}")
+            if box.line_start is not None:
+                if box.line_end is not None and box.line_end != box.line_start:
+                    loc_parts.append(f"L{box.line_start}-{box.line_end}")
+                else:
+                    loc_parts.append(f"L{box.line_start}")
+            loc = f" ({', '.join(loc_parts)})" if loc_parts else ""
+            excerpt = f" | {box.excerpt}" if box.excerpt else ""
+            lines.append(f"  - {box.pt:g}pt{loc}{excerpt}")
+    if report.underfull_hbox_count or report.warning_count:
+        lines.append(
+            f"warnings: {report.warning_count} | underfull_hboxes: {report.underfull_hbox_count}"
+        )
+    if report.suggested_render_pages:
+        pages_str = ",".join(str(p) for p in report.suggested_render_pages)
+        lines.append(f"suggested_render_pages: {pages_str}")
+    return "\n".join(lines)
+
+
+@app.command("check-build")
+def check_build_cmd(
+    tex_path: Annotated[
+        Path,
+        typer.Argument(help="Path to main LaTeX manuscript file (e.g. main.tex)"),
+    ],
+    run_build: Annotated[
+        bool,
+        typer.Option(
+            "--run-build/--log-only",
+            help="Compile via local TeX engine first, or inspect existing .log only (default: --log-only)",
+        ),
+    ] = False,
+    engine: Annotated[
+        str,
+        typer.Option(
+            "--engine",
+            help="LaTeX engine when --run-build is set: auto|latexmk|pdflatex|xelatex|lualatex",
+        ),
+    ] = "auto",
+    overfull_pt: Annotated[
+        float,
+        typer.Option(
+            "--overfull-pt",
+            help="Minimum Overfull \\hbox protrusion (in pt) to flag",
+        ),
+    ] = 5.0,
+    page_limit: Annotated[
+        Optional[int],
+        typer.Option(
+            "--page-limit",
+            help="Optional maximum page count (e.g. 4 for PRL) to enforce",
+        ),
+    ] = None,
+    timeout: Annotated[
+        int,
+        typer.Option(
+            "--timeout",
+            help="Maximum compilation timeout in seconds when --run-build is set",
+        ),
+    ] = 120,
+    as_json: Annotated[
+        bool,
+        typer.Option(
+            "--json/--no-json",
+            help="Emit JSON report (default) or concise human-readable summary",
+        ),
+    ] = True,
+) -> None:
+    """Check LaTeX `.log` (or compile via `--run-build`) for build errors, undefined refs/citations, overfull hboxes, and page-limit regressions."""
+    if engine.strip().lower() not in {"auto", *SUPPORTED_ENGINES}:
+        valid = ", ".join(("auto", *SUPPORTED_ENGINES))
+        typer.echo(f"Error: invalid --engine '{engine}'. Expected one of: {valid}.", err=True)
+        raise typer.Exit(code=2)
+    if overfull_pt < 0:
+        typer.echo(f"Error: --overfull-pt must be >= 0, got {overfull_pt}.", err=True)
+        raise typer.Exit(code=2)
+    if page_limit is not None and page_limit < 1:
+        typer.echo(f"Error: --page-limit must be >= 1, got {page_limit}.", err=True)
+        raise typer.Exit(code=2)
+    if timeout < 1:
+        typer.echo(f"Error: --timeout must be >= 1, got {timeout}.", err=True)
+        raise typer.Exit(code=2)
+    if tex_path.is_dir():
+        typer.echo(f"Error: expected a LaTeX file but got a directory: {tex_path}", err=True)
+        raise typer.Exit(code=1)
+    if run_build and not tex_path.is_file():
+        typer.echo(f"Error: LaTeX file not found: {tex_path}", err=True)
+        raise typer.Exit(code=1)
+
+    try:
+        report = check_latex_build(
+            tex_path,
+            run_build=run_build,
+            engine=engine,
+            overfull_threshold_pt=overfull_pt,
+            page_limit=page_limit,
+            timeout_seconds=timeout,
+        )
+    except ValueError as exc:
+        typer.echo(f"Error: {exc}", err=True)
+        raise typer.Exit(code=2)
+    except (FileNotFoundError, OSError, RuntimeError) as exc:
+        typer.echo(f"Error: check-build failed: {exc}", err=True)
+        raise typer.Exit(code=1)
+
+    if as_json:
+        typer.echo(json.dumps(report.to_dict(), indent=2, ensure_ascii=False))
+    else:
+        typer.echo(_format_build_check_human(report))
+
+    if report.status in {"failed", "log_missing", "engine_missing"}:
+        raise typer.Exit(code=1)
+
+
+colab_app = typer.Typer(
+    name="colab-serve",
+    help=(
+        "On-demand Google Colab GPU serving via `google-colab-cli` (ideal for Google AI Pro / "
+        "Gemini & Colab subscribers with zero local GPU)."
+    ),
+    no_args_is_help=True,
+)
+app.add_typer(colab_app, name="colab-serve")
+
+
+@colab_app.command("start")
+def colab_serve_start_cmd(
+    session: Annotated[str, typer.Option("--session", "-s", help="Colab session name")] = DEFAULT_COLAB_SESSION,
+    gpu: Annotated[str, typer.Option("--gpu", "-g", help="Colab GPU: T4 (~1.3 CU/hr) | L4 (~2.7 CU/hr) | A100 | G4")] = DEFAULT_COLAB_GPU,
+    quant: Annotated[str, typer.Option("--quant", "-q", help="Base GGUF quantization: Q4_K_M | IQ4_XS | Q3_K_M")] = "Q4_K_M",
+    base_repo: Annotated[str, typer.Option("--base-repo", help="Hugging Face repo for gemma-4-12B Base GGUF")] = DEFAULT_BASE_GGUF_REPO,
+    local_port: Annotated[int, typer.Option("--local-port", help="Local port for SSH tunnel (8080 matches styles.yaml)")] = DEFAULT_LOCAL_PORT,
+    remote_port: Annotated[int, typer.Option("--remote-port", help="Remote port on Colab (18080 avoids Colab proxy on 8080)")] = DEFAULT_REMOTE_PORT,
+    ctx_size: Annotated[int, typer.Option("--ctx-size", help="Total context size across parallel slots")] = 4096,
+    parallel: Annotated[int, typer.Option("--parallel", help="Concurrent Best-of-N slots")] = 4,
+    prl_lora: Annotated[Optional[Path], typer.Option("--prl-lora", help="Local PRL LoRA GGUF path (default: styles.yaml)")] = None,
+    prb_lora: Annotated[Optional[Path], typer.Option("--prb-lora", help="Local PRB/PRX LoRA GGUF path (default: styles.yaml)")] = None,
+    prl_url: Annotated[Optional[str], typer.Option("--prl-url", help="Optional direct URL to download PRL LoRA on Colab instead of uploading")] = None,
+    prb_url: Annotated[Optional[str], typer.Option("--prb-url", help="Optional direct URL to download PRB/PRX LoRA on Colab instead of uploading")] = None,
+    shell: Annotated[str, typer.Option("--shell", help="Shell syntax for tunnel command: auto|posix|powershell")] = "auto",
+    config_path: Annotated[Optional[Path], typer.Option("--config", "-c", help="Path to styles.yaml")] = None,
+    as_json: Annotated[bool, typer.Option("--json/--no-json")] = True,
+) -> None:
+    """Start/reuse a Colab GPU session and boot multi-LoRA `llama-server` (Base GGUF + PRL & PRB/PRX LoRAs)."""
+    cfg = _load_cfg(config_path)
+    try:
+        res = start_colab_server(
+            cfg,
+            session=session,
+            gpu=gpu,
+            quant=quant,
+            base_repo=base_repo,
+            remote_port=remote_port,
+            local_port=local_port,
+            ctx_size=ctx_size,
+            parallel=parallel,
+            prl_lora_path=prl_lora,
+            prb_lora_path=prb_lora,
+            prl_url=prl_url,
+            prb_url=prb_url,
+            shell=shell,
+        )
+    except ValueError as exc:
+        typer.echo(f"Error: {exc}", err=True)
+        raise typer.Exit(code=2)
+    except (FileNotFoundError, RuntimeError, OSError) as exc:
+        typer.echo(f"Error: {exc}", err=True)
+        raise typer.Exit(code=1)
+
+    if as_json:
+        typer.echo(json.dumps(res, indent=2, ensure_ascii=False))
+        return
+    typer.echo(f"Colab session '{res['session']}' ({res['gpu']}, {res['quant']}) READY on remote :{res['remote_port']}")
+    if res.get("usage"):
+        typer.echo(res["usage"])
+    typer.echo(f"tunnel command:\n  {res['tunnel_command']}")
+    for step in res.get("next_steps", []):
+        typer.echo(f"  {step}")
+
+
+@colab_app.command("cmd")
+def colab_serve_cmd(
+    session: Annotated[str, typer.Option("--session", "-s", help="Colab session name")] = DEFAULT_COLAB_SESSION,
+    local_port: Annotated[int, typer.Option("--local-port", help="Local bind port")] = DEFAULT_LOCAL_PORT,
+    remote_port: Annotated[int, typer.Option("--remote-port", help="Remote llama-server port on Colab")] = DEFAULT_REMOTE_PORT,
+    identity: Annotated[Optional[str], typer.Option("--identity", "-i", help="Optional SSH key path")] = None,
+    shell: Annotated[str, typer.Option("--shell", help="Shell syntax: auto|posix|powershell")] = "auto",
+) -> None:
+    """Print the cross-platform OpenSSH port-forward command (`colab ssh --proxy-mode`) without running it."""
+    try:
+        cmd_str = format_colab_tunnel_shell(
+            session=session,
+            local_port=local_port,
+            remote_port=remote_port,
+            identity=identity,
+            shell=shell,
+        )
+    except ValueError as exc:
+        typer.echo(f"Error: {exc}", err=True)
+        raise typer.Exit(code=2)
+    typer.echo(cmd_str)
+
+
+@colab_app.command("tunnel")
+def colab_serve_tunnel_cmd(
+    session: Annotated[str, typer.Option("--session", "-s", help="Colab session name")] = DEFAULT_COLAB_SESSION,
+    local_port: Annotated[int, typer.Option("--local-port", help="Local bind port (8080 matches styles.yaml)")] = DEFAULT_LOCAL_PORT,
+    remote_port: Annotated[int, typer.Option("--remote-port", help="Remote llama-server port on Colab")] = DEFAULT_REMOTE_PORT,
+    identity: Annotated[Optional[str], typer.Option("--identity", "-i", help="Optional SSH key path")] = None,
+) -> None:
+    """Open the private foreground SSH tunnel forwarding Colab `127.0.0.1:18080` to local `http://127.0.0.1:8080`."""
+    colab_bin = detect_colab_cli()
+    if colab_bin is None:
+        typer.echo("Error: `colab` CLI not found on PATH. Install with `uv tool install --with keyrings.alt google-colab-cli`.", err=True)
+        raise typer.Exit(code=1)
+    cmd = build_colab_tunnel_command(
+        session=session,
+        local_port=local_port,
+        remote_port=remote_port,
+        colab_bin=colab_bin,
+        identity=identity,
+        shell="auto",
+    )
+    typer.echo(
+        f"Forwarding Colab session '{session}' (127.0.0.1:{remote_port}) -> http://127.0.0.1:{local_port} (Ctrl+C to close tunnel)..."
+    )
+    try:
+        proc = subprocess.run(cmd, check=False)
+    except KeyboardInterrupt:
+        return
+    except OSError as exc:
+        typer.echo(f"Error: failed to launch ssh tunnel: {exc}", err=True)
+        raise typer.Exit(code=1)
+    if proc.returncode != 0:
+        raise typer.Exit(code=proc.returncode)
+
+
+@colab_app.command("status")
+def colab_serve_status_cmd(
+    session: Annotated[str, typer.Option("--session", "-s", help="Colab session name")] = DEFAULT_COLAB_SESSION,
+    local_port: Annotated[int, typer.Option("--local-port")] = DEFAULT_LOCAL_PORT,
+    remote_port: Annotated[int, typer.Option("--remote-port")] = DEFAULT_REMOTE_PORT,
+    as_json: Annotated[bool, typer.Option("--json/--no-json")] = True,
+) -> None:
+    """Inspect Colab session state, CU burn rate, remote `llama-server` health/LoRAs, and local tunnel reachability."""
+    st = status_colab_server(session=session, remote_port=remote_port, local_port=local_port)
+    if as_json:
+        typer.echo(json.dumps(st.to_dict(), indent=2, ensure_ascii=False))
+        return
+    typer.echo(f"session: {st.session} ({'active' if st.session_active else 'stopped'})")
+    typer.echo(f"remote llama-server (:{st.remote_port}): {'healthy' if st.remote_healthy else 'not ready'} ({len(st.remote_lora_adapters)} LoRA(s))")
+    typer.echo(f"local tunnel (http://127.0.0.1:{st.local_port}): {'reachable' if st.local_tunnel_reachable else 'closed'}")
+    if st.usage_summary:
+        typer.echo(st.usage_summary)
+    for note in st.notes:
+        typer.echo(f"  - {note}")
+
+
+@colab_app.command("stop")
+def colab_serve_stop_cmd(
+    session: Annotated[str, typer.Option("--session", "-s", help="Colab session name to stop")] = DEFAULT_COLAB_SESSION,
+    as_json: Annotated[bool, typer.Option("--json/--no-json")] = True,
+) -> None:
+    """Stop the Colab GPU session immediately (0.00 CU/hr) so no compute units are wasted."""
+    try:
+        res = stop_colab_server(session=session)
+    except (RuntimeError, OSError) as exc:
+        typer.echo(f"Error: {exc}", err=True)
+        raise typer.Exit(code=1)
+    if as_json:
+        typer.echo(json.dumps(res, indent=2, ensure_ascii=False))
+        return
+    typer.echo(f"session '{res['session']}': {'stopped' if res['stopped'] else 'stop failed'}")
+    if res.get("stop_output"):
+        typer.echo(res["stop_output"])
+    if res.get("usage"):
+        typer.echo(res["usage"])
+
+
+def main() -> None:
+    app()
+
+
+if __name__ == "__main__":
+    main()
+
+
+

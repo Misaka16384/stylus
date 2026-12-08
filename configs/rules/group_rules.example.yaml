@@ -1,0 +1,38 @@
+# Optional Group / Project Writing Rulebook Example (`.asr-rules.yaml`)
+#
+# Copy this file to `.asr-rules.yaml` at the root of your paper repository to enable
+# group- or manuscript-specific conventions on top of ASR's universal readability rules.
+# ASR discovers `.asr-rules.yaml` automatically during `asr detect-env` and `asr scan-paper`,
+# or you can pass `--rules path/to/.asr-rules.yaml` explicitly.
+
+# Phrases strictly disallowed in this manuscript (e.g. group framing conventions)
+banned_phrases:
+  - "new mechanism"
+  - "for the first time"
+  - "computational tool"
+
+# Canonical terminology substitutions (also recognized by `asr audit` as approved rephrases
+# so replacing a vague AI term with concrete physics does NOT trigger a false MISSING_TERMS alert!)
+preferred_terms:
+  "interaction's geometry": "spatial support of a single interaction"
+  "algebraic decay": "power-law decay"
+  "the strange correlators": "strange correlators"
+
+# Optional group notation conventions (OFF by default in universal mode)
+notation_rules:
+  uppercase_dimension_d: true      # Flag `2d`, `$n+1$d` -> `2D`, `$n+1$D`
+  max_chained_equalities: 3        # Flag equations with >= 4 chained `=` signs
+
+# Project-wide acronym / symbol / compound whitelists (prevent false positives in `scan-paper` & `lint`)
+known_acronyms:
+  - "HOCA"
+  - "SymTFT"
+
+known_symbols:
+  - "\\mathbb{Z}_2"
+  - "\\mathbb{F}_2"
+
+allowed_compounds:
+  - "site-centered"
+  - "bond-centered"
+  - "unit-cell"

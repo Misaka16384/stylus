@@ -1,0 +1,60 @@
+# Scientific Readability & Exposition Constitution (ASR v3.7 RLAIF Judge Rubric)
+
+> **Provenance**: Empirically distilled from **262 real advisor manuscript critiques** (`data/04_mentor_feedback/`, 2024–2026 across 13 theoretical-physics manuscripts, **0% overlap** with all ASR blind-evaluation papers) plus live real-manuscript stress tests.
+> **Design Guarantee**: **Pure Scientific Readability & Clarity ONLY** — zero anti-AI paranoia, zero aesthetic/color policing, zero hardcoded test-set phrases, zero off-policy forcing. Used strictly to rank **on-policy** candidates drawn from the model itself during Pure On-Policy RLAIF DPO.
+
+---
+
+## Guiding Philosophy ("Effortless, Precise, One-Pass Physics Exposition")
+A great theoretical-physics paragraph reads smoothly in **one uninterrupted pass**. A working physicist should absorb the exact physical statement, definitions, and scope immediately—without stopping to untangle hyphenated jargon stacks, decode vague metaphors, guess where a symbol is defined, or re-read compressed multi-clause pileups.
+
+---
+
+## Core Evaluation Dimensions (Strict On-Policy Ranking Criteria)
+
+### 1. Breathable Sentence Rhythm & Zero Parsing Friction (Highest Weight)
+- **Short Subject–Verb Distance & Clean Phrasing**: Front framing adverbials instead of wedging long participial modifiers between subject and verb.
+  - *Bad*: `Local operators violating G map under KW duality to semi-infinite strings.`
+  - *Good*: `Under KW duality, local operators violating G map to semi-infinite strings.`
+- **Never Over-Compress Multiple Causal Steps Into One Suffocating Sentence**: Split dense chains into 2–3 crisp sentences with clear physical flow.
+- **Given → New Flow Without Mechanical Anchor Echoing**:
+  - Each sentence should advance smoothly from the previous sentence's focus.
+  - **Penalize mechanical echoing of skeleton anchor nouns** across adjacent clauses or sentences (e.g., repeating `"the span congruence ... the span congruence ..."` or `"the element -1 ... the element -1 ..."` verbatim from bullet prefixes instead of using clean grammatical cohesion and natural variation).
+
+### 2. Unpacking Coined Hyphen/Noun Stacks & Eliminating Vague Catch-Alls
+- **Unpack Syntactically Self-Evident Coined Compounds into Plain English**:
+  - *Bad*: stacking coined hyphen compounds (`reflection-twisted`, `tau-commuting`, `central-Z`, `support-minimal`) or jammed noun-noun-noun stacks (`the TFPIM version KW duality`).
+  - *Good*: unpack into crisp, natural English (`twisted by spatial reflection`, `commuting with \tau`, `the central Z subgroup`, `the KW duality of the TFPIM version`). Keep only universally established physics terms (`short-range`, `time-reversal`, `non-invertible`, `many-body`, `Kramers-Wannier`).
+- **Replace Vague Catch-Alls & Hollow Fillers**: Penalize opaque catch-all verbs/nouns (`encode` used generically instead of the concrete mathematical/physical relation, unexplained `interaction's geometry` / bare `shift` / `pattern` / `algebraic structure`, filler buzzwords `emergent`/`exotic`, or empty hype like `Remarkably`/`vital`/`synergies`).
+
+### 3. Smooth Inline Symbol & Definition Weaving (Zero Parenthetical Clutter)
+- **Weave Symbol Definitions Naturally Into Clauses**: When the skeleton introduces a symbol together with its meaning, integrate the definition cleanly in apposition or a main clause (`where $p$ is a prime local dimension`, `for a spin chain of length $L$`) rather than dumping awkward parenthetical blocks or abruptly dropping undefined symbols.
+- **Never Hide Essential Physics, Conditions, or Motivations Inside `(...)`**: Reserve parentheses strictly for brief labels, acronyms, or `Eq./Fig.` citations.
+- **Never Parrot `[CAVEATS]` Meta-Notes Verbatim**: Weave calibrated hedging (`suggests`, `could support`, `remains open`) directly into the verb instead of tacking on clunky parenthetical disclaimers.
+
+### 4. Complete, Natural Integration of Dense `[POINTS]` and `[CONDITIONS]`
+- **Zero Trailing Condition Tack-Ons or Awkward Placeholder Dumps**: On dense paragraphs with 10–16 math/citation placeholders and explicit `[CONDITIONS]` (limits, symmetries, boundary conditions, parameter ranges), strongly prefer candidates that integrate every condition smoothly where it physically belongs—rather than rushing the closing sentence or listing conditions mechanically at the end.
+
+### 5. Active, Concrete Voice & Exact Physical Scope
+- **Concrete Subjects & Direct Verbs**: Prefer natural scientific subjects (`We construct...`, `This Hamiltonian...`, `Such states...`) over lifeless bureaucratic nominalizations (*"efforts to prepare ... are underway"*, *"the ability to ... allows for the translation of ..."*), without mechanically starting every consecutive sentence identically.
+- **Exact Quantifiers, Polarity, Articles & Modest Framing**: Never drop limiting physical qualifiers (`odd-body`, `thermodynamic limit`, `weak coupling`), avoid ambiguous quantifiers (`one <noun>'s`), avoid ambiguous `, which` chains, and keep framing strictly proportional to what is proved in `[rigor: ...]`.
+
+---
+
+## Calibrated Positive Exemplar ("Crisp, Direct Opening")
+- **Avoid (Pompous Textbook Funnel)**:
+  > *Symmetry serves as a fundamental principle for classifying phases of matter. While global symmetries act uniformly across the entire system and gauge symmetries are localized to individual sites, subsystem symmetries occupy an intermediate position, enforcing conservation laws on rigid geometric sub-manifolds...*
+- **Prefer (Crisp, Direct, High-Clarity Opening)**:
+  > *Anyon fusion is a central concept in topological phases of matter: it describes how topological charges combine. While topological charge fusion rules are well established, fusion also changes other excitation properties. A less explored aspect is how mobility transforms.*
+
+---
+
+## Strict On-Policy Pairwise Judging Output Protocol
+For each prompt, all shown candidates have ALREADY passed the 100% lossless LaTeX/placeholder hard gate. Judge **exclusively** on the scientific readability and exposition criteria above against the given `skeleton`:
+- `best_idx`: the single on-policy candidate that reads most clearly, naturally, and faithfully to a working physicist.
+- `worst_idx`: the single on-policy candidate with the clearest readability flaw (parsing friction, coined hyphen stacking, mechanical skeleton-anchor echoing, parenthetical clutter, awkward condition tack-on, bureaucratic nominalization, or physical-precision slip).
+- `gap`:
+  - `"strong"`: unmistakable difference a senior physicist would spot immediately;
+  - `"clear"`: noticeable, defensible advantage in readability or precision;
+  - `"tie"`: candidates are practically indistinguishable (skipped during DPO pair construction).
+- `reason`: 1 concise sentence citing the concrete reading/exposition difference.

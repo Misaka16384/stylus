@@ -1,0 +1,109 @@
+# Corpus Harvesting Recipe Template
+# Two styles: `prl` (short letter) and `prb_prx` (long paper)
+#
+# Copy to `configs/corpus_recipe.local.yaml` (gitignored) and customize with your
+# own contact email, optional author pools, and topic queries before running `stylus harvest`.
+# Note: Only redistribute raw corpus excerpts from papers whose license explicitly permits
+# redistribution (e.g., CC-BY-4.0 / CC0).
+
+polite_request_delay_seconds: 1.5
+eprint_delay_seconds: 1.2
+user_agent: "stylus/0.1 (academic research corpus builder; mailto:your-email@example.com)"
+
+allowed_physics_categories:
+  - cond-mat.str-el
+  - quant-ph
+  - hep-th
+  - cond-mat.stat-mech
+  - cond-mat.mes-hall
+  - cond-mat.quant-gas
+  - math-ph
+  - cond-mat.supr-con
+
+targets:
+  prl:
+    train_val_paragraphs: 1500
+    blind_eval_paragraphs: 80
+    max_paragraphs_per_paper: 10
+    max_papers_per_author: 14
+    pool_shares:
+      curated_authors: 0.72
+      broad_topic: 0.24
+      group_anchor: 0.04
+  prb_prx:
+    train_val_paragraphs: 1500
+    blind_eval_paragraphs: 80
+    max_paragraphs_per_paper: 12
+    max_papers_per_author: 12
+    pool_shares:
+      curated_authors: 0.70
+      broad_topic: 0.22
+      group_anchor: 0.08
+
+paragraph_filter:
+  min_words: 85
+  max_words: 380
+  max_math_ratio: 0.30
+
+# Pool A (Optional): Curated author queries for your subfield.
+# Leave empty to harvest solely from `broad_topic_pool`, or populate in your local copy.
+curated_pool:
+  min_year: 2012
+  max_year: 2025
+  max_results_per_author: 120
+  authors: []
+    # Example entry:
+    # - query: "Example Author"
+    #   aliases: ["Example Author", "E. Author"]
+
+# Pool B: Broad topic-filtered theoretical physics pool (excludes experimental/DFT papers)
+broad_topic_pool:
+  min_year: 2014
+  max_year: 2024
+  max_results_per_query: 120
+  queries:
+    - '(cat:cond-mat.str-el OR cat:quant-ph) AND (ti:"topological order" OR ti:"symmetry-protected" OR ti:"symmetry protected")'
+    - '(cat:cond-mat.str-el OR cat:hep-th) AND (ti:"fracton" OR ti:"dipole" OR ti:"subsystem symmetry")'
+    - '(cat:cond-mat.str-el OR cat:hep-th OR cat:quant-ph) AND (ti:"non-invertible" OR ti:"higher-form" OR ti:"generalized symmetry")'
+    - '(cat:cond-mat.str-el OR cat:quant-ph) AND (ti:"entanglement entropy" OR ti:"entanglement spectrum" OR ti:"strange correlator")'
+    - '(cat:cond-mat.str-el OR cat:quant-ph) AND (ti:"topological field theory" OR ti:"TQFT" OR ti:"anyon" OR ti:"braiding")'
+    - '(cat:cond-mat.str-el OR cat:cond-mat.mes-hall) AND (ti:"non-Hermitian" AND (abs:"entanglement" OR abs:"topological"))'
+  experimental_blacklist:
+    - "single crystal"
+    - "single crystals"
+    - "arpes"
+    - "angle-resolved photoemission"
+    - "scanning tunneling microscopy"
+    - "neutron scattering"
+    - "x-ray diffraction"
+    - "first-principles"
+    - "density functional theory"
+    - "ab initio"
+    - "thin film"
+    - "thin films"
+    - "epitaxial"
+    - "grown by"
+    - "synthesized"
+    - "magnetization measurements"
+    - "transport measurements"
+    - "raman scattering"
+    - "specific heat measurements"
+    - "heat capacity measurements"
+    - "superconducting transition temperature"
+    - "sample preparation"
+
+# Pool C (Optional): Research-group arXiv author page for paper-disjoint blind evaluation
+group_pool:
+  label: "group"
+  author_page_url: ""  # Optional, e.g. "https://arxiv.org/a/your_author_id.html"
+  min_year: 2013
+  max_year: 2025
+  blind_eval_papers_prl: 2
+  blind_eval_papers_prb_prx: 5
+  # Filter subtle non-native connectors only for training anchors (NOT for blind_eval!)
+  anchor_connector_blacklist:
+    - "^Besides,"
+    - "^That is to say,"
+    - "draw a conclusion that"
+    - "in a word,"
+    - "as we all know"

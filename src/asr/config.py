@@ -1,0 +1,109 @@
+"""Configuration models and loader for ASR styles and serving backend."""
+
+from __future__ import annotations
+
+from pathlib import Path
+from typing import Literal
+
+import yaml
+from pydantic import BaseModel, Field, field_validator
+
+
+DEFAULT_CONFIG_PATH = Path(__file__).resolve().parents[2] / "configs" / "styles.yaml"
+
+
+class SamplingConfig(BaseModel):
+    n: int = Field(default=4, ge=1, le=16)
+    temperature: float = Field(default=0.45, ge=0.0, le=2.0)
+    top_p: float = Field(default=0.88, gt=0.0, le=1.0)
+    min_p: float = Field(default=0.05, ge=0.0, le=1.0)
+    repeat_penalty: float = Field(default=1.05, ge=1.0, le=2.0)
+    max_tokens: int = Field(default=640, ge=64, le=4096)
+
+
+class ValidationConfig(BaseModel):
+    min_word_ratio: float = Field(default=0.65, gt=0.0)
+    max_word_ratio: float = Field(default=2.60, gt=0.0)
+    allow_multi_paragraph: bool = False
+
+
+class CorpusConfig(BaseModel):
+    pre_date_cutoff: str = "2022-01-01"
+    journal_ref_patterns: list[str] = Field(default_factory=list)
+    arxiv_categories: list[str] = Field(default_factory=list)
+    group_tex_dir: str = ""
+    target_train_paragraphs: int = 1500
+    blind_eval_paragraphs: int = 80
+
+
+class LoraAdapterWeight(BaseModel):
+    """Single LoRA adapter weight entry for llama-server additive multi-LoRA blending."""
+
+    id: int = Field(default=0, ge=0)
+    scale: float = 1.0
+
+
+class StyleProfile(BaseModel):
+    display_name: str
+    description: str
+    lora_id: int = 0
+    lora_path: str = ""
+    lora_scale: float = 1.0
+    lora_adapters: list[LoraAdapterWeight] = Field(default_factory=list)
+    mix_styles: dict[str, int] = Field(default_factory=dict)
+    model_name: str | None = None  # Optional override when using OpenAI-compat merged models
+    sampling: SamplingConfig = Field(default_factory=SamplingConfig)
+    validation: ValidationConfig = Field(default_factory=ValidationConfig)
+    corpus: CorpusConfig = Field(default_factory=CorpusConfig)
+
+    @field_validator("mix_styles")
+    @classmethod
+    def _validate_mix_styles(cls, value: dict[str, int]) -> dict[str, int]:
+        for style_name, count in value.items():
+            stripped = style_name.strip()
+            if not stripped or any(ch.isspace() for ch in stripped):
+                raise ValueError(f"Invalid style name in mix_styles: {style_name!r}")
+            if count <= 0:
+                raise ValueError(
+                    f"Mix count for style '{style_name}' must be a positive integer, got {count}."
+                )
+        return value
+
+    def resolved_lora_payload(self) -> list[dict[str, float | int]]:
+        """Return the `llama-server` `/completion` `lora` payload list.
+
+        When `lora_adapters` is non-empty, enables native runtime additive
+        multi-LoRA blending (`s1*B1*A1*x + s2*B2*A2*x`, zero cross-terms);
+        otherwise falls back to the single `(lora_id, lora_scale)` adapter.
+        """
+        if self.lora_adapters:
+            return [{"id": a.id, "scale": a.scale} for a in self.lora_adapters]
+        return [{"id": self.lora_id, "scale": self.lora_scale}]
+
+
+class ServingConfig(BaseModel):
+    backend: Literal["llama_server", "openai_compat", "hf_space"] = "llama_server"
+    base_url: str = "http://127.0.0.1:8080"
+    base_model_gguf: str = "models/base.gguf"
+    parallel_slots: int = 4
+    ctx_size: int = 4096
+    timeout_seconds: float = 120.0
+    candidate_base_models: list[str] = Field(default_factory=list)
+
+
+class AppConfig(BaseModel):
+    serving: ServingConfig = Field(default_factory=ServingConfig)
+    styles: dict[str, StyleProfile] = Field(default_factory=dict)
+
+    def get_style(self, style: str) -> StyleProfile:
+        if style not in self.styles:
+            available = ", ".join(sorted(self.styles.keys()))
+            raise KeyError(f"Unknown style '{style}'. Available styles: {available}")
+        return self.styles[style]
+
+
+def load_config(config_path: Path | str | None = None) -> AppConfig:
+    path = Path(config_path) if config_path else DEFAULT_CONFIG_PATH
+    with path.open("r", encoding="utf-8") as fh:
+        raw = yaml.safe_load(fh) or {}
+    return AppConfig.model_validate(raw)

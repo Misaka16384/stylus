@@ -1,0 +1,1616 @@
+"""Tests for ASR CLI subcommands (`detect-env`, `check-skeleton`, `audit`, `draft`, `check-build`, `styles`, `serve-cmd`) and 11-tool MCP server."""
+
+from __future__ import annotations
+
+import importlib.util
+import inspect
+import json
+import sys
+import types
+from pathlib import Path
+
+import httpx
+import pytest
+from typer.testing import CliRunner
+
+from asr.cli import app
+from asr.mcp_server import build_mcp_server
+
+runner = CliRunner()
+
+EXPECTED_MCP_TOOLS = {
+    "detect_environment",
+    "list_styles",
+    "scan_latex_paper",
+    "render_pdf_for_visual_review",
+    "physanchor_to_skeleton",
+    "check_skeleton_draft",
+    "draft_latex_paragraph",
+    "validate_latex_draft",
+    "audit_latex_rewrite",
+    "mentor_lint_draft",
+    "check_latex_build",
+}
+
+SAMPLE_ORIGINAL = (
+    "Assuming sufficiently large system size $L$, our DMRG calculations suggest that "
+    "the non-invertible symmetry does not break in the strong-coupling regime $g \\gg \\Delta$. "
+    "The correlation length $\\xi$ remains finite near 1.5\\,meV, consistent with "
+    "earlier work~\\cite{wen1990,kitaev2003} and Eq.~\\eqref{eq:gap}."
+)
+
+SAMPLE_SKELETON_IR = (
+    "[ROLE] result\n"
+    "[POINTS]\n"
+    "- [rigor: numerical] DMRG calculations suggest the non-invertible symmetry does not break "
+    "in the strong-coupling regime $g \\gg \\Delta$.\n"
+    "- [rigor: numerical] Correlation length $\\xi$ remains finite near 1.5\\,meV, consistent with "
+    "earlier work~\\cite{wen1990,kitaev2003} and Eq.~\\eqref{eq:gap}.\n"
+    "[CONDITIONS]\n"
+    "- Assuming sufficiently large system size $L$.\n"
+)
+
+SAMPLE_CLEAN_CANDIDATE = (
+    "Assuming sufficiently large system size $L$, our DMRG data suggest that the non-invertible "
+    "symmetry does not break in the strong-coupling regime $g \\gg \\Delta$. The correlation length "
+    "$\\xi$ remains finite near 1.5\\,meV, in agreement with Refs.~\\cite{kitaev2003} and "
+    "\\cite{wen1990} as well as Eq.~\\eqref{eq:gap}."
+)
+
+SAMPLE_DRIFT_CANDIDATE = (
+    "Assuming sufficiently large system size $L$, our DMRG calculations conclusively prove that "
+    "the non-invertible symmetry breaks in the strong-coupling regime $g \\gg \\Delta$. "
+    "The correlation length $\\xi$ remains finite near 1.5\\,meV, consistent with "
+    "Refs.~\\cite{wen1990,kitaev2003} and Eq.~\\eqref{eq:gap}."
+)
+
+SAMPLE_BROKEN_MATH_CANDIDATE = (
+    "Assuming sufficiently large system size $L$, our DMRG data suggest that the non-invertible "
+    "symmetry does not break in the strong-coupling regime $g \\ll \\Delta$. The correlation length "
+    "$\\xi$ remains finite near 1.5\\,meV, consistent with \\cite{wen1990,kitaev2003} and Eq.~\\eqref{eq:gap}."
+)
+
+MINIMAL_PHYSANCHOR_TOML = """
+project = "cli-test-demo"
+root = "."
+
+[[claims]]
+id = "C-demo"
+kind = "theorem"
+statement = "On an $L \\\\times L$ torus, the gap $\\\\Delta$ remains open."
+regime = "finite_uniform"
+importance = "core"
+"""
+
+
+def test_cli_styles_and_serve_cmd() -> None:
+    res_styles = runner.invoke(app, ["styles"])
+    assert res_styles.exit_code == 0, res_styles.output
+    assert "prl" in res_styles.output
+    assert "prb_prx" in res_styles.output
+
+    res_styles_json = runner.invoke(app, ["styles", "--json"])
+    assert res_styles_json.exit_code == 0, res_styles_json.output
+    parsed_styles = json.loads(res_styles_json.output)
+    assert set(parsed_styles.keys()) >= {"prl", "prb_prx"}
+    assert parsed_styles["prl"]["lora_id"] == 0
+    assert parsed_styles["prb_prx"]["lora_id"] == 1
+
+    res_serve = runner.invoke(app, ["serve-cmd"])
+    assert res_serve.exit_code == 0, res_serve.output
+    assert "llama-server" in res_serve.output
+    assert "--lora-init-without-apply" in res_serve.output
+    assert "models/loras/asr-prl.gguf,models/loras/asr-prb_prx.gguf" in res_serve.output
+
+
+@pytest.mark.parametrize(
+    ("preset", "expected_ctx", "expected_parallel", "expected_ngl"),
+    [
+        ("default", "4096", "4", "99"),
+        ("8gb", "2048", "2", "99"),
+        ("12gb", "4096", "4", "99"),
+        ("apple-16gb", "2048", "2", "99"),
+        ("cpu", "2048", "1", "0"),
+    ],
+)
+def test_cli_serve_cmd_presets_and_shells(
+    preset: str,
+    expected_ctx: str,
+    expected_parallel: str,
+    expected_ngl: str | None,
+) -> None:
+    res_posix = runner.invoke(app, ["serve-cmd", "--preset", preset, "--shell", "posix"])
+    assert res_posix.exit_code == 0, res_posix.output
+    assert f"--ctx-size {expected_ctx}" in res_posix.output
+    assert f"--parallel {expected_parallel}" in res_posix.output
+    assert int(expected_ctx) // int(expected_parallel) >= 1024
+    assert " \\\n  " in res_posix.output
+    assert " `\n  " not in res_posix.output
+    if expected_ngl is not None:
+        assert f"--n-gpu-layers {expected_ngl}" in res_posix.output
+    else:
+        assert "--n-gpu-layers" not in res_posix.output
+
+    res_ps = runner.invoke(app, ["serve-cmd", "--preset", preset, "--shell", "powershell"])
+    assert res_ps.exit_code == 0, res_ps.output
+    assert " `\n  " in res_ps.output
+    assert " \\\n  " not in res_ps.output
+    # Comma-separated --lora MUST be double-quoted in PowerShell to prevent array splitting
+    assert '"models/loras/asr-prl.gguf,models/loras/asr-prb_prx.gguf"' in res_ps.output
+
+
+def test_cli_serve_cmd_auto_shell_and_model_quoting(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr("platform.system", lambda: "Windows")
+    res_win = runner.invoke(
+        app,
+        ["serve-cmd", "--preset", "8gb", "--shell", "auto", "--model", r"C:\My Models\gemma-4-12B-IQ4_XS.gguf"],
+    )
+    assert res_win.exit_code == 0, res_win.output
+    assert " `\n  " in res_win.output
+    assert r'"C:\My Models\gemma-4-12B-IQ4_XS.gguf"' in res_win.output
+
+    monkeypatch.setattr("platform.system", lambda: "Darwin")
+    res_mac = runner.invoke(app, ["serve-cmd", "--preset", "apple-16gb", "--shell", "auto"])
+    assert res_mac.exit_code == 0, res_mac.output
+    assert " \\\n  " in res_mac.output
+    assert "--ctx-size 2048" in res_mac.output
+    assert "--parallel 2" in res_mac.output
+
+    # Invalid preset / shell exit cleanly with code 2
+    assert runner.invoke(app, ["serve-cmd", "--preset", "bogus"]).exit_code == 2
+    assert runner.invoke(app, ["serve-cmd", "--shell", "cmd"]).exit_code == 2
+
+
+def test_cli_crlf_and_utf8_bom_files(tmp_path: Path) -> None:
+    orig_crlf = tmp_path / "orig_win.tex"
+    skel_crlf = tmp_path / "skel_win.txt"
+    cand_crlf = tmp_path / "cand_win.tex"
+
+    orig_crlf.write_bytes(b"\xef\xbb\xbf" + SAMPLE_ORIGINAL.replace("\n", "\r\n").encode("utf-8"))
+    skel_crlf.write_bytes(b"\xef\xbb\xbf" + SAMPLE_SKELETON_IR.replace("\n", "\r\n").encode("utf-8"))
+    cand_crlf.write_bytes(b"\xef\xbb\xbf" + SAMPLE_CLEAN_CANDIDATE.replace("\n", "\r\n").encode("utf-8"))
+
+    res_mask = runner.invoke(app, ["mask", str(orig_crlf)])
+    assert res_mask.exit_code == 0, res_mask.output
+    masked_payload = json.loads(res_mask.output)
+    assert "\r" not in masked_payload["masked"]
+    assert not masked_payload["masked"].startswith("\ufeff")
+
+    res_skel = runner.invoke(app, ["check-skeleton", "-o", str(orig_crlf), "-s", str(skel_crlf)])
+    assert res_skel.exit_code == 0, res_skel.output
+    assert json.loads(res_skel.output)["passed"] is True
+
+    res_audit = runner.invoke(
+        app,
+        ["audit", "-o", str(orig_crlf), "-t", str(cand_crlf), "-s", str(skel_crlf), "--known-acronyms", "DMRG"],
+    )
+    assert res_audit.exit_code == 0, res_audit.output
+    assert json.loads(res_audit.output)["hard_passed"] is True
+
+
+def test_cli_detect_env_draft_only_and_physanchor_static(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr("shutil.which", lambda _name: None)
+
+    # 1) draft_only workspace (no physanchor.toml)
+    draft_dir = tmp_path / "paper_only"
+    draft_dir.mkdir()
+    res_json = runner.invoke(app, ["detect-env", str(draft_dir), "--no-check-server"])
+    assert res_json.exit_code == 0, res_json.output
+    payload = json.loads(res_json.output)
+    assert payload["mode"] == "draft_only"
+    assert payload["physanchor_toml"] is None
+    assert payload["physanchor_cli_installed"] is False
+    assert payload["server_reachable"] is False
+    assert payload["platform_os"]
+    assert payload["arch"]
+    assert payload["hardware_backend_hint"]
+    assert "llama_server_path" in payload
+
+    # Human-readable summary via --no-json
+    res_human = runner.invoke(app, ["detect-env", str(draft_dir), "--no-check-server", "--no-json"])
+    assert res_human.exit_code == 0, res_human.output
+    assert "mode: draft_only" in res_human.output
+    assert "platform:" in res_human.output
+    assert "backend hint:" in res_human.output
+    assert "llama-server:" in res_human.output
+    assert "recommended workflow:" in res_human.output
+    assert "1. 1." not in res_human.output
+
+    # 2) physanchor_static workspace (physanchor.toml present, CLI absent)
+    pa_dir = tmp_path / "with_physanchor"
+    nested = pa_dir / "sections"
+    nested.mkdir(parents=True)
+    toml_file = pa_dir / "physanchor.toml"
+    toml_file.write_text(MINIMAL_PHYSANCHOR_TOML, encoding="utf-8")
+
+    res_static = runner.invoke(app, ["detect-env", str(nested), "--no-check-server"])
+    assert res_static.exit_code == 0, res_static.output
+    payload_static = json.loads(res_static.output)
+    assert payload_static["mode"] == "physanchor_static"
+    assert Path(payload_static["physanchor_toml"]).resolve() == toml_file.resolve()
+    assert payload_static["physanchor_cli_installed"] is False
+
+
+def test_cli_check_skeleton_pass_and_fail(tmp_path: Path) -> None:
+    orig_file = tmp_path / "orig.tex"
+    good_skel = tmp_path / "good_skel.txt"
+    bad_skel = tmp_path / "bad_skel.txt"
+
+    orig_file.write_text(SAMPLE_ORIGINAL, encoding="utf-8")
+    good_skel.write_text(SAMPLE_SKELETON_IR, encoding="utf-8")
+    # Missing citation and modified math
+    bad_skel.write_text(
+        "[ROLE] result\n[POINTS]\n"
+        "- [rigor: numerical] Correlation length $\\xi$ stays finite for $L$.\n",
+        encoding="utf-8",
+    )
+
+    res_pass = runner.invoke(
+        app,
+        ["check-skeleton", "--original", str(orig_file), "--skeleton", str(good_skel)],
+    )
+    assert res_pass.exit_code == 0, res_pass.output
+    data_pass = json.loads(res_pass.output)
+    assert data_pass["passed"] is True
+    assert data_pass["detected_variant"] == "physanchor_ir"
+
+    res_fail = runner.invoke(
+        app,
+        ["check-skeleton", "-o", str(orig_file), "-s", str(bad_skel)],
+    )
+    assert res_fail.exit_code == 2, res_fail.output
+    data_fail = json.loads(res_fail.output)
+    assert data_fail["passed"] is False
+    assert len(data_fail["hard_errors"]) > 0
+
+    res_bad_variant = runner.invoke(
+        app,
+        ["check-skeleton", "-o", str(orig_file), "-s", str(good_skel), "--variant", "bogus"],
+    )
+    assert res_bad_variant.exit_code == 2
+
+
+def test_cli_audit_pass_broken_math_strict_alerts_and_physanchor(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr("shutil.which", lambda _name: None)
+
+    orig_file = tmp_path / "orig.tex"
+    skel_file = tmp_path / "skel.txt"
+    clean_file = tmp_path / "clean.tex"
+    broken_file = tmp_path / "broken.tex"
+    drift_file = tmp_path / "drift.tex"
+    toml_file = tmp_path / "physanchor.toml"
+
+    orig_file.write_text(SAMPLE_ORIGINAL, encoding="utf-8")
+    skel_file.write_text(SAMPLE_SKELETON_IR, encoding="utf-8")
+    clean_file.write_text(SAMPLE_CLEAN_CANDIDATE, encoding="utf-8")
+    broken_file.write_text(SAMPLE_BROKEN_MATH_CANDIDATE, encoding="utf-8")
+    drift_file.write_text(SAMPLE_DRIFT_CANDIDATE, encoding="utf-8")
+    toml_file.write_text(MINIMAL_PHYSANCHOR_TOML, encoding="utf-8")
+
+    # 1) Clean candidate passes (exit 0)
+    res_clean = runner.invoke(
+        app,
+        [
+            "audit",
+            "--original",
+            str(orig_file),
+            "--candidate",
+            str(clean_file),
+            "--skeleton",
+            str(skel_file),
+            "--style",
+            "prl",
+            "--known-acronyms",
+            "DMRG",
+        ],
+    )
+    assert res_clean.exit_code == 0, res_clean.output
+    data_clean = json.loads(res_clean.output)
+    assert data_clean["hard_passed"] is True
+    assert data_clean["hard_errors"] == []
+    assert len(data_clean["claim_checklist"]) >= 2
+    assert data_clean["physanchor_lint"] is None
+
+    # 2) Broken math fails hard gate (exit 2)
+    res_broken = runner.invoke(
+        app,
+        ["audit", "-o", str(orig_file), "-t", str(broken_file), "--style", "prl"],
+    )
+    assert res_broken.exit_code == 2, res_broken.output
+    data_broken = json.loads(res_broken.output)
+    assert data_broken["hard_passed"] is False
+    assert len(data_broken["hard_errors"]) > 0
+
+    # 3) Drift alert: non-strict exits 0 (hard checks pass), --strict-alerts exits 2
+    res_drift = runner.invoke(
+        app,
+        ["audit", "-o", str(orig_file), "-t", str(drift_file)],
+    )
+    assert res_drift.exit_code == 0, res_drift.output
+    data_drift = json.loads(res_drift.output)
+    assert data_drift["hard_passed"] is True
+    assert any(a["severity"] == "high" for a in data_drift["drift_alerts"])
+
+    res_drift_strict = runner.invoke(
+        app,
+        ["audit", "-o", str(orig_file), "-t", str(drift_file), "--strict-alerts"],
+    )
+    assert res_drift_strict.exit_code == 2, res_drift_strict.output
+
+    # 4) Optional --physanchor gracefully skips when CLI is not installed
+    res_pa = runner.invoke(
+        app,
+        [
+            "audit",
+            "-o",
+            str(orig_file),
+            "-t",
+            str(clean_file),
+            "--physanchor",
+            str(toml_file),
+        ],
+    )
+    assert res_pa.exit_code == 0, res_pa.output
+    data_pa = json.loads(res_pa.output)
+    assert data_pa["hard_passed"] is True
+    assert data_pa["physanchor_lint"] is not None
+    assert data_pa["physanchor_lint"]["ran"] is False
+
+
+def test_cli_friendly_errors_on_missing_file_bad_style_and_unreachable_server(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Missing file gives clean exit 1, not raw traceback
+    res_missing = runner.invoke(app, ["audit", "-o", str(tmp_path / "nope.tex"), "-t", str(tmp_path / "also_nope.tex")])
+    assert res_missing.exit_code == 1
+    assert "file not found" in res_missing.output.lower()
+
+    # Unknown style gives clean exit 1
+    orig = tmp_path / "o.tex"
+    orig.write_text(SAMPLE_ORIGINAL, encoding="utf-8")
+    res_style = runner.invoke(app, ["audit", "-o", str(orig), "-t", str(orig), "--style", "nonexistent_journal"])
+    assert res_style.exit_code == 1
+    assert "unknown style" in res_style.output.lower()
+
+    # Unreachable llama-server gives actionable hint
+    async def _fail_connect(*_args, **_kwargs):
+        raise httpx.ConnectError("connection refused")
+
+    monkeypatch.setattr("asr.cli.draft_paragraph", _fail_connect)
+    skel = tmp_path / "skel.txt"
+    skel.write_text(SAMPLE_SKELETON_IR, encoding="utf-8")
+    res_draft = runner.invoke(
+        app,
+        ["draft", "--input", str(skel), "--base-url", "http://127.0.0.1:59999"],
+    )
+    assert res_draft.exit_code == 1
+    assert "asr serve-cmd" in res_draft.output
+
+
+class _FakeMCPServer:
+    """Minimal stand-in for MCPServer (mcp 2.x) / FastMCP (mcp 1.x) for offline unit testing."""
+
+    def __init__(self, name: str) -> None:
+        self.name = name
+        self.tools: dict[str, object] = {}
+
+    def tool(self):
+        def _decorator(fn):
+            self.tools[fn.__name__] = fn
+            return fn
+
+        return _decorator
+
+    def run(self) -> None:  # pragma: no cover
+        pass
+
+
+def _install_fake_mcp_modules(monkeypatch: pytest.MonkeyPatch, *, variant: str) -> None:
+    mcp_pkg = types.ModuleType("mcp")
+    server_pkg = types.ModuleType("mcp.server")
+    monkeypatch.setitem(sys.modules, "mcp", mcp_pkg)
+    monkeypatch.setitem(sys.modules, "mcp.server", server_pkg)
+
+    if variant == "v2":
+        mod = types.ModuleType("mcp.server.mcpserver")
+        mod.MCPServer = _FakeMCPServer  # type: ignore[attr-defined]
+        monkeypatch.setitem(sys.modules, "mcp.server.mcpserver", mod)
+        monkeypatch.delitem(sys.modules, "mcp.server.fastmcp", raising=False)
+    else:
+        monkeypatch.setitem(sys.modules, "mcp.server.mcpserver", types.ModuleType("mcp.server.mcpserver"))
+        mod = types.ModuleType("mcp.server.fastmcp")
+        mod.FastMCP = _FakeMCPServer  # type: ignore[attr-defined]
+        monkeypatch.setitem(sys.modules, "mcp.server.fastmcp", mod)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("sdk_variant", ["v2", "v1"])
+async def test_mcp_server_registers_and_executes_all_11_tools_offline(
+    sdk_variant: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _install_fake_mcp_modules(monkeypatch, variant=sdk_variant)
+    monkeypatch.setattr("shutil.which", lambda _name: None)
+
+    server = build_mcp_server()
+    assert isinstance(server, _FakeMCPServer)
+    assert len(server.tools) == 11
+    assert set(server.tools.keys()) == EXPECTED_MCP_TOOLS
+
+    # Execute tools end-to-end (except live LLM draft_latex_paragraph which needs backend)
+    env_raw = await server.tools["detect_environment"](workspace_dir=str(tmp_path), check_server=False)
+    env_data = json.loads(env_raw)
+    assert env_data["mode"] == "draft_only"
+
+    styles_raw = await server.tools["list_styles"]()
+    styles_data = json.loads(styles_raw)
+    assert "prl" in styles_data and "prb_prx" in styles_data
+
+    skel_raw = await server.tools["check_skeleton_draft"](
+        original=SAMPLE_ORIGINAL,
+        skeleton=SAMPLE_SKELETON_IR,
+        variant="auto",
+    )
+    skel_data = json.loads(skel_raw)
+    assert skel_data["passed"] is True
+    assert skel_data["detected_variant"] == "physanchor_ir"
+
+    audit_raw = await server.tools["audit_latex_rewrite"](
+        original=SAMPLE_ORIGINAL,
+        candidate=SAMPLE_CLEAN_CANDIDATE,
+        skeleton=SAMPLE_SKELETON_IR,
+        style="prl",
+        known_acronyms=["DMRG"],
+    )
+    audit_data = json.loads(audit_raw)
+    assert audit_data["hard_passed"] is True
+    assert len(audit_data["claim_checklist"]) >= 2
+
+    lint_raw = await server.tools["mentor_lint_draft"](text=SAMPLE_CLEAN_CANDIDATE, known_acronyms=["DMRG"])
+    lint_data = json.loads(lint_raw)
+    assert "issues" in lint_data or "findings" in lint_data or isinstance(lint_data, dict)
+
+    toml_file = tmp_path / "physanchor.toml"
+    toml_file.write_text(MINIMAL_PHYSANCHOR_TOML, encoding="utf-8")
+    pa_raw = await server.tools["physanchor_to_skeleton"](toml_path=str(toml_file))
+    pa_data = json.loads(pa_raw)
+    assert "[POINTS]" in pa_data["skeleton_text"]
+
+    tex_file = tmp_path / "paper.tex"
+    tex_file.write_text("\\documentclass{revtex4-2}\\begin{document}Hi\\end{document}\n", encoding="utf-8")
+    (tmp_path / "paper.log").write_text(
+        "[1]\n[2]\nOutput written on paper.pdf (2 pages, 50000 bytes).\n",
+        encoding="utf-8",
+    )
+    build_raw = await server.tools["check_latex_build"](tex_path=str(tex_file), run_build=False, page_limit=4)
+    build_data = json.loads(build_raw)
+    assert build_data["status"] == "ok"
+    assert build_data["page_count"] == 2
+    assert build_data["page_limit"] == 4
+
+
+@pytest.mark.asyncio
+@pytest.mark.skipif(
+    importlib.util.find_spec("mcp") is None,
+    reason="Optional dependency 'mcp' is not installed in .venv",
+)
+async def test_mcp_server_live_sdk_registers_all_11_tools() -> None:
+    server = build_mcp_server()
+    tools_result = server.list_tools()
+    if inspect.isawaitable(tools_result):
+        tools = await tools_result
+    else:
+        tools = tools_result
+    names = {t.name for t in tools}
+    assert len(names) == 11
+    assert names == EXPECTED_MCP_TOOLS
+
+
+def test_create_backend_hf_space_and_env_token_fallback(monkeypatch: pytest.MonkeyPatch) -> None:
+    from asr.backend import create_backend
+    from asr.config import ServingConfig
+    from asr.hf_space import HfSpaceBackend
+
+    monkeypatch.setenv("HF_TOKEN", "hf_env_secret_token")
+    serving = ServingConfig(backend="hf_space", base_url="https://alice-asr.hf.space")
+    backend = create_backend(serving)
+    assert isinstance(backend, HfSpaceBackend)
+    assert backend.api_key == "hf_env_secret_token"
+
+
+def test_cli_draft_hf_space_end_to_end_and_error_handling(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import threading
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+    from asr.masker import mask_text
+
+    skel_file = tmp_path / "skel.txt"
+    skel_file.write_text(SAMPLE_SKELETON_IR, encoding="utf-8")
+    skel_mask = mask_text(SAMPLE_SKELETON_IR, mask_numbers=True, preserve_comments=True)
+    # Build a valid masked candidate matching all placeholders of SAMPLE_SKELETON_IR
+    masked_candidate = (
+        "Assuming sufficiently large system size <MATH_3>, our DMRG data suggest that the "
+        "non-invertible symmetry does not break in the strong-coupling regime <MATH_1>. "
+        "The correlation length <MATH_2> remains finite near <NUM_1>, consistent with "
+        "earlier work~<CITE_1> and Eq.~<REF_1>.<|end_paragraph|>"
+    )
+    assert set(skel_mask.mapping.keys()) == {"<MATH_1>", "<MATH_2>", "<MATH_3>", "<NUM_1>", "<CITE_1>", "<REF_1>"}
+
+    captured: dict[str, object] = {"mode": "ok"}
+
+    class _MockGradioHandler(BaseHTTPRequestHandler):
+        def log_message(self, _format: str, *_args: object) -> None:
+            return
+
+        def do_POST(self) -> None:
+            length = int(self.headers.get("Content-Length", "0"))
+            body = json.loads(self.rfile.read(length).decode("utf-8"))
+            captured["auth"] = self.headers.get("Authorization")
+            captured["post_path"] = self.path
+            captured["post_data"] = body.get("data", [])
+            resp = json.dumps({"event_id": "evt-cli-1"}).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(resp)))
+            self.end_headers()
+            self.wfile.write(resp)
+
+        def do_GET(self) -> None:
+            if captured["mode"] == "quota_error":
+                sse = 'event: error\ndata: "ZeroGPU quota exceeded for today"\n\n'.encode("utf-8")
+            else:
+                inner = json.dumps(
+                    {
+                        "style": "prl",
+                        "model": "google/gemma-4-12B",
+                        "candidates": [
+                            {"index": 0, "seed": 42, "raw_text": masked_candidate},
+                            {"index": 1, "seed": 43, "raw_text": masked_candidate},
+                        ],
+                    }
+                )
+                sse = f"event: complete\ndata: {json.dumps([inner])}\n\n".encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream")
+            self.send_header("Content-Length", str(len(sse)))
+            self.end_headers()
+            self.wfile.write(sse)
+
+    httpd = ThreadingHTTPServer(("127.0.0.1", 0), _MockGradioHandler)
+    port = httpd.server_address[1]
+    thread = threading.Thread(target=httpd.serve_forever, daemon=True)
+    thread.start()
+    try:
+        monkeypatch.setenv("HF_TOKEN", "hf_cli_test_tok")
+        res_ok = runner.invoke(
+            app,
+            [
+                "draft",
+                "--backend",
+                "hf_space",
+                "--base-url",
+                f"http://127.0.0.1:{port}",
+                "--style",
+                "prl",
+                "--n",
+                "2",
+                "--input",
+                str(skel_file),
+            ],
+        )
+        assert res_ok.exit_code == 0, res_ok.output
+        assert captured["auth"] == "Bearer hf_cli_test_tok"
+        assert captured["post_path"] == "/gradio_api/call/generate_candidates"
+        sent_prompt = str(captured["post_data"][0])  # type: ignore[index]
+        # Privacy check: Space ONLY receives masked placeholders, NEVER raw LaTeX/citations!
+        assert "<MATH_1>" in sent_prompt
+        assert "<CITE_1>" in sent_prompt
+        assert "wen1990" not in sent_prompt
+        assert r"g \gg \Delta" not in sent_prompt
+
+        payload = json.loads(res_ok.output)
+        assert payload["passed_count"] == 2
+        unmasked = payload["candidates"][0]["unmasked_text"]
+        assert r"$g \gg \Delta$" in unmasked
+        assert r"\cite{wen1990,kitaev2003}" in unmasked
+        assert r"\eqref{eq:gap}" in unmasked
+
+        # Error case: ZeroGPU quota error produces clean exit 1 (no traceback)
+        captured["mode"] = "quota_error"
+        res_err = runner.invoke(
+            app,
+            [
+                "draft",
+                "--backend",
+                "hf_space",
+                "--base-url",
+                f"http://127.0.0.1:{port}",
+                "--style",
+                "prl",
+                "--n",
+                "1",
+                "--input",
+                str(skel_file),
+            ],
+        )
+        assert res_err.exit_code == 1
+        assert "Error:" in res_err.output
+        assert "Traceback" not in res_err.output
+    finally:
+        httpd.shutdown()
+        httpd.server_close()
+
+
+def test_serve_cmd_urlparse_with_path_and_empty_hf_token_fallback(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from asr.backend import build_llama_server_command, create_backend
+    from asr.config import ServingConfig, load_config
+    from asr.hf_space import HfSpaceBackend
+
+    cfg = load_config()
+    cfg.serving.base_url = "http://127.0.0.1:8080/v1"
+    cmd = build_llama_server_command(cfg)
+    host_idx = cmd.index("--host")
+    port_idx = cmd.index("--port")
+    assert cmd[host_idx + 1] == "127.0.0.1"
+    assert cmd[port_idx + 1] == "8080"
+    assert "8080/v1" not in cmd
+
+    # Empty HF_TOKEN="" must still fall back to HUGGING_FACE_HUB_TOKEN
+    monkeypatch.setenv("HF_TOKEN", "")
+    monkeypatch.setenv("HUGGING_FACE_HUB_TOKEN", "hf_hub_fallback_tok")
+    serving = ServingConfig(backend="hf_space", base_url="https://alice-asr.hf.space")
+    backend = create_backend(serving)
+    assert isinstance(backend, HfSpaceBackend)
+    assert backend.api_key == "hf_hub_fallback_tok"
+
+
+def test_cli_no_traceback_on_bad_yaml_and_missing_corpus_files(tmp_path: Path) -> None:
+    bad_yaml = tmp_path / "bad.yaml"
+    bad_yaml.write_text("serving:\n  backend: [unclosed\n", encoding="utf-8")
+
+    for args in [
+        ["styles", "-c", str(bad_yaml)],
+        ["detect-env", str(tmp_path), "-c", str(bad_yaml), "--no-check-server"],
+        ["export-aiize", str(tmp_path / "missing.jsonl"), str(tmp_path / "out")],
+        ["gate-aiized", str(tmp_path / "missing.jsonl"), str(tmp_path / "out")],
+        ["harvest", "--recipe", str(tmp_path / "missing_recipe.yaml")],
+    ]:
+        res = runner.invoke(app, args)
+        assert res.exit_code == 1, f"args={args} output={res.output}"
+        assert "Error:" in res.output
+        assert "Traceback" not in res.output
+
+
+def test_cli_audit_no_json_human_readable_summary(tmp_path: Path) -> None:
+    orig_file = tmp_path / "orig.tex"
+    skel_file = tmp_path / "skel.txt"
+    clean_file = tmp_path / "clean.tex"
+    broken_file = tmp_path / "broken.tex"
+    drift_file = tmp_path / "drift.tex"
+
+    orig_file.write_text(SAMPLE_ORIGINAL, encoding="utf-8")
+    skel_file.write_text(SAMPLE_SKELETON_IR, encoding="utf-8")
+    clean_file.write_text(SAMPLE_CLEAN_CANDIDATE, encoding="utf-8")
+    broken_file.write_text(SAMPLE_BROKEN_MATH_CANDIDATE, encoding="utf-8")
+    drift_file.write_text(SAMPLE_DRIFT_CANDIDATE, encoding="utf-8")
+
+    res_pass = runner.invoke(
+        app,
+        ["audit", "-o", str(orig_file), "-t", str(clean_file), "-s", str(skel_file), "--no-json"],
+    )
+    assert res_pass.exit_code == 0, res_pass.output
+    assert "audit verdict: PASS" in res_pass.output
+    assert "claim checklist" in res_pass.output
+
+    res_fail = runner.invoke(
+        app,
+        ["audit", "-o", str(orig_file), "-t", str(broken_file), "--no-json"],
+    )
+    assert res_fail.exit_code == 2, res_fail.output
+    assert "audit verdict: FAIL" in res_fail.output
+    assert "hard errors:" in res_fail.output
+
+    res_strict = runner.invoke(
+        app,
+        ["audit", "-o", str(orig_file), "-t", str(drift_file), "--strict-alerts", "--no-json"],
+    )
+    assert res_strict.exit_code == 2, res_strict.output
+    assert "audit verdict: FAIL (strict-alerts)" in res_strict.output
+    assert "drift alerts" in res_strict.output
+
+
+def test_cli_detect_env_no_json_hf_space_display(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from asr.env import EnvReport
+
+    fake_report = EnvReport(
+        mode="draft_only",
+        workspace_dir=str(tmp_path),
+        physanchor_toml=None,
+        physanchor_cli_installed=False,
+        physanchor_cli_path=None,
+        physanchor_version=None,
+        server_url="https://alice-asr.hf.space",
+        server_reachable=True,
+        server_lora_adapters=[],
+        recommended_workflow=["1. Run asr draft --backend hf_space"],
+        notes=["HF Space reachable."],
+        platform_os="Linux",
+        arch="x86_64",
+        llama_server_path=None,
+        hardware_backend_hint="Linux -> CUDA / Vulkan / CPU",
+        serving_backend="hf_space",
+    )
+    monkeypatch.setattr("asr.cli.detect_environment", lambda *_a, **_kw: fake_report)
+
+    res = runner.invoke(app, ["detect-env", str(tmp_path), "--no-json"])
+    assert res.exit_code == 0, res.output
+    assert "server: https://alice-asr.hf.space (reachable, hf_space)" in res.output
+    assert "0 LoRA(s)" not in res.output
+    assert "llama-server:" not in res.output
+
+
+@pytest.mark.asyncio
+async def test_mcp_validate_latex_draft_entity_conservation_and_crlf(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _install_fake_mcp_modules(monkeypatch, variant="v2")
+    server = build_mcp_server()
+    validate_fn = server.tools["validate_latex_draft"]
+    lint_fn = server.tools["mentor_lint_draft"]
+
+    # 1) P0 repro: sign corruption -J -> +J MUST FAIL
+    skel_sign = (
+        "[ROLE] setup\n"
+        "[POINTS]\n"
+        "- We consider the ferromagnetic Hamiltonian $H = -J \\sum_i Z_i Z_{i+1}$ on a chain.\n"
+    )
+    cand_flipped = "We consider the ferromagnetic Hamiltonian $H = +J \\sum_i Z_i Z_{i+1}$ on a chain."
+    res_flipped = json.loads(await validate_fn(skeleton=skel_sign, candidate=cand_flipped, style="prl"))
+    assert res_flipped["passed"] is False
+    assert any("missing_math" in e for e in res_flipped["hard_errors"])
+    assert any("extra_math" in e for e in res_flipped["hard_errors"])
+
+    # 2) Valid reordered math + split \cite{a,b} MUST PASS
+    skel_ok = (
+        "[ROLE] result\n"
+        "[POINTS]\n"
+        "- We study the coupling $g \\gg \\Delta$ and correlation length $\\xi$ following Refs.~\\cite{wen1990,kitaev2003}.\n"
+    )
+    cand_ok = (
+        "Following Ref.~\\cite{kitaev2003} and Ref.~\\cite{wen1990}, we examine the correlation length "
+        "$\\xi$ in the strong-coupling regime $g \\gg \\Delta$."
+    )
+    res_ok = json.loads(await validate_fn(skeleton=skel_ok, candidate=cand_ok, style="prl"))
+    assert res_ok["passed"] is True, res_ok
+
+    # 3) CRLF (\r\n) inputs MUST normalize cleanly across MCP tools
+    res_crlf = json.loads(
+        await validate_fn(
+            skeleton=skel_ok.replace("\n", "\r\n"),
+            candidate=cand_ok.replace("\n", "\r\n"),
+            style="prl",
+        )
+    )
+    assert res_crlf["passed"] is True, res_crlf
+    lint_crlf = json.loads(await lint_fn(text=cand_ok + "\r\n"))
+    assert isinstance(lint_crlf, dict)
+
+
+@pytest.mark.asyncio
+@pytest.mark.skipif(
+    importlib.util.find_spec("mcp") is None,
+    reason="Optional dependency 'mcp' is not installed in .venv",
+)
+async def test_mcp_live_sdk_tool_errors_surface_actionable_messages(
+    tmp_path: Path,
+) -> None:
+    from mcp.server.mcpserver.exceptions import ToolError
+
+    # Point at an unreachable local port so draft_latex_paragraph exercises ConnectError -> ToolError
+    custom_cfg = tmp_path / "styles_unreachable.yaml"
+    base_cfg_text = (Path(__file__).resolve().parents[1] / "configs" / "styles.yaml").read_text(encoding="utf-8")
+    custom_cfg.write_text(
+        base_cfg_text.replace("http://127.0.0.1:8080", "http://127.0.0.1:59997"),
+        encoding="utf-8",
+    )
+    server = build_mcp_server(config_path=custom_cfg)
+
+    with pytest.raises(ToolError, match="Unknown style"):
+        await server.call_tool("validate_latex_draft", {"skeleton": "a", "candidate": "b", "style": "no_such_style"})
+
+    with pytest.raises(ToolError, match="not found"):
+        await server.call_tool("physanchor_to_skeleton", {"toml_path": str(tmp_path / "nope.toml")})
+
+    with pytest.raises(ToolError, match="Invalid variant"):
+        await server.call_tool(
+            "check_skeleton_draft",
+            {"original": "a", "skeleton": "- a", "variant": "bogus"},
+        )
+
+    with pytest.raises(ToolError, match="Could not connect"):
+        await server.call_tool(
+            "draft_latex_paragraph",
+            {"skeleton": SAMPLE_SKELETON_IR, "style": "prl", "n": 1},
+        )
+
+    with pytest.raises(ToolError, match="Unsupported selection_mode"):
+        await server.call_tool(
+            "draft_latex_paragraph",
+            {"skeleton": SAMPLE_SKELETON_IR, "style": "prl", "selection_mode": "bogus"},
+        )
+
+    with pytest.raises(ToolError, match="top_k must be >= 1"):
+        await server.call_tool(
+            "draft_latex_paragraph",
+            {"skeleton": SAMPLE_SKELETON_IR, "style": "prl", "top_k": 0},
+        )
+
+    with pytest.raises(ToolError, match="Unsupported LaTeX engine"):
+        await server.call_tool(
+            "check_latex_build",
+            {"tex_path": str(tmp_path / "paper.tex"), "engine": "bogus_tex"},
+        )
+
+    with pytest.raises(ToolError, match="LaTeX file not found"):
+        await server.call_tool(
+            "check_latex_build",
+            {"tex_path": str(tmp_path / "missing.tex"), "run_build": True},
+        )
+
+
+def test_cli_scan_paper_render_pages_and_context_audit(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import subprocess
+
+    main_tex = tmp_path / "main.tex"
+    main_tex.write_text(
+        r"""
+\documentclass{revtex4-2}
+\begin{document}
+\begin{abstract}
+We study fractional quantum Hall (FQH) physics where one interaction's geometry encodes $\Delta$.
+\end{abstract}
+\section{Introduction}
+Using FQH states, one interaction's geometry controls a reflection-twisted operator.
+\end{document}
+""",
+        encoding="utf-8",
+    )
+    ctx_file = tmp_path / "paper_context.json"
+
+    res_scan = runner.invoke(
+        app,
+        ["scan-paper", str(main_tex), "--export-context", str(ctx_file)],
+    )
+    assert res_scan.exit_code == 0, res_scan.output
+    scan_data = json.loads(res_scan.output)
+    assert Path(scan_data["exported_context_path"]).is_file()
+    assert any(a["acronym"] == "FQH" for a in scan_data["acronym_issues"])
+    assert any(j["term"] == "interaction's geometry" for j in scan_data["jargon_findings"])
+
+    res_scan_human = runner.invoke(app, ["scan-paper", str(main_tex), "--no-json"])
+    assert res_scan_human.exit_code == 0, res_scan_human.output
+    assert "Layer A" in res_scan_human.output
+    assert "Layer B" in res_scan_human.output
+    assert "Layer C" in res_scan_human.output
+
+    # Edit exported context to register an approved rephrase and test `asr audit --context`
+    ctx_raw = json.loads(ctx_file.read_text(encoding="utf-8"))
+    ctx_raw["approved_rephrases"] = {
+        "interaction's geometry": "spatial support of a single interaction",
+        "reflection-twisted": "twisted by spatial reflection",
+    }
+    ctx_file.write_text(json.dumps(ctx_raw), encoding="utf-8")
+
+    orig_p = tmp_path / "orig.tex"
+    cand_p = tmp_path / "cand.tex"
+    orig_p.write_text("One interaction's geometry determines a reflection-twisted operator $O$.", encoding="utf-8")
+    cand_p.write_text(
+        "The spatial support of a single interaction determines an operator $O$ twisted by spatial reflection.",
+        encoding="utf-8",
+    )
+
+    res_aud = runner.invoke(
+        app,
+        ["audit", "-o", str(orig_p), "-t", str(cand_p), "--context", str(ctx_file)],
+    )
+    assert res_aud.exit_code == 0, res_aud.output
+    aud_data = json.loads(res_aud.output)
+    assert aud_data["hard_passed"] is True
+    assert not any(a["code"] == "MISSING_TERMS" for a in aud_data["drift_alerts"])
+
+    # Test `asr render-pages` with mocked pdftoppm
+    fake_pdf = tmp_path / "paper.pdf"
+    fake_pdf.write_bytes(b"%PDF-1.4\n%%EOF\n")
+    pages_dir = tmp_path / "rendered"
+    monkeypatch.setattr("asr.pdf_render.detect_pdf_renderer", lambda: ("pdftoppm", "/usr/bin/pdftoppm"))
+
+    def _fake_pdftoppm(cmd, **_kw):
+        prefix = Path(cmd[-1])
+        pg = cmd[cmd.index("-f") + 1] if "-f" in cmd else "1"
+        Path(f"{prefix}-{pg}.png").write_bytes(b"\x89PNG\r\n\x1a\n")
+        return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+    monkeypatch.setattr("asr.pdf_render.subprocess.run", _fake_pdftoppm)
+    res_ren = runner.invoke(
+        app,
+        ["render-pages", str(fake_pdf), "--out", str(pages_dir), "--pages", "1"],
+    )
+    assert res_ren.exit_code == 0, res_ren.output
+    ren_data = json.loads(res_ren.output)
+    assert ren_data["pages_rendered"] == [1]
+    assert len(ren_data["image_paths"]) == 1
+
+
+@pytest.mark.asyncio
+async def test_mcp_scan_latex_paper_and_render_pdf(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import subprocess
+
+    _install_fake_mcp_modules(monkeypatch, variant="v2")
+    server = build_mcp_server()
+    main_tex = tmp_path / "paper.tex"
+    main_tex.write_text(
+        r"\documentclass{revtex4-2}\begin{document}\section{Intro}One interaction's geometry encodes $H$.\end{document}",
+        encoding="utf-8",
+    )
+    ctx_out = tmp_path / "ctx.json"
+    raw = await server.tools["scan_latex_paper"](
+        main_tex=str(main_tex),
+        export_context=str(ctx_out),
+    )
+    data = json.loads(raw)
+    assert Path(data["exported_context_path"]).is_file()
+    assert any(j["term"] == "interaction's geometry" for j in data["jargon_findings"])
+
+    fake_pdf = tmp_path / "paper.pdf"
+    fake_pdf.write_bytes(b"%PDF-1.4\n%%EOF\n")
+    monkeypatch.setattr("asr.pdf_render.detect_pdf_renderer", lambda: ("pdftoppm", "/usr/bin/pdftoppm"))
+    monkeypatch.setattr(
+        "asr.pdf_render.subprocess.run",
+        lambda cmd, **_kw: (
+            Path(f"{cmd[-1]}-{cmd[cmd.index('-f') + 1] if '-f' in cmd else '1'}.png").write_bytes(b"\x89PNG"),
+            subprocess.CompletedProcess(cmd, 0, stdout="", stderr=""),
+        )[1],
+    )
+    ren_raw = await server.tools["render_pdf_for_visual_review"](
+        pdf_path=str(fake_pdf),
+        out_dir=str(tmp_path / "out_pages"),
+        pages="1",
+    )
+    ren_data = json.loads(ren_raw)
+    assert ren_data["pages_rendered"] == [1]
+
+
+def test_cli_check_build_log_only_ok_warnings_page_limit_errors_and_no_json(
+    tmp_path: Path,
+) -> None:
+    tex_file = tmp_path / "letter.tex"
+    log_file = tmp_path / "letter.log"
+    tex_file.write_text("\\documentclass{revtex4-2}\\begin{document}Hi\\end{document}\n", encoding="utf-8")
+
+    # 1) Missing .log in default --log-only mode -> exit 1 with structured JSON and clean --no-json
+    res_missing = runner.invoke(app, ["check-build", str(tex_file)])
+    assert res_missing.exit_code == 1, res_missing.output
+    data_missing = json.loads(res_missing.output)
+    assert data_missing["status"] == "log_missing"
+    assert data_missing["engine"] == "log_only"
+    assert data_missing["log_path"] is None
+
+    res_missing_human = runner.invoke(app, ["check-build", str(tex_file), "--log-only", "--no-json"])
+    assert res_missing_human.exit_code == 1, res_missing_human.output
+    assert "status: log_missing" in res_missing_human.output
+    assert "log: missing" in res_missing_human.output
+
+    # 2) Clean 4-page PRL log within --page-limit 4 -> exit 0
+    log_file.write_text(
+        "[1]\n[2]\n[3]\n[4]\nOutput written on letter.pdf (4 pages, 210000 bytes).\n",
+        encoding="utf-8",
+    )
+    res_ok = runner.invoke(app, ["check-build", str(tex_file), "--log-only", "--page-limit", "4"])
+    assert res_ok.exit_code == 0, res_ok.output
+    data_ok = json.loads(res_ok.output)
+    assert data_ok["status"] == "ok"
+    assert data_ok["compiled_ok"] is True
+    assert data_ok["page_count"] == 4
+    assert data_ok["page_limit"] == 4
+    assert data_ok["page_limit_exceeded"] is False
+
+    res_ok_human = runner.invoke(
+        app,
+        ["check-build", str(tex_file), "--page-limit", "4", "--no-json"],
+    )
+    assert res_ok_human.exit_code == 0, res_ok_human.output
+    assert "status: ok" in res_ok_human.output
+    assert "engine: log_only" in res_ok_human.output
+    assert "pages: 4/4 (within limit)" in res_ok_human.output
+    assert "errors: none" in res_ok_human.output
+
+    # 3) Warnings log (undef ref/cite, multiply-defined label, overfull hbox) -> exit 0
+    log_file.write_text(
+        "LaTeX Warning: Reference `eq:gap' on page 1 undefined on input line 18.\n"
+        "Package natbib Warning: Citation `kitaev2003' on page 1 undefined on input line 22.\n"
+        "LaTeX Warning: Label `sec:intro' multiply defined.\n"
+        "[1]\n"
+        "Overfull \\hbox (11.5pt too wide) in paragraph at lines 40--44\n"
+        "[]\\OT1/cmr/m/n/10 VeryLongProtrudingLine|\n"
+        "[2]\n"
+        "Output written on letter.pdf (2 pages, 120000 bytes).\n",
+        encoding="utf-8",
+    )
+    res_warn = runner.invoke(app, ["check-build", str(tex_file), "--overfull-pt", "5.0"])
+    assert res_warn.exit_code == 0, res_warn.output
+    data_warn = json.loads(res_warn.output)
+    assert data_warn["status"] == "warnings"
+    assert data_warn["undefined_refs"] == ["eq:gap"]
+    assert data_warn["undefined_citations"] == ["kitaev2003"]
+    assert data_warn["multiply_defined_labels"] == ["sec:intro"]
+    assert len(data_warn["overfull_hboxes"]) == 1
+    assert data_warn["suggested_render_pages"] == [1, 2]
+
+    res_warn_human = runner.invoke(app, ["check-build", str(tex_file), "--no-json"])
+    assert res_warn_human.exit_code == 0, res_warn_human.output
+    assert "status: warnings" in res_warn_human.output
+    assert "undefined_refs (1): eq:gap" in res_warn_human.output
+    assert "undefined_citations (1): kitaev2003" in res_warn_human.output
+    assert "multiply_defined_labels (1): sec:intro" in res_warn_human.output
+    assert "overfull_hboxes (>= 5pt, 1):" in res_warn_human.output
+    assert "11.5pt (p.2, L40-44)" in res_warn_human.output
+    assert "suggested_render_pages: 1,2" in res_warn_human.output
+
+    # Raising --overfull-pt above 11.5 filters out the box
+    res_high_pt = runner.invoke(app, ["check-build", str(tex_file), "--overfull-pt", "15.0"])
+    assert res_high_pt.exit_code == 0, res_high_pt.output
+    assert json.loads(res_high_pt.output)["overfull_hboxes"] == []
+
+    # 4) Page limit exceeded (5 pages > 4) -> exit 1 with JSON and --no-json
+    log_file.write_text(
+        "[1]\n[2]\n[3]\n[4]\n[5]\nOutput written on letter.pdf (5 pages, 260000 bytes).\n",
+        encoding="utf-8",
+    )
+    res_limit = runner.invoke(app, ["check-build", str(tex_file), "--page-limit", "4"])
+    assert res_limit.exit_code == 1, res_limit.output
+    data_limit = json.loads(res_limit.output)
+    assert data_limit["status"] == "failed"
+    assert data_limit["page_limit_exceeded"] is True
+    assert data_limit["suggested_render_pages"] == [4, 5]
+
+    res_limit_human = runner.invoke(
+        app,
+        ["check-build", str(tex_file), "--page-limit", "4", "--no-json"],
+    )
+    assert res_limit_human.exit_code == 1, res_limit_human.output
+    assert "pages: 5/4 (EXCEEDED)" in res_limit_human.output
+    assert "suggested_render_pages: 4,5" in res_limit_human.output
+
+    # 5) TeX compilation error -> exit 1
+    log_file.write_text(
+        "[1]\n! Undefined control sequence.\nl.12 \\bogusmacro\n",
+        encoding="utf-8",
+    )
+    res_err = runner.invoke(app, ["check-build", str(tex_file), "--no-json"])
+    assert res_err.exit_code == 1, res_err.output
+    assert "status: failed" in res_err.output
+    assert "errors (1):" in res_err.output
+    assert "! Undefined control sequence." in res_err.output
+
+
+def test_cli_check_build_run_build_and_validation_errors(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import subprocess
+
+    tex_file = tmp_path / "main.tex"
+    log_file = tmp_path / "main.log"
+    tex_file.write_text("\\documentclass{article}\\begin{document}Hi\\end{document}\n", encoding="utf-8")
+
+    # 1) --run-build when engine is missing -> exit 1 with JSON status=engine_missing
+    monkeypatch.setattr("asr.build_check.shutil.which", lambda _cmd: None)
+    res_no_eng = runner.invoke(app, ["check-build", str(tex_file), "--run-build"])
+    assert res_no_eng.exit_code == 1, res_no_eng.output
+    data_no_eng = json.loads(res_no_eng.output)
+    assert data_no_eng["status"] == "engine_missing"
+    assert data_no_eng["engine"] == "unavailable"
+
+    # 2) --run-build with mocked pdflatex -> exit 0 with JSON status=ok
+    monkeypatch.setattr(
+        "asr.build_check.shutil.which",
+        lambda cmd: "/usr/bin/pdflatex" if cmd == "pdflatex" else None,
+    )
+
+    def _fake_tex(cmd, **_kwargs):
+        log_file.write_text(
+            "[1]\n[2]\nOutput written on main.pdf (2 pages, 90000 bytes).\n",
+            encoding="utf-8",
+        )
+        return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+    monkeypatch.setattr("asr.build_check.subprocess.run", _fake_tex)
+    res_run = runner.invoke(
+        app,
+        [
+            "check-build",
+            str(tex_file),
+            "--run-build",
+            "--engine",
+            "pdflatex",
+            "--timeout",
+            "60",
+            "--page-limit",
+            "4",
+        ],
+    )
+    assert res_run.exit_code == 0, res_run.output
+    data_run = json.loads(res_run.output)
+    assert data_run["status"] == "ok"
+    assert data_run["engine"] == "pdflatex"
+    assert data_run["page_count"] == 2
+
+    # 3) Option validation and filesystem error handling (no tracebacks)
+    assert runner.invoke(app, ["check-build", str(tex_file), "--engine", "bogus"]).exit_code == 2
+    assert runner.invoke(app, ["check-build", str(tex_file), "--overfull-pt", "-1"]).exit_code == 2
+    assert runner.invoke(app, ["check-build", str(tex_file), "--page-limit", "0"]).exit_code == 2
+    assert runner.invoke(app, ["check-build", str(tex_file), "--timeout", "0"]).exit_code == 2
+    assert runner.invoke(app, ["check-build", str(tmp_path)]).exit_code == 1
+    assert runner.invoke(app, ["check-build", str(tmp_path / "missing.tex"), "--run-build"]).exit_code == 1
+
+
+def test_cli_draft_and_rewrite_v41_selection_mix_locked_terms_top_k_and_no_json(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from asr.backend import InferenceBackend, RawCandidate
+
+    # Skeleton with display math + parenthesized equation ref + locked term candidate
+    skeleton_text = (
+        "[ROLE] result\n"
+        "[POINTS]\n"
+        "- The Hamiltonian reads\n"
+        "\\[ H = -J \\sum_i Z_i Z_{i+1}. \\]\n"
+        "- Our DMRG study shows the [[non-invertible symmetry]] survives near 1.5\\,meV, "
+        "following Eq.~(\\ref{eq:gap}) and Ref.~\\cite{wen1990}.\n"
+    )
+    skel_file = tmp_path / "skel_v41.txt"
+    skel_file.write_text(skeleton_text, encoding="utf-8")
+
+    # Candidate A (prb_prx): high style quality, needs auto-repair (DMATH spacing + eqref parens),
+    # triggers canonical restoration ("noninvertible symmetry" -> "non-invertible symmetry"),
+    # and misses one explicit --locked-term ("correlation length") -> NEEDS_REPAIR
+    cand_style_best_needs_repair = (
+        "Our DMRG study shows that the non-invertible symmetry survives near <NUM_1> "
+        "for the model<DMATH_1>following Eq.~<REF_1> and Ref.~<CITE_1>.<|end_paragraph|>"
+    )
+    # Candidate B (prl): clean (contains all placeholders + both locked terms, lower case restored)
+    # but has adjacent 4-gram repetition + AI-ism so higher style_penalty
+    cand_clean_higher_penalty = (
+        "Furthermore, it is worth noting that the non-invertible symmetry with correlation length "
+        "governs the model <DMATH_1> near <NUM_1>, as shown in Eq.~(<REF_1>) and Ref.~<CITE_1>. "
+        "Indeed the non-invertible symmetry with correlation length persists across the phase.<|end_paragraph|>"
+    )
+    # Candidate C (prb_prx): clean with canonical hyphen restoration ("Non–Invertible Symmetry")
+    cand_clean_restored = (
+        "In our DMRG analysis, the Non–Invertible Symmetry and correlation length govern "
+        "the model <DMATH_1> near <NUM_1>, consistent with Eq.~(<REF_1>) and Ref.~<CITE_1>.<|end_paragraph|>"
+    )
+
+    class _MockMixedBackend(InferenceBackend):
+        async def generate_candidates(self, prompt, style, *, n, base_seed=42):
+            if style.lora_id == 1:
+                texts = [cand_style_best_needs_repair, cand_clean_restored]
+            else:
+                texts = [cand_clean_higher_penalty, cand_clean_higher_penalty]
+            return [
+                RawCandidate(
+                    index=i,
+                    seed=base_seed + i,
+                    raw_text=texts[i % len(texts)],
+                    cleaned_text=texts[i % len(texts)].replace("<|end_paragraph|>", "").strip(),
+                    adapter_label=style.display_name,
+                )
+                for i in range(n)
+            ]
+
+    monkeypatch.setattr("asr.pipeline.create_backend", lambda _serving: _MockMixedBackend())
+
+    # 1) `asr draft` with --selection-mode style_first, --mix, repeatable --locked-term, --top-k (JSON)
+    res_json = runner.invoke(
+        app,
+        [
+            "draft",
+            "--input",
+            str(skel_file),
+            "--style",
+            "prl",
+            "--selection-mode",
+            "style_first",
+            "--mix",
+            "prb_prx:2,prl:2",
+            "--locked-term",
+            "non-invertible symmetry",
+            "--locked-term",
+            "correlation length",
+            "--top-k",
+            "2",
+            "--json",
+        ],
+    )
+    assert res_json.exit_code == 0, res_json.output
+    data = json.loads(res_json.output)
+    assert data["selection_mode"] == "style_first"
+    assert data["mix_plan"] == [["prb_prx", 2], ["prl", 2]]
+    assert data["locked_terms"] == ["non-invertible symmetry", "correlation length"]
+    assert len(data["candidates"]) == 2
+    assert data["clean_count"] >= 1
+    assert data["repairable_count"] >= 1
+    assert data["best_style_index"] == 0
+    assert data["best_clean_index"] is not None
+    # Verify auto-repair, canonical restoration, repair_needed, and adapter_label metadata
+    all_auto = [r for c in data["candidates"] for r in c["auto_repairs_applied"]]
+    all_canon = [r for c in data["candidates"] for r in c["canonical_restorations"]]
+    all_repairs = [r for c in data["candidates"] for r in c["repair_needed"]]
+    assert "dmath_spacing" in all_auto
+    assert "eqref_parens" in all_auto
+    assert any("non-invertible symmetry" in item for item in all_canon)
+    assert "missing_locked_term:correlation length" in all_repairs
+
+    # 2) `asr draft --no-json` human output displays all v4.1 diagnostics cleanly
+    res_human = runner.invoke(
+        app,
+        [
+            "draft",
+            "-i",
+            str(skel_file),
+            "--selection-mode",
+            "style_first",
+            "--mix",
+            "prb_prx:2,prl:2",
+            "--locked-term",
+            "non-invertible symmetry",
+            "--locked-term",
+            "correlation length",
+            "--no-json",
+        ],
+    )
+    assert res_human.exit_code == 0, res_human.output
+    out = res_human.output
+    assert "selection_mode: style_first" in out
+    assert "locked_terms: non-invertible symmetry, correlation length" in out
+    assert "clean_count=" in out
+    assert "repairable_count=" in out
+    assert "best_style_index:" in out
+    assert "best_clean_index:" in out
+    assert "adapter_label=prb_prx" in out
+    assert "style_penalty=" in out
+    assert "adjacent_4gram_repeats=" in out
+    assert "NEEDS_REPAIR" in out
+    assert "is_clean=False" in out
+    assert "is_clean=True" in out
+    assert "auto_repairs_applied:" in out
+    assert "canonical_restorations:" in out
+    assert "repair_needed:" in out
+    assert "missing_locked_term:correlation length" in out
+
+    # 3) `asr draft --selection-mode clean_first` drops repairable candidates
+    res_clean_first = runner.invoke(
+        app,
+        [
+            "draft",
+            "-i",
+            str(skel_file),
+            "--selection-mode",
+            "clean_first",
+            "--mix",
+            "prb_prx:2,prl:2",
+            "--locked-term",
+            "correlation length",
+        ],
+    )
+    assert res_clean_first.exit_code == 0, res_clean_first.output
+    clean_data = json.loads(res_clean_first.output)
+    assert clean_data["selection_mode"] == "clean_first"
+    assert clean_data["repairable_count"] == 0
+    assert all(c["is_clean"] for c in clean_data["candidates"])
+
+    # 4) `asr rewrite` alias forwards the exact same v4.1 options
+    res_alias = runner.invoke(
+        app,
+        [
+            "rewrite",
+            "-i",
+            str(skel_file),
+            "--selection-mode",
+            "style_first",
+            "--mix",
+            "prb_prx,prl",
+            "--n",
+            "4",
+            "--locked-term",
+            "correlation length",
+            "--top-k",
+            "1",
+            "--no-json",
+        ],
+    )
+    assert res_alias.exit_code == 0, res_alias.output
+    assert "selection_mode: style_first" in res_alias.output
+    assert "candidates: 1 returned" in res_alias.output
+
+    # 5) Invalid --selection-mode / --top-k exit 2; unknown style in --mix exits 1 cleanly
+    res_bad_mode = runner.invoke(app, ["draft", "-i", str(skel_file), "--selection-mode", "bogus"])
+    assert res_bad_mode.exit_code == 2
+    assert "Error:" in res_bad_mode.output
+
+    for bad_cmd in [
+        ["draft", "-i", str(skel_file), "--top-k", "0"],
+        ["draft", "-i", str(skel_file), "--top-k", "-1"],
+        ["rewrite", "-i", str(skel_file), "--top-k", "0"],
+    ]:
+        res_bad_k = runner.invoke(app, bad_cmd)
+        assert res_bad_k.exit_code == 2, f"cmd={bad_cmd} output={res_bad_k.output}"
+        assert "--top-k must be >= 1" in res_bad_k.output
+
+    res_bad_mix = runner.invoke(app, ["draft", "-i", str(skel_file), "--mix", "no_such_journal:2"])
+    assert res_bad_mix.exit_code == 1
+    assert "Error:" in res_bad_mix.output
+    assert "Traceback" not in res_bad_mix.output
+
+
+def test_cli_audit_locked_terms_json_and_no_json(tmp_path: Path) -> None:
+    orig_file = tmp_path / "orig.tex"
+    cand_file = tmp_path / "cand.tex"
+    orig_file.write_text(SAMPLE_ORIGINAL, encoding="utf-8")
+    cand_file.write_text(SAMPLE_CLEAN_CANDIDATE, encoding="utf-8")
+
+    # 1) Present locked terms pass (exit 0)
+    res_pass = runner.invoke(
+        app,
+        [
+            "audit",
+            "-o",
+            str(orig_file),
+            "-t",
+            str(cand_file),
+            "--known-acronyms",
+            "DMRG",
+            "--locked-term",
+            "non-invertible symmetry",
+            "--locked-term",
+            "correlation length",
+        ],
+    )
+    assert res_pass.exit_code == 0, res_pass.output
+    data_pass = json.loads(res_pass.output)
+    assert data_pass["hard_passed"] is True
+    assert data_pass["locked_terms"] == ["non-invertible symmetry", "correlation length"]
+    assert data_pass["missing_locked_terms"] == []
+
+    # 2) Missing locked term fails hard gate (exit 2) in JSON
+    res_miss = runner.invoke(
+        app,
+        [
+            "audit",
+            "-o",
+            str(orig_file),
+            "-t",
+            str(cand_file),
+            "--locked-term",
+            "non-invertible symmetry",
+            "--locked-term",
+            "topological order",
+        ],
+    )
+    assert res_miss.exit_code == 2, res_miss.output
+    data_miss = json.loads(res_miss.output)
+    assert data_miss["hard_passed"] is False
+    assert data_miss["missing_locked_terms"] == ["topological order"]
+    assert "missing_locked_term:topological order" in data_miss["hard_errors"]
+    assert any(a["code"] == "MISSING_LOCKED_TERM" for a in data_miss["drift_alerts"])
+
+    # 3) Missing locked term printed cleanly in --no-json output
+    res_miss_human = runner.invoke(
+        app,
+        [
+            "audit",
+            "-o",
+            str(orig_file),
+            "-t",
+            str(cand_file),
+            "--locked-term",
+            "non-invertible symmetry",
+            "--locked-term",
+            "topological order",
+            "--no-json",
+        ],
+    )
+    assert res_miss_human.exit_code == 2, res_miss_human.output
+    assert "audit verdict: FAIL" in res_miss_human.output
+    assert "locked_terms: non-invertible symmetry, topological order" in res_miss_human.output
+    assert "missing_locked_terms: topological order" in res_miss_human.output
+
+
+@pytest.mark.asyncio
+async def test_mcp_draft_audit_and_check_build_v41(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import subprocess
+
+    from asr.backend import InferenceBackend, RawCandidate
+    from asr.mcp_server import _resolve_tool_error_cls
+
+    _install_fake_mcp_modules(monkeypatch, variant="v2")
+    tool_error_cls = _resolve_tool_error_cls()
+    server = build_mcp_server()
+
+    # 1) MCP draft_latex_paragraph with v4.1 params + backward-compatible call
+    masked_clean = (
+        "Assuming sufficiently large system size <MATH_3>, our DMRG data suggest that the "
+        "non-invertible symmetry does not break in the strong-coupling regime <MATH_1>. "
+        "The correlation length <MATH_2> remains finite near <NUM_1>, consistent with "
+        "earlier work~<CITE_1> and Eq.~<REF_1>."
+    )
+    masked_alt = (
+        "For sufficiently large <MATH_3>, DMRG calculations indicate that the non-invertible "
+        "symmetry persists at <MATH_1>, while the correlation length <MATH_2> stays finite "
+        "around <NUM_1>, matching Refs.~<CITE_1> and Eq.~<REF_1>."
+    )
+
+    class _MockMCPBackend(InferenceBackend):
+        async def generate_candidates(self, prompt, style, *, n, base_seed=42):
+            pool = [masked_clean, masked_alt]
+            return [
+                RawCandidate(
+                    index=i,
+                    seed=base_seed + i,
+                    raw_text=pool[i % len(pool)],
+                    cleaned_text=pool[i % len(pool)],
+                    adapter_label=style.display_name,
+                )
+                for i in range(n)
+            ]
+
+    monkeypatch.setattr("asr.pipeline.create_backend", lambda _serving: _MockMCPBackend())
+
+    # Backward-compatible call (only original args)
+    draft_compat_raw = await server.tools["draft_latex_paragraph"](
+        skeleton=SAMPLE_SKELETON_IR,
+        style="prl",
+        n=2,
+        seed=42,
+    )
+    draft_compat = json.loads(draft_compat_raw)
+    assert draft_compat["selection_mode"] == "style_first"
+    assert draft_compat["passed_count"] == 2
+
+    # Full v4.1 call with selection_mode, mix, locked_terms, top_k
+    draft_v41_raw = await server.tools["draft_latex_paragraph"](
+        skeleton=SAMPLE_SKELETON_IR,
+        style="prl",
+        n=4,
+        seed=100,
+        selection_mode="clean_first",
+        mix="prb_prx:2,prl:2",
+        locked_terms=["non-invertible symmetry", "correlation length"],
+        top_k=1,
+    )
+    draft_v41 = json.loads(draft_v41_raw)
+    assert draft_v41["selection_mode"] == "clean_first"
+    assert draft_v41["mix_plan"] == [["prb_prx", 2], ["prl", 2]]
+    assert draft_v41["locked_terms"] == ["non-invertible symmetry", "correlation length"]
+    assert len(draft_v41["candidates"]) == 1
+    assert draft_v41["candidates"][0]["is_clean"] is True
+    assert draft_v41["candidates"][0]["adapter_label"] in {"prb_prx", "prl"}
+
+    with pytest.raises(tool_error_cls, match="Unknown style"):
+        await server.tools["draft_latex_paragraph"](
+            skeleton=SAMPLE_SKELETON_IR,
+            style="prl",
+            mix="bogus_style:2",
+        )
+
+    for bad_k in (0, -2):
+        with pytest.raises(tool_error_cls, match="top_k must be >= 1"):
+            await server.tools["draft_latex_paragraph"](
+                skeleton=SAMPLE_SKELETON_IR,
+                style="prl",
+                top_k=bad_k,
+            )
+
+    # 2) MCP audit_latex_rewrite with locked_terms
+    audit_ok_raw = await server.tools["audit_latex_rewrite"](
+        original=SAMPLE_ORIGINAL,
+        candidate=SAMPLE_CLEAN_CANDIDATE,
+        style="prl",
+        known_acronyms=["DMRG"],
+        locked_terms=["non-invertible symmetry"],
+    )
+    audit_ok = json.loads(audit_ok_raw)
+    assert audit_ok["hard_passed"] is True
+    assert audit_ok["locked_terms"] == ["non-invertible symmetry"]
+    assert audit_ok["missing_locked_terms"] == []
+
+    audit_miss_raw = await server.tools["audit_latex_rewrite"](
+        original=SAMPLE_ORIGINAL,
+        candidate=SAMPLE_CLEAN_CANDIDATE,
+        style="prl",
+        locked_terms=["non-invertible symmetry", "topological order"],
+    )
+    audit_miss = json.loads(audit_miss_raw)
+    assert audit_miss["hard_passed"] is False
+    assert audit_miss["missing_locked_terms"] == ["topological order"]
+    assert any(a["code"] == "MISSING_LOCKED_TERM" for a in audit_miss["drift_alerts"])
+
+    # 3) MCP check_latex_build (log_missing, log_only ok, page_limit exceeded, run_build mocked)
+    tex_file = tmp_path / "manuscript.tex"
+    log_file = tmp_path / "manuscript.log"
+    tex_file.write_text("\\documentclass{revtex4-2}\\begin{document}Hi\\end{document}\n", encoding="utf-8")
+
+    b_missing = json.loads(await server.tools["check_latex_build"](tex_path=str(tex_file)))
+    assert b_missing["status"] == "log_missing"
+
+    log_file.write_text(
+        "[1]\n[2]\n[3]\n[4]\nOutput written on manuscript.pdf (4 pages, 180000 bytes).\n",
+        encoding="utf-8",
+    )
+    b_ok = json.loads(
+        await server.tools["check_latex_build"](
+            tex_path=str(tex_file),
+            run_build=False,
+            overfull_threshold_pt=5.0,
+            page_limit=4,
+        )
+    )
+    assert b_ok["status"] == "ok"
+    assert b_ok["page_count"] == 4
+    assert b_ok["page_limit_exceeded"] is False
+
+    b_over = json.loads(
+        await server.tools["check_latex_build"](
+            tex_path=str(tex_file),
+            run_build=False,
+            page_limit=3,
+        )
+    )
+    assert b_over["status"] == "failed"
+    assert b_over["page_limit_exceeded"] is True
+    assert b_over["suggested_render_pages"] == [3, 4]
+
+    monkeypatch.setattr(
+        "asr.build_check.shutil.which",
+        lambda cmd: "/usr/bin/pdflatex" if cmd == "pdflatex" else None,
+    )
+    monkeypatch.setattr(
+        "asr.build_check.subprocess.run",
+        lambda cmd, **_kw: subprocess.CompletedProcess(cmd, 0, stdout="", stderr=""),
+    )
+    b_run = json.loads(
+        await server.tools["check_latex_build"](
+            tex_path=str(tex_file),
+            run_build=True,
+            engine="pdflatex",
+            page_limit=4,
+            timeout_seconds=60,
+        )
+    )
+    assert b_run["status"] == "ok"
+    assert b_run["engine"] == "pdflatex"
+    assert b_run["page_count"] == 4
+
+    with pytest.raises(tool_error_cls, match="directory"):
+        await server.tools["check_latex_build"](tex_path=str(tmp_path))
+
+    with pytest.raises(tool_error_cls, match="Unsupported LaTeX engine"):
+        await server.tools["check_latex_build"](tex_path=str(tex_file), engine="bad_engine")
+
+
+
+

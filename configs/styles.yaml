@@ -1,0 +1,96 @@
+# Academic Style Rewriter (ASR) - Style Registry & Local Serving Config
+# Extensible: add new styles (e.g., nature, personal) as entries under `styles`.
+
+serving:
+  # Best practice (late 2026): llama-server supports 1 shared base GGUF + multiple
+  # hot-swapped LoRA GGUF adapters per request (`--lora-init-without-apply`) and
+  # continuous batching (`--parallel 4`) for fast Best-of-N sampling.
+  # Note: Ollama >= 0.34.1 removed Modelfile ADAPTER support.
+  backend: llama_server
+  base_url: "http://127.0.0.1:8080"
+  base_model_gguf: "models/base.gguf"
+  parallel_slots: 4
+  ctx_size: 4096
+  timeout_seconds: 120.0
+  # Candidate base models to compare in Phase 3 (all Apache-2.0 with official Base checkpoints):
+  candidate_base_models:
+    - "google/gemma-4-12B"
+    - "Qwen/Qwen3.5-9B-Base"
+    - "google/gemma-4-E4B"
+    - "Qwen/Qwen3-8B-Base"
+
+styles:
+  prl:
+    display_name: "PRL Short Letter"
+    description: "Physical Review Letters style: dense, crisp, high-signal theoretical physics prose with tight sentence rhythm and zero filler."
+    lora_id: 0
+    lora_path: "models/loras/asr-prl.gguf"  # Release: asr-gemma4-12b-prl-dpo-v3_7-f16.gguf
+    lora_scale: 1.0
+    sampling:
+      n: 4
+      temperature: 0.45
+      top_p: 0.88
+      min_p: 0.05
+      repeat_penalty: 1.05
+      max_tokens: 640
+    validation:
+      min_word_ratio: 0.65
+      max_word_ratio: 2.40
+      allow_multi_paragraph: false
+    corpus:
+      pre_date_cutoff: "2025-12-31"
+      journal_ref_patterns:
+        - "Phys\\.\\s*Rev\\.\\s*Lett\\."
+        - "\\bPRL\\b"
+      arxiv_categories: ["cond-mat.str-el", "quant-ph", "hep-th", "cond-mat.mes-hall"]
+      group_tex_dir: "data/group_tex/prl"
+      target_train_paragraphs: 1500
+      blind_eval_paragraphs: 80
+
+  prb_prx:
+    display_name: "PRB / PRX Long Paper"
+    description: "Physical Review B / Physical Review X style: rigorous, well-paced theoretical derivation and discussion prose with clear physical assumptions and smooth transitions."
+    lora_id: 1
+    lora_path: "models/loras/asr-prb_prx.gguf"  # Release: asr-gemma4-12b-prb_prx-dpo-v3_6_2x-f16.gguf
+    lora_scale: 1.0
+    sampling:
+      n: 4
+      temperature: 0.45
+      top_p: 0.88
+      min_p: 0.05
+      repeat_penalty: 1.05
+      max_tokens: 768
+    validation:
+      min_word_ratio: 0.70
+      max_word_ratio: 2.75
+      allow_multi_paragraph: false
+    corpus:
+      pre_date_cutoff: "2025-12-31"
+      journal_ref_patterns:
+        - "Phys\\.\\s*Rev\\.\\s*B\\b"
+        - "Phys\\.\\s*Rev\\.\\s*X\\b"
+        - "PRX\\s+Quantum"
+        - "Phys\\.\\s*Rev\\.\\s*Research"
+      arxiv_categories: ["cond-mat.str-el", "quant-ph", "hep-th", "cond-mat.mes-hall"]
+      group_tex_dir: "data/group_tex/prb_prx"
+      target_train_paragraphs: 1500
+      blind_eval_paragraphs: 80
+
+  # --- Optional ASR v4.1 Multi-Adapter Virtual Profiles (uncomment to enable) ---
+  # 1) Runtime additive multi-LoRA (`llama-server` computes s1*B1*A1*x + s2*B2*A2*x
+  #    per request with zero cross-terms and zero duplicated GGUFs in VRAM):
+  # prl_prb_blend:
+  #   display_name: "PRL + PRB/PRX Additive Blend"
+  #   description: "Runtime additive LoRA blend combining PRL conciseness (id=0) and PRB/PRX rigor (id=1)."
+  #   lora_adapters:
+  #     - { id: 0, scale: 0.5 }
+  #     - { id: 1, scale: 0.5 }
+  #
+  # 2) Mixed-Adapter Best-of-N (draws candidates from multiple LoRAs concurrently
+  #    in one `asr draft` call; CLI equivalent: `--mix prb_prx:2,prl:2`):
+  # hybrid_mix:
+  #   display_name: "Mixed PRB/PRX + PRL Best-of-4"
+  #   description: "Samples 2 PRB/PRX and 2 PRL candidates concurrently for Style-First selection."
+  #   mix_styles:
+  #     prb_prx: 2
+  #     prl: 2

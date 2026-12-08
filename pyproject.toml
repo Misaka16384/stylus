@@ -1,0 +1,40 @@
+[build-system]
+requires = ["hatchling>=1.24"]
+build-backend = "hatchling.build"
+
+[project]
+name = "stylus-asr"
+version = "4.1.2"
+description = "Stylus — Deterministic whole-manuscript LaTeX readability reviewer and Style-First drafting engine for theoretical physics, powered by Comet (COndensed Matter Exposition Transformer)."
+readme = "README.md"
+license = {text = "Apache-2.0"}
+requires-python = ">=3.11"
+dependencies = [
+    "httpx>=0.28.0",
+    "pydantic>=2.10.0",
+    "pyyaml>=6.0.2",
+    "typer>=0.15.0",
+]
+
+[project.optional-dependencies]
+mcp = [
+    "mcp>=1.6.0",
+]
+dev = [
+    "pytest>=8.3.0",
+    "pytest-asyncio>=0.25.0",
+]
+
+[project.scripts]
+stylus = "asr.cli:main"
+stylus-mcp = "asr.mcp_server:main"
+asr = "asr.cli:main"
+asr-mcp = "asr.mcp_server:main"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/asr"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
