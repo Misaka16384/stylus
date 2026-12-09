@@ -5,31 +5,44 @@ Stylus's `google/gemma-4-12B` Base + hot-swapped Comet multi-LoRA `llama-server`
 (`Comet-3.7-L-12B` for PRL and `Comet-3.6-B-12B` for PRB/PRX) on an on-demand
 Colab T4 (~1.3 CU/hr) or L4 (~2.7 CU/hr) GPU with ZERO local GPU or local weights
 required, bridged privately to `http://127.0.0.1:8080` via OpenSSH `ProxyCommand`
-(`colab ssh --proxy-mode`).
+(`colab ssh --proxy-mode`) or the automatic pure-stdlib `exec_bridge` HTTP forwarder.
 
 Key live-verified Colab engineering guarantees baked in:
+- Compatible with BOTH `google-colab-cli` 0.7.5 and 0.8.1+: provisions via `colab new`
+  and runs remote setup/health checks via `colab exec -f <tmp.py>` (never invalid
+  `colab start` or `colab ssh -s <session> -- <cmd>`).
+- Never hangs on interactive OAuth prompts: passes `stdin=subprocess.DEVNULL` to all
+  `colab` / `ssh` / `scp` subprocesses and detects OAuth prompt cues cleanly.
 - Downloads official prebuilt `llama.cpp` Ubuntu CUDA binaries (~7s boot vs ~8 min CMake compile)
   with `/usr/lib64-nvidia` on `LD_LIBRARY_PATH` (falls back to CMake only if release fetch fails).
-- Automatically falls back to the Stylus v4.1.2 GitHub Release GGUF URLs for `Comet-3.7-L-12B`
-  and `Comet-3.6-B-12B` whenever local LoRA files are not present on disk.
+- Defaults to the Stylus v4.1.2 GitHub Release GGUF URLs for `Comet-3.7-L-12B` and
+  `Comet-3.6-B-12B` (fast ~2s Colab datacenter fetch) even when local LoRA files exist,
+  uploading local LoRAs only when explicitly passed via `--prl-lora` / `--prb-lora`.
 - Auto-detects GPU compute capability: uses `--flash-attn off` (with fp16 KV cache) on SM < 8
   GPUs such as Turing T4 (SM 7.5) to avoid slow non-MMA Flash-Attention fallback on Gemma 4,
   and `--flash-attn on --cache-type-k q8_0 --cache-type-v q8_0` on Ada/Ampere L4/A100/G4 (SM >= 8.0).
 - Runs remote `llama-server` on port `18080` (Colab's own proxy occupies `8080`) and forwards
-  locally to `127.0.0.1:8080` so `stylus draft`, `stylus detect-env`, and `stylus-mcp`
-  (and legacy `asr` / `asr-mcp` aliases) work out of the box with zero `styles.yaml` edits.
+  locally to `127.0.0.1:8080` via SSH or automatic loopback `exec_bridge` fallback (when
+  `colab ssh --proxy-mode` returns HTTP 403) so `stylus draft`, `stylus detect-env`, and
+  `stylus-mcp` (and legacy `asr` / `asr-mcp` aliases) work out of the box with zero
+  `styles.yaml` edits.
 - Uses comma-separated `--lora a,b` (`llama.cpp >= 1.1`) and keeps `ctx_size / parallel >= 1024`.
 """
 
 from __future__ import annotations
 
+import base64
+import json
 import os
 import platform
+import re
 import shlex
 import shutil
 import subprocess
 import tempfile
+import threading
 from dataclasses import asdict, dataclass, field
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
 
@@ -40,6 +53,7 @@ from asr.config import AppConfig
 DEFAULT_COLAB_SESSION = "asr-serve"
 DEFAULT_COLAB_GPU = "T4"
 VALID_COLAB_GPUS = ("T4", "L4", "G4", "A100", "H100")
+VALID_COLAB_TRANSPORTS = ("auto", "ssh", "exec_bridge")
 DEFAULT_REMOTE_PORT = 18080
 DEFAULT_LOCAL_PORT = 8080
 DEFAULT_BASE_GGUF_REPO = "Xylolabs/gemma-4-12B-GGUF"
@@ -56,8 +70,21 @@ QUANT_GGUF_FILES: dict[str, str] = {
 }
 COLAB_INSTALL_HINT = (
     "Install google-colab-cli (`uv tool install --with keyrings.alt google-colab-cli`) "
-    "and authenticate once with your Google / Gemini account (`colab login` or `colab whoami`)."
+    "and authenticate once in an interactive terminal (`colab usage`)."
 )
+COLAB_AUTH_ERROR_MSG = (
+    "Colab OAuth session expired or unauthenticated; run 'colab usage' in an interactive terminal to re-authenticate."
+)
+_OAUTH_PROMPT_CUES: tuple[str, ...] = (
+    "accounts.google.com/o/oauth2",
+    "enter the authorization code",
+    "paste the authorization code",
+    "verification code",
+    "please visit this url",
+)
+BRIDGE_RESP_MARKER = "STYLUS_BRIDGE_RESP:"
+_ANSI_ESCAPE_RE = re.compile(r"\x1b\[[0-9;]*[a-zA-Z]")
+_BASE64_LINE_RE = re.compile(r"^[A-Za-z0-9+/=]+$")
 
 
 @dataclass
@@ -73,6 +100,7 @@ class ColabServeStatus:
     usage_summary: str = ""
     tunnel_command: str = ""
     notes: list[str] = field(default_factory=list)
+    local_port_in_use_by_other: bool = False
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -374,9 +402,37 @@ exit 1
 """
 
 
+def _combined_output(proc: subprocess.CompletedProcess[str]) -> str:
+    return ((proc.stdout or "") + "\n" + (proc.stderr or "")).strip()
+
+
+def _check_colab_auth_prompt(output: str) -> str | None:
+    """Detect interactive Google OAuth prompt cues and return an actionable error message."""
+    lower = (output or "").lower()
+    if any(cue in lower for cue in _OAUTH_PROMPT_CUES):
+        return COLAB_AUTH_ERROR_MSG
+    return None
+
+
+def _raise_if_colab_auth_prompt(proc: subprocess.CompletedProcess[str]) -> None:
+    auth_err = _check_colab_auth_prompt(_combined_output(proc))
+    if auth_err is not None:
+        raise RuntimeError(auth_err)
+
+
+def _format_proxy_command(colab_bin: str, session: str, *, identity: str | None = None) -> str:
+    proxy_parts = [colab_bin, "ssh", "--proxy-mode", "-s", session]
+    if identity:
+        proxy_parts.extend(["-i", identity])
+    if platform.system().lower() == "windows":
+        return subprocess.list2cmdline(proxy_parts)
+    return shlex.join(proxy_parts)
+
+
 def _run_colab(colab_bin: str, args: list[str], *, timeout: float = 120.0) -> subprocess.CompletedProcess[str]:
     return subprocess.run(
         [colab_bin, *args],
+        stdin=subprocess.DEVNULL,
         capture_output=True,
         text=True,
         encoding="utf-8",
@@ -386,6 +442,430 @@ def _run_colab(colab_bin: str, args: list[str], *, timeout: float = 120.0) -> su
     )
 
 
+def _exec_bash_on_colab(
+    colab_bin: str,
+    session: str,
+    bash_cmd: str,
+    *,
+    timeout: float = 120.0,
+) -> subprocess.CompletedProcess[str]:
+    """Execute a bash command inside Colab via `colab exec -s <session> -f <tmp.py>`.
+
+    Compatible with BOTH `google-colab-cli` 0.7.5 and 0.8.1+ across Windows/macOS/Linux
+    without requiring `colab ssh --proxy-mode` (which returns HTTP 403 on standard OAuth2
+    Colab accounts).
+    """
+    snippet = (
+        "import subprocess, sys\n"
+        f"p = subprocess.run(['bash', '-lc', {bash_cmd!r}], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, errors='replace')\n"
+        "if p.stdout:\n"
+        "    sys.stdout.write(p.stdout)\n"
+        "    sys.stdout.flush()\n"
+        "if p.stderr:\n"
+        "    sys.stderr.write(p.stderr)\n"
+        "    sys.stderr.flush()\n"
+        "if p.returncode != 0:\n"
+        "    sys.exit(p.returncode)\n"
+    )
+    with tempfile.NamedTemporaryFile("w", suffix=".py", delete=False, encoding="utf-8", newline="\n") as tmp:
+        tmp.write(snippet)
+        tmp_py = Path(tmp.name)
+    try:
+        proc = _run_colab(
+            colab_bin,
+            ["exec", "-s", session, "-f", str(tmp_py), "--timeout", str(max(1, int(timeout)))],
+            timeout=timeout + 30.0,
+        )
+    finally:
+        tmp_py.unlink(missing_ok=True)
+    _raise_if_colab_auth_prompt(proc)
+    return proc
+
+
+def probe_colab_ssh(
+    colab_bin: str,
+    session: str,
+    *,
+    timeout: float = 15.0,
+    identity: str | None = None,
+) -> tuple[bool, str]:
+    """Probe whether `ssh` via `colab ssh --proxy-mode` succeeds for this session."""
+    ssh_bin = shutil.which("ssh")
+    if not ssh_bin:
+        return (False, "OpenSSH client (`ssh`) not found on PATH.")
+
+    null_hosts = "NUL" if platform.system().lower() == "windows" else "/dev/null"
+    proxy_cmd = _format_proxy_command(colab_bin, session, identity=identity)
+    connect_timeout = min(10, max(3, int(timeout)))
+    cmd = [
+        ssh_bin,
+        "-o",
+        f"ProxyCommand={proxy_cmd}",
+        "-o",
+        "BatchMode=yes",
+        "-o",
+        "StrictHostKeyChecking=no",
+        "-o",
+        f"UserKnownHostsFile={null_hosts}",
+        "-o",
+        f"ConnectTimeout={connect_timeout}",
+    ]
+    if identity:
+        cmd.extend(["-i", identity])
+    cmd.extend(["root@colab", "echo STYLUS_SSH_OK"])
+
+    try:
+        proc = subprocess.run(
+            cmd,
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=timeout,
+            check=False,
+        )
+    except subprocess.TimeoutExpired:
+        return (False, f"SSH probe timed out after {int(timeout)}s.")
+    except OSError as exc:
+        return (False, f"Failed to invoke ssh: {exc}")
+
+    combined = _combined_output(proc)
+    auth_err = _check_colab_auth_prompt(combined)
+    if auth_err is not None:
+        return (False, auth_err)
+
+    if proc.returncode == 0 and "STYLUS_SSH_OK" in (proc.stdout or ""):
+        return (True, "ok")
+
+    one_line = " ".join(combined.splitlines()).strip()
+    if len(one_line) > 220:
+        one_line = one_line[:217] + "..."
+    lower = one_line.lower()
+    if "403" in lower or "forbidden" in lower:
+        detail = f" ({one_line})" if one_line else ""
+        return (False, f"HTTP 403 Forbidden from `colab ssh --proxy-mode`{detail}")
+    if "404" in lower or "not found" in lower:
+        detail = f" ({one_line})" if one_line else ""
+        return (False, f"HTTP 404 Not Found from `colab ssh --proxy-mode`{detail}")
+    return (False, one_line or f"SSH probe failed with exit code {proc.returncode}.")
+
+
+def _parse_bridge_response(stdout: str) -> dict[str, Any] | None:
+    """Extract and decode the JSON object emitted after `STYLUS_BRIDGE_RESP:`."""
+    cleaned = _ANSI_ESCAPE_RE.sub("", stdout or "")
+    lines = cleaned.splitlines()
+    for idx, line in enumerate(lines):
+        pos = line.find(BRIDGE_RESP_MARKER)
+        if pos == -1:
+            continue
+        candidate = line[pos + len(BRIDGE_RESP_MARKER):].strip()
+        try:
+            decoded = json.loads(base64.b64decode(candidate).decode("utf-8"))
+            if isinstance(decoded, dict) and "status" in decoded:
+                return decoded
+        except (ValueError, UnicodeDecodeError):
+            # Handle soft-wrapped output by joining contiguous base64 continuation lines
+            acc = candidate
+            for next_line in lines[idx + 1:]:
+                piece = next_line.strip()
+                if not piece or not _BASE64_LINE_RE.match(piece):
+                    break
+                acc += piece
+                try:
+                    decoded = json.loads(base64.b64decode(acc).decode("utf-8"))
+                    if isinstance(decoded, dict) and "status" in decoded:
+                        return decoded
+                except (ValueError, UnicodeDecodeError):
+                    continue
+    return None
+
+
+def forward_http_via_colab_exec(
+    colab_bin: str,
+    session: str,
+    *,
+    method: str,
+    path: str,
+    body: bytes = b"",
+    remote_port: int = DEFAULT_REMOTE_PORT,
+    timeout: float = 180.0,
+) -> tuple[int, str, bytes]:
+    """Forward a single local HTTP request to Colab `127.0.0.1:{remote_port}` via `colab exec`."""
+    norm_method = method.strip().upper()
+    norm_path = path if path.startswith("/") else f"/{path}"
+    if "\r" in norm_path or "\n" in norm_path:
+        raise ValueError(f"Invalid HTTP path: {path!r}")
+
+    payload = {
+        "method": norm_method,
+        "path": norm_path,
+        "body_b64": base64.b64encode(body).decode("ascii"),
+        "remote_port": int(remote_port),
+        "timeout": max(5.0, float(timeout) - 10.0),
+    }
+    payload_b64 = base64.b64encode(json.dumps(payload).encode("utf-8")).decode("ascii")
+    snippet = (
+        "import base64, json, urllib.error, urllib.request\n"
+        f"req_cfg = json.loads(base64.b64decode({payload_b64!r}).decode('utf-8'))\n"
+        "raw_b64 = req_cfg.get('body_b64') or ''\n"
+        "method = req_cfg['method']\n"
+        "body = base64.b64decode(raw_b64) if raw_b64 else (b'' if method in ('POST', 'PUT', 'PATCH') else None)\n"
+        "headers = {'Content-Type': 'application/json'} if body is not None else {}\n"
+        "url = f\"http://127.0.0.1:{req_cfg['remote_port']}{req_cfg['path']}\"\n"
+        "req = urllib.request.Request(url, data=body, headers=headers, method=method)\n"
+        "try:\n"
+        "    with urllib.request.urlopen(req, timeout=req_cfg.get('timeout', 170.0)) as resp:\n"
+        "        status = int(resp.status)\n"
+        "        ctype = resp.headers.get('Content-Type', 'application/json')\n"
+        "        raw = resp.read()\n"
+        "except urllib.error.HTTPError as exc:\n"
+        "    status = int(exc.code)\n"
+        "    ctype = exc.headers.get('Content-Type', 'application/json') if exc.headers else 'text/plain; charset=utf-8'\n"
+        "    raw = exc.read()\n"
+        "except Exception as exc:\n"
+        "    status = 502\n"
+        "    ctype = 'application/json'\n"
+        "    raw = json.dumps({'error': f'Colab remote request failed: {exc}'}).encode('utf-8')\n"
+        "out = {'status': status, 'content_type': ctype, 'body_b64': base64.b64encode(raw).decode('ascii')}\n"
+        f"print({BRIDGE_RESP_MARKER!r} + base64.b64encode(json.dumps(out).encode('utf-8')).decode('ascii'), flush=True)\n"
+    )
+    with tempfile.NamedTemporaryFile("w", suffix=".py", delete=False, encoding="utf-8", newline="\n") as tmp:
+        tmp.write(snippet)
+        tmp_py = Path(tmp.name)
+    try:
+        proc = _run_colab(
+            colab_bin,
+            ["exec", "-s", session, "-f", str(tmp_py), "--timeout", str(max(1, int(timeout)))],
+            timeout=timeout + 30.0,
+        )
+    finally:
+        tmp_py.unlink(missing_ok=True)
+
+    _raise_if_colab_auth_prompt(proc)
+    parsed = _parse_bridge_response(proc.stdout or "")
+    if parsed is None:
+        detail = _combined_output(proc)
+        raise RuntimeError(
+            f"Colab exec_bridge did not receive a valid response marker (rc={proc.returncode}): {detail}"
+        )
+    status_code = int(parsed["status"])
+    content_type = str(parsed.get("content_type") or "application/json")
+    resp_body = base64.b64decode(parsed.get("body_b64") or "")
+    return (status_code, content_type, resp_body)
+
+
+class _ColabBridgeHTTPServer(ThreadingHTTPServer):
+    allow_reuse_address = True
+    daemon_threads = True
+
+
+def create_colab_exec_bridge_server(
+    session: str,
+    *,
+    local_port: int = DEFAULT_LOCAL_PORT,
+    remote_port: int = DEFAULT_REMOTE_PORT,
+    colab_bin: str | None = None,
+) -> ThreadingHTTPServer:
+    """Create a loopback-only `ThreadingHTTPServer` forwarding requests via `colab exec`."""
+    resolved_colab = colab_bin or detect_colab_cli()
+    if resolved_colab is None:
+        raise RuntimeError(f"`colab` CLI not found on PATH. {COLAB_INSTALL_HINT}")
+
+    exec_lock = threading.Lock()
+
+    class _BridgeHandler(BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
+        def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
+            return
+
+        def _forward(self, method: str, *, include_body: bool = True) -> None:
+            raw_body = b""
+            if method in ("POST", "PUT", "PATCH"):
+                length_hdr = self.headers.get("Content-Length")
+                try:
+                    content_len = max(0, int(length_hdr)) if length_hdr else 0
+                except ValueError:
+                    content_len = 0
+                if content_len > 0:
+                    raw_body = self.rfile.read(content_len)
+            try:
+                with exec_lock:
+                    status, content_type, resp_body = forward_http_via_colab_exec(
+                        resolved_colab,
+                        session,
+                        method=method,
+                        path=self.path,
+                        body=raw_body,
+                        remote_port=remote_port,
+                    )
+            except Exception as exc:
+                status = 502
+                content_type = "application/json"
+                resp_body = json.dumps({"error": str(exc)}).encode("utf-8")
+
+            self.send_response(status)
+            self.send_header("Content-Type", content_type)
+            self.send_header("Content-Length", str(len(resp_body)))
+            self.send_header("Connection", "close")
+            self.end_headers()
+            if include_body and resp_body:
+                self.wfile.write(resp_body)
+
+        def do_GET(self) -> None:  # noqa: N802
+            self._forward("GET", include_body=True)
+
+        def do_HEAD(self) -> None:  # noqa: N802
+            self._forward("GET", include_body=False)
+
+        def do_POST(self) -> None:  # noqa: N802
+            self._forward("POST", include_body=True)
+
+    return _ColabBridgeHTTPServer(("127.0.0.1", local_port), _BridgeHandler)
+
+
+def serve_colab_exec_bridge(
+    session: str,
+    *,
+    local_port: int = DEFAULT_LOCAL_PORT,
+    remote_port: int = DEFAULT_REMOTE_PORT,
+    colab_bin: str | None = None,
+) -> int:
+    """Run the pure-stdlib loopback HTTP bridge forwarding `127.0.0.1:{local_port}` via `colab exec`."""
+    server = create_colab_exec_bridge_server(
+        session,
+        local_port=local_port,
+        remote_port=remote_port,
+        colab_bin=colab_bin,
+    )
+    bound_port = server.server_address[1]
+    print(
+        f"Forwarding Colab session '{session}' (127.0.0.1:{remote_port}) -> "
+        f"http://127.0.0.1:{bound_port} via exec_bridge (Ctrl+C to stop)...",
+        flush=True,
+    )
+    try:
+        server.serve_forever()
+    except KeyboardInterrupt:
+        return 0
+    finally:
+        server.server_close()
+    return 0
+
+
+def run_colab_tunnel(
+    session: str = DEFAULT_COLAB_SESSION,
+    *,
+    local_port: int = DEFAULT_LOCAL_PORT,
+    remote_port: int = DEFAULT_REMOTE_PORT,
+    transport: str = "auto",
+    identity: str | None = None,
+) -> int:
+    """Start a private loopback bridge to Colab `llama-server` (`auto` | `ssh` | `exec_bridge`)."""
+    transport_norm = transport.strip().lower()
+    if transport_norm not in VALID_COLAB_TRANSPORTS:
+        raise ValueError(
+            f"Invalid transport '{transport}'. Expected one of: {', '.join(VALID_COLAB_TRANSPORTS)}."
+        )
+
+    colab_bin = detect_colab_cli()
+    if colab_bin is None:
+        raise RuntimeError(f"`colab` CLI not found on PATH. {COLAB_INSTALL_HINT}")
+
+    chosen = transport_norm
+    if transport_norm == "auto":
+        ssh_ok, reason = probe_colab_ssh(colab_bin, session, identity=identity)
+        if ssh_ok:
+            chosen = "ssh"
+        else:
+            print(
+                f"[stylus] Colab SSH proxy unavailable ({reason}). "
+                f"Falling back to private loopback exec_bridge on http://127.0.0.1:{local_port}...",
+                flush=True,
+            )
+            chosen = "exec_bridge"
+
+    if chosen == "exec_bridge":
+        return serve_colab_exec_bridge(
+            session,
+            local_port=local_port,
+            remote_port=remote_port,
+            colab_bin=colab_bin,
+        )
+
+    cmd = build_colab_tunnel_command(
+        session=session,
+        local_port=local_port,
+        remote_port=remote_port,
+        colab_bin=colab_bin,
+        identity=identity,
+        shell="auto",
+    )
+    print(
+        f"Forwarding Colab session '{session}' (127.0.0.1:{remote_port}) -> "
+        f"http://127.0.0.1:{local_port} via SSH (Ctrl+C to close tunnel)...",
+        flush=True,
+    )
+    try:
+        proc = subprocess.run(cmd, stdin=subprocess.DEVNULL, check=False)
+    except KeyboardInterrupt:
+        return 0
+    return int(proc.returncode)
+
+
+def preflight_colab_cli() -> dict[str, Any]:
+    """Check `colab` CLI presence and OAuth authentication status via `colab usage` (0 CU billed)."""
+    colab_bin = detect_colab_cli()
+    if colab_bin is None:
+        return {
+            "colab_cli_path": None,
+            "authenticated": False,
+            "usage": "",
+            "error": f"`colab` CLI not found on PATH. {COLAB_INSTALL_HINT}",
+        }
+
+    try:
+        proc = _run_colab(colab_bin, ["usage"], timeout=20.0)
+    except subprocess.TimeoutExpired:
+        return {
+            "colab_cli_path": colab_bin,
+            "authenticated": False,
+            "usage": "",
+            "error": COLAB_AUTH_ERROR_MSG,
+        }
+    except OSError as exc:
+        return {
+            "colab_cli_path": colab_bin,
+            "authenticated": False,
+            "usage": "",
+            "error": f"Failed to execute `{colab_bin} usage`: {exc}",
+        }
+
+    combined = _combined_output(proc)
+    auth_err = _check_colab_auth_prompt(combined)
+    if auth_err is not None:
+        return {
+            "colab_cli_path": colab_bin,
+            "authenticated": False,
+            "usage": "",
+            "error": auth_err,
+        }
+    if proc.returncode != 0:
+        return {
+            "colab_cli_path": colab_bin,
+            "authenticated": False,
+            "usage": combined,
+            "error": combined or f"`colab usage` exited with code {proc.returncode}.",
+        }
+    return {
+        "colab_cli_path": colab_bin,
+        "authenticated": True,
+        "usage": (proc.stdout or "").strip(),
+        "error": None,
+    }
+
+
 def _upload_file_to_colab(
     colab_bin: str,
     session: str,
@@ -393,19 +873,22 @@ def _upload_file_to_colab(
     remote_path: str,
     *,
     timeout: float = 300.0,
+    use_scp: bool = False,
 ) -> subprocess.CompletedProcess[str]:
-    """Upload a local file to Colab, preferring `scp` over proxy-mode for large (>10 MB) GGUFs."""
-    scp_bin = shutil.which("scp")
+    """Upload a local file to Colab, using `scp` only when SSH proxy is verified (`use_scp=True`)."""
+    scp_bin = shutil.which("scp") if use_scp else None
     try:
         file_size = local_path.stat().st_size
     except OSError:
         file_size = 0
-    if scp_bin and file_size >= 10 * 1024 * 1024:
+    if use_scp and scp_bin and file_size >= 10 * 1024 * 1024:
         null_hosts = "NUL" if platform.system().lower() == "windows" else "/dev/null"
-        proxy_cmd = f"{colab_bin} ssh --proxy-mode -s {session}"
+        proxy_cmd = _format_proxy_command(colab_bin, session)
         scp_proc = subprocess.run(
             [
                 scp_bin,
+                "-o",
+                "BatchMode=yes",
                 "-o",
                 "StrictHostKeyChecking=no",
                 "-o",
@@ -415,6 +898,7 @@ def _upload_file_to_colab(
                 str(local_path),
                 f"root@colab:{remote_path}",
             ],
+            stdin=subprocess.DEVNULL,
             capture_output=True,
             text=True,
             encoding="utf-8",
@@ -424,13 +908,29 @@ def _upload_file_to_colab(
         )
         if scp_proc.returncode == 0:
             return scp_proc
-    return _run_colab(colab_bin, ["upload", "-s", session, str(local_path), remote_path], timeout=timeout)
+    proc = _run_colab(colab_bin, ["upload", "-s", session, str(local_path), remote_path], timeout=timeout)
+    _raise_if_colab_auth_prompt(proc)
+    return proc
+
+
+def _check_session_active(colab_bin: str, session: str) -> tuple[bool, str | None]:
+    proc = _run_colab(colab_bin, ["sessions"], timeout=30.0)
+    combined = _combined_output(proc)
+    auth_err = _check_colab_auth_prompt(combined)
+    if auth_err is not None:
+        return (False, auth_err)
+    if proc.returncode != 0:
+        return (False, None)
+    stdout = proc.stdout or ""
+    pattern = rf"(?:^|[\s\[\(\'\"│|]){re.escape(session)}(?:$|[\s\]\)\'\"│|:,])"
+    return (bool(re.search(pattern, stdout, re.MULTILINE)), None)
 
 
 def _session_exists(colab_bin: str, session: str) -> bool:
-    proc = _run_colab(colab_bin, ["sessions"], timeout=30.0)
-    out = (proc.stdout or "") + "\n" + (proc.stderr or "")
-    return f"[{session}]" in out or f" {session} " in out or f"'{session}'" in out
+    active, auth_err = _check_session_active(colab_bin, session)
+    if auth_err is not None:
+        raise RuntimeError(auth_err)
+    return active
 
 
 def start_colab_server(
@@ -459,43 +959,71 @@ def start_colab_server(
     if gpu_up not in VALID_COLAB_GPUS:
         raise ValueError(f"Unsupported Colab GPU '{gpu}'. Expected one of: {', '.join(VALID_COLAB_GPUS)}.")
 
-    # Resolve local LoRA paths; auto-fall back to Stylus v4.1.2 GitHub Release URLs when absent locally
-    prl_local = prl_lora_path or Path(cfg.styles["prl"].lora_path)
-    prb_local = prb_lora_path or Path(cfg.styles["prb_prx"].lora_path)
-    if not prl_url and not prl_local.is_file():
+    # Default to fast Colab datacenter download of official v4.1.2 Release LoRAs even when
+    # local models/loras/*.gguf exist; only upload a local LoRA if explicitly passed by the user.
+    upload_prl: Path | None = None
+    if prl_url:
+        pass
+    elif prl_lora_path is not None and prl_lora_path.is_file():
+        upload_prl = prl_lora_path
+    else:
         prl_url = DEFAULT_PRL_LORA_URL
-    if not prb_url and not prb_local.is_file():
+
+    upload_prb: Path | None = None
+    if prb_url:
+        pass
+    elif prb_lora_path is not None and prb_lora_path.is_file():
+        upload_prb = prb_lora_path
+    else:
         prb_url = DEFAULT_PRB_LORA_URL
 
-    # 1. Reuse existing session or create new GPU session
+    # 1. Reuse existing session or create new GPU session via `colab new` (0.7.5 & 0.8.1+ compatible)
     created = False
     if not _session_exists(colab_bin, session):
-        proc = _run_colab(colab_bin, ["start", "-s", session, "--gpu", gpu_up], timeout=120.0)
+        proc = _run_colab(colab_bin, ["new", "-s", session, "--gpu", gpu_up], timeout=120.0)
+        _raise_if_colab_auth_prompt(proc)
         if proc.returncode != 0:
             raise RuntimeError(
                 f"Failed to start Colab {gpu_up} session '{session}': {(proc.stderr or proc.stdout).strip()}"
             )
         created = True
 
-    # 2. Ensure /content/models exists and upload local LoRA GGUFs if needed
-    mk = _run_colab(colab_bin, ["ssh", "-s", session, "--", "mkdir -p /content/models /content/scripts"], timeout=60.0)
-    if mk.returncode != 0:
-        raise RuntimeError(f"Colab SSH setup failed: {(mk.stderr or mk.stdout).strip()}")
+    # 2. If explicit local LoRA files were requested, probe SSH for scp eligibility, ensure
+    #    /content/models exists via `colab exec`, and upload the requested GGUF(s).
+    ssh_probed = False
+    ssh_ok = False
+    ssh_reason = ""
+    if upload_prl is not None or upload_prb is not None:
+        ssh_ok, ssh_reason = probe_colab_ssh(colab_bin, session)
+        ssh_probed = True
+        mk = _exec_bash_on_colab(colab_bin, session, "mkdir -p /content/models", timeout=60.0)
+        if mk.returncode != 0:
+            raise RuntimeError(f"Colab remote directory setup failed: {(mk.stderr or mk.stdout).strip()}")
 
-    if not prl_url:
+    if upload_prl is not None:
         up1 = _upload_file_to_colab(
-            colab_bin, session, prl_local, "/content/models/asr-prl.gguf", timeout=300.0
+            colab_bin,
+            session,
+            upload_prl,
+            "/content/models/asr-prl.gguf",
+            timeout=300.0,
+            use_scp=ssh_ok,
         )
         if up1.returncode != 0:
             raise RuntimeError(f"Failed to upload PRL LoRA: {(up1.stderr or up1.stdout).strip()}")
-    if not prb_url:
+    if upload_prb is not None:
         up2 = _upload_file_to_colab(
-            colab_bin, session, prb_local, "/content/models/asr-prb_prx.gguf", timeout=300.0
+            colab_bin,
+            session,
+            upload_prb,
+            "/content/models/asr-prb_prx.gguf",
+            timeout=300.0,
+            use_scp=ssh_ok,
         )
         if up2.returncode != 0:
             raise RuntimeError(f"Failed to upload PRB/PRX LoRA: {(up2.stderr or up2.stdout).strip()}")
 
-    # 3. Upload and run remote bootstrap script
+    # 3. Upload bootstrap script directly into existing /content root and execute via `colab exec`
     script_text = build_remote_bootstrap_script(
         base_repo=base_repo,
         quant=quant,
@@ -510,16 +1038,20 @@ def start_colab_server(
         tmp_path = Path(tmp.name)
     try:
         up_sh = _run_colab(
-            colab_bin, ["upload", "-s", session, str(tmp_path), "/content/scripts/run_asr_colab_serve.sh"], timeout=60.0
+            colab_bin,
+            ["upload", "-s", session, str(tmp_path), "/content/run_asr_colab_serve.sh"],
+            timeout=60.0,
         )
+        _raise_if_colab_auth_prompt(up_sh)
         if up_sh.returncode != 0:
             raise RuntimeError(f"Failed to upload bootstrap script: {(up_sh.stderr or up_sh.stdout).strip()}")
     finally:
         tmp_path.unlink(missing_ok=True)
 
-    boot = _run_colab(
+    boot = _exec_bash_on_colab(
         colab_bin,
-        ["ssh", "-s", session, "--", "chmod +x /content/scripts/run_asr_colab_serve.sh && bash /content/scripts/run_asr_colab_serve.sh"],
+        session,
+        "chmod +x /content/run_asr_colab_serve.sh && bash /content/run_asr_colab_serve.sh",
         timeout=600.0,
     )
     if boot.returncode != 0:
@@ -527,7 +1059,21 @@ def start_colab_server(
             f"Colab llama-server bootstrap failed:\n{(boot.stdout or '').strip()}\n{(boot.stderr or '').strip()}"
         )
 
+    if not ssh_probed:
+        ssh_ok, ssh_reason = probe_colab_ssh(colab_bin, session)
+
+    transport = "ssh" if ssh_ok else "exec_bridge"
+    transport_note = (
+        "Colab SSH proxy verified; native OpenSSH port forwarding is available."
+        if ssh_ok
+        else (
+            f"Colab SSH proxy unavailable ({ssh_reason}); `stylus colab-serve tunnel` will "
+            "automatically use the private loopback exec_bridge transport."
+        )
+    )
+
     usage = _run_colab(colab_bin, ["usage"], timeout=30.0)
+    _raise_if_colab_auth_prompt(usage)
     tunnel_cmd = format_colab_tunnel_shell(
         session=session,
         local_port=local_port,
@@ -542,17 +1088,31 @@ def start_colab_server(
         "remote_port": remote_port,
         "local_port": local_port,
         "local_base_url": f"http://127.0.0.1:{local_port}",
-        "prl_lora_source": prl_url or str(prl_local),
-        "prb_lora_source": prb_url or str(prb_local),
+        "prl_lora_source": prl_url or str(upload_prl),
+        "prb_lora_source": prb_url or str(upload_prb),
+        "transport": transport,
+        "transport_note": transport_note,
         "tunnel_command": tunnel_cmd,
         "usage": (usage.stdout or "").strip(),
         "bootstrap_tail": "\n".join((boot.stdout or "").strip().splitlines()[-10:]),
         "next_steps": [
-            f"1. Start the private local SSH tunnel (keeps port {local_port} bound to 127.0.0.1): `stylus colab-serve tunnel --session {session} --local-port {local_port}` (or run the printed `ssh` command).",
+            (
+                f"1. Start the private local bridge (auto-selects {transport}; binds 127.0.0.1:{local_port}): "
+                f"`stylus colab-serve tunnel --session {session} --local-port {local_port}`."
+            ),
             f"2. Draft normally with zero `styles.yaml` changes: `stylus draft --style prl --input skeleton.txt` (or `--base-url http://127.0.0.1:{local_port}`).",
             f"3. When finished drafting, STOP the Colab GPU immediately to save compute units: `stylus colab-serve stop --session {session}`.",
         ],
     }
+
+
+def _probe_local_health_port(local_port: int) -> bool:
+    try:
+        with httpx.Client(timeout=2.0) as client:
+            r = client.get(f"http://127.0.0.1:{local_port}/health")
+            return r.status_code == 200
+    except (httpx.HTTPError, OSError):
+        return False
 
 
 def status_colab_server(
@@ -583,50 +1143,78 @@ def status_colab_server(
         )
 
     notes: list[str] = []
-    active = _session_exists(colab_bin, session)
-    usage_proc = _run_colab(colab_bin, ["usage"], timeout=30.0)
-    usage_str = (usage_proc.stdout or usage_proc.stderr or "").strip()
+    active, auth_err = _check_session_active(colab_bin, session)
+    usage_str = ""
+    if auth_err is not None:
+        notes.append(auth_err)
+    else:
+        usage_proc = _run_colab(colab_bin, ["usage"], timeout=30.0)
+        usage_auth_err = _check_colab_auth_prompt(_combined_output(usage_proc))
+        if usage_auth_err is not None:
+            notes.append(usage_auth_err)
+        else:
+            usage_str = (usage_proc.stdout or usage_proc.stderr or "").strip()
 
     remote_healthy = False
     adapters: list[dict[str, Any]] = []
     if active:
-        probe = _run_colab(
-            colab_bin,
-            [
-                "ssh",
-                "-s",
+        probe_error = False
+        try:
+            probe = _exec_bash_on_colab(
+                colab_bin,
                 session,
-                "--",
-                f"curl -sf http://127.0.0.1:{remote_port}/health && echo '' && curl -sf http://127.0.0.1:{remote_port}/lora-adapters || true",
-            ],
-            timeout=30.0,
-        )
-        out = (probe.stdout or "").strip()
+                (
+                    f"curl -sf http://127.0.0.1:{remote_port}/health && echo '' && "
+                    f"curl -sf http://127.0.0.1:{remote_port}/lora-adapters || true"
+                ),
+                timeout=30.0,
+            )
+            out = (probe.stdout or "").strip()
+        except RuntimeError as exc:
+            out = ""
+            probe_error = True
+            notes.append(str(exc))
+
         if '"ok"' in out:
             remote_healthy = True
-            lines = [ln.strip() for ln in out.splitlines() if ln.strip()]
-            if len(lines) >= 2:
-                import json
-
+            for ln in reversed([x.strip() for x in out.splitlines() if x.strip()]):
+                if not ln.startswith("["):
+                    continue
                 try:
-                    parsed = json.loads(lines[-1])
+                    parsed = json.loads(ln)
                     if isinstance(parsed, list):
                         adapters = [a for a in parsed if isinstance(a, dict)]
+                        break
                 except ValueError:
-                    pass
-        else:
-            notes.append(f"Colab session '{session}' is active, but llama-server is not responding on remote port {remote_port}.")
-    else:
+                    continue
+        elif not probe_error:
+            notes.append(
+                f"Colab session '{session}' is active, but llama-server is not responding on remote port {remote_port}."
+            )
+    elif auth_err is None:
         notes.append(f"Colab session '{session}' is not active (0 CU billed for it).")
 
-    # Probe local forwarded tunnel
+    # Probe local port without false-reporting an unrelated local llama-server as a Colab tunnel
+    local_port_responding = _probe_local_health_port(local_port)
     local_ok = False
-    try:
-        with httpx.Client(timeout=2.0) as client:
-            r = client.get(f"http://127.0.0.1:{local_port}/health")
-            local_ok = r.status_code == 200
-    except (httpx.HTTPError, OSError):
+    local_port_in_use_by_other = False
+    if not active:
         local_ok = False
+        if local_port_responding:
+            local_port_in_use_by_other = True
+            notes.append(
+                f"Local port {local_port} is already serving a local llama-server (not this Colab session); "
+                "pass --local-port 18081 for Colab to avoid port collision."
+            )
+    elif remote_healthy:
+        local_ok = local_port_responding
+    elif local_port_responding:
+        local_ok = False
+        local_port_in_use_by_other = True
+        notes.append(
+            f"Local port {local_port} is already serving a local llama-server (not this Colab session); "
+            "pass --local-port 18081 for Colab to avoid port collision."
+        )
 
     if remote_healthy and not local_ok:
         notes.append(
@@ -646,6 +1234,7 @@ def status_colab_server(
         usage_summary=usage_str,
         tunnel_command=tunnel_cmd,
         notes=notes,
+        local_port_in_use_by_other=local_port_in_use_by_other,
     )
 
 
@@ -655,7 +1244,9 @@ def stop_colab_server(session: str = DEFAULT_COLAB_SESSION) -> dict[str, Any]:
     if colab_bin is None:
         raise RuntimeError(f"`colab` CLI not found on PATH. {COLAB_INSTALL_HINT}")
     proc = _run_colab(colab_bin, ["stop", "-s", session], timeout=60.0)
+    _raise_if_colab_auth_prompt(proc)
     usage = _run_colab(colab_bin, ["usage"], timeout=30.0)
+    _raise_if_colab_auth_prompt(usage)
     return {
         "session": session,
         "stopped": proc.returncode == 0,

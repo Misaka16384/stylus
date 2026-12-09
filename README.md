@@ -3,7 +3,7 @@
 > **Whole-Manuscript LaTeX Readability Reviewer & Style-First Drafting Engine for Theoretical Physics**
 > Powered by **Comet** (*COndensed Matter Exposition Transformer*) — **`Comet-3.7-L-12B`** (PRL) & **`Comet-3.6-B-12B`** (PRB/PRX)
 
-[![Release](https://img.shields.io/badge/release-v4.1.3-blue)](https://github.com/Misaka16384/stylus/releases)
+[![Release](https://img.shields.io/badge/release-v4.2.0-blue)](https://github.com/Misaka16384/stylus/releases)
 [![License](https://img.shields.io/badge/license-Apache--2.0-green)](LICENSE)
 [![Python](https://img.shields.io/badge/python-%3E%3D3.11-blue)](#installation--agent-plugin-setup)
 [![Platforms](https://img.shields.io/badge/platform-Windows%20%7C%20macOS%20%7C%20Linux-lightgrey)](#local-serving-quickstart-llama-server-multi-lora)
@@ -23,7 +23,7 @@
 uvx --from "git+https://github.com/Misaka16384/stylus.git" stylus setup
 ```
 
-Auto-detects your installed coding agents (respecting existing native plugins via `managed_by_native_plugin`), probes your GPU/VRAM (**NVIDIA CUDA**, **AMD/Intel Vulkan** via Windows DXGI / `vulkaninfo` / Linux DRM, or **Apple Silicon** unified memory) & `llama-server` / Colab CLI, installs the **`/stylus`** & **`/stylus-setup`** skills + 11-tool MCP server, and optionally downloads & SHA-256-verifies **`Comet-3.7-L-12B`** + **`Comet-3.6-B-12B`** + **`google/gemma-4-12B` Base** GGUF.
+Auto-detects your installed coding agents (respecting existing native plugins via `managed_by_native_plugin`), probes your GPU/VRAM (**NVIDIA CUDA**, **AMD/Intel Vulkan** via Windows DXGI / `vulkaninfo` / Linux DRM, or **Apple Silicon** unified memory) & `llama-server` / Colab CLI, actively enumerates `llama-server --list-devices` + runs a fast 10–15s `llama-bench` micro-calibration (pinning discrete `--device Vulkan0`/`CUDA0` on dual-GPU laptops and setting a safe `--n-gpu-layers`, e.g. `38` on 8 GB Windows GPUs to avoid the 7.6× WDDM swap cliff), downloads & SHA-256-verifies **`Comet-3.7-L-12B`** + **`Comet-3.6-B-12B`** + **`google/gemma-4-12B` Base** GGUF, and saves your absolute model paths & calibrated profile to persistent config so **`stylus serve`** works in 1 command from any paper workspace.
 
 Or follow the **2-Step Decision Matrix**:
 
@@ -44,8 +44,8 @@ Or follow the **2-Step Decision Matrix**:
 | Your Hardware / Setup | How to Run | What You Get |
 |---|---|---|
 | **No GPU right now (Phase 1 Only)** | Ready immediately — run `/stylus` or `stylus scan-paper main.tex` | Whole-manuscript scan, notation/acronym audit, figure legibility & `check-build` need **0 GPU**. |
-| **Local GPU (`>= 8 GB` NVIDIA CUDA or AMD/Intel Vulkan) or Apple Silicon Mac (`>= 16 GB`)** | `stylus download-models --quant auto` + `stylus serve-cmd` | Auto-detects discrete GPU vendor/VRAM (Windows DXGI / Vulkan / CUDA / Metal), downloads & SHA-256-verifies Comet LoRAs + matching `google/gemma-4-12B` Base GGUF for fast private local drafting. |
-| **No local GPU + Google AI Pro / Colab** | `stylus colab-serve start --gpu T4` → `stylus colab-serve tunnel` | Auto-fetches Comet GGUFs from `v4.1.2` on Colab (zero local downloads); stop with `stylus colab-serve stop` (`0.00 CU/hr`). |
+| **Local GPU (`>= 8 GB` NVIDIA CUDA or AMD/Intel Vulkan) or Apple Silicon Mac (`>= 16 GB`)** | `stylus setup` *(or `stylus download-models --quant auto` + `stylus serve`)* | Auto-detects discrete GPUs (`--device Vulkan0`/`CUDA0`), runs fast `llama-bench` micro-calibration (safe `--n-gpu-layers`, e.g. `38` on 8 GB Windows GPUs), downloads & SHA-256-verifies Comet LoRAs + Base GGUF, and saves persistent config for 1-command **`stylus serve`** from any workspace. |
+| **No local GPU + Google AI Pro / Colab** | `stylus colab-serve start --gpu T4` → `stylus colab-serve tunnel` | Works on `google-colab-cli` `0.7.5` & `0.8.1+` (`colab new` + `colab exec`), defaults to fast datacenter download of `v4.1.2` Comet LoRAs, and auto-falls back to a private loopback **`exec_bridge`** forwarder if SSH returns HTTP 403; stop with `stylus colab-serve stop` (`0.00 CU/hr`). |
 | **No local GPU + Free Hosted** | Hugging Face Spaces ZeroGPU ([`deploy/hf_space/README.md`](deploy/hf_space/README.md)) | Local masking keeps equations private as `<MATH_k>` (`stylus draft --backend hf_space --base-url ...`). |
 
 ---
@@ -56,7 +56,7 @@ Or follow the **2-Step Decision Matrix**:
    - Runs `stylus detect-env`; on whole manuscripts executes **Phase 1 Macro Review** (`scan-paper` Layers A+B+C + multimodal typesetting/figure legibility review via `render-pages` with Two-Phase author confirmation or unattended `auto` mode — **zero GPU required**).
    - Runs **Phase 2 Micro Prose** paragraph-by-paragraph: distills raw drafts into a lossless Paragraph Skeleton IR with transparent `[[...]]` term locks, selects the strongest authentic journal voice under **Style-First Best-of-4 + Minimal-Span Surgical Repair**, verifies 100% `ENTAILED` claim fidelity against the deterministic audit checklist, and closes the compile loop via `stylus check-build` → `stylus render-pages`.
 2. **Deterministic Guardrail Layer (`stylus` CLI + `stylus-mcp` server, 11 tools)** — Zero LLM guesswork on structure, math, or citations:
-   - **Auto-Environment & Hardware Detection (`stylus detect-env`)**: detects workspace mode (`draft_only`, `physanchor_static`, `physanchor_full`), `.asr-rules.yaml`, PDF renderers (`pdftoppm` / `mutool` / `pypdfium2` / `fitz`), OS/architecture, GPU vendor & VRAM (**NVIDIA CUDA** via `nvidia-smi`, **AMD/Intel Vulkan** discrete GPUs via Windows DXGI / `vulkaninfo` / Linux DRM sysfs, or **Apple Silicon** Metal RAM), `llama-server` & local model readiness, recommended backend/quant/preset, and live `llama-server`, Google Colab CLI, or Hugging Face Spaces endpoints.
+   - **Auto-Environment, Hardware & Persistent Config Detection (`stylus detect-env`)**: detects workspace mode (`draft_only`, `physanchor_static`, `physanchor_full`), `.asr-rules.yaml`, PDF renderers (`pdftoppm` / `mutool` / `pypdfium2` / `fitz`), OS/architecture, GPU vendor & VRAM (**NVIDIA CUDA** via `nvidia-smi`, **AMD/Intel Vulkan** discrete GPUs via Windows DXGI / `vulkaninfo` / Linux DRM sysfs, or **Apple Silicon** Metal RAM), `llama-server` & `--list-devices` enumeration (`llama_devices`), persistent user/plugin config (`user_config_path`, `calibrated_device`, `calibrated_ngl`, cross-workspace `local_models` resolution), recommended backend/quant/preset, and live `llama-server`, Google Colab CLI, or Hugging Face Spaces endpoints.
    - **Multi-File Whole-Manuscript Scanner (`stylus scan-paper`)**: recursively resolves `\input`/`\include` + custom preamble macros across main text and optional Supplemental Material (`--sm`) for **Layer A** (symbol first-use definitions, main-text acronym reset independent of Abstract, vague metaphors vs. unpackable coined compounds, optional `.asr-rules.yaml`), **Layer B** (section/`\letterhead` tree, buried main results, formalism walls, SM bloat/dependence), and **Layer C** (figure captions, missing assets, subfigure label consistency, PDF readiness), exporting `paper_context.json`.
    - **PDF Page Renderer (`stylus render-pages`)**: renders compiled PDF pages to PNGs for multimodal equation-overflow, table-clipping, and figure-legibility inspection (zero color policing).
    - **Lossless LaTeX/Markdown Masker (`stylus mask` / `unmask`)**: brace-balanced placeholders (`<DMATH_k>`, `<MATH_k>`, `<CITE_k>`, `<REF_k>`, `<LABEL_k>`, `<MACRO_k>`, `<NUM_k>`, `<COMMENT_k>`) shared identically between training preprocessing and inference (UTF-8 and LF/CRLF safe).
@@ -81,7 +81,7 @@ Works identically on **Windows, macOS (Apple Silicon / Intel), and Linux** with 
 agy plugin install https://github.com/Misaka16384/stylus
 ```
 
-*(Bundles the `/stylus` and `/stylus-setup` skills plus the `stylus` MCP server automatically; also supports `/plugin install` or copying into `.agents/plugins/` / `~/.gemini/config/plugins/`.)*
+*(Bundles the `/stylus` and `/stylus-setup` skills plus the `stylus` MCP server automatically; also supports `/plugin install` or copying into `.agents/plugins/` / `~/.gemini/config/plugins/`. After `agy plugin install`, reload or restart the Antigravity App once for Stylus to appear in Customizations -> Installed — skills & MCP tools already work immediately in new turns.)*
 
 #### Claude Code *(CLI, VS Code, Desktop, Cowork — native `.claude-plugin/plugin.json` + `.claude-plugin/marketplace.json` + `.mcp.json` + `skills/`)*
 
@@ -119,7 +119,7 @@ Choose either zero-clone one-command installer:
 2. **Via Built-In Python Setup Wizard or Agent Installer (zero Node.js, cross-platform Windows / macOS / Linux):**
 
    ```bash
-   # Guided first-time setup wizard (agents + GPU/Colab check + optional model download):
+   # Guided first-time setup wizard (agents + GPU/Colab check + active calibration + optional model download):
    uvx --from "git+https://github.com/Misaka16384/stylus.git" stylus setup
 
    # Direct Skill (`/stylus` + `/stylus-setup`) + MCP installation:
@@ -133,7 +133,7 @@ Install globally as a `uv` tool (works from any manuscript directory out of the 
 
 ```bash
 uv tool install git+https://github.com/Misaka16384/stylus.git
-stylus --version   # Stylus 4.1.3 (Comet-3.7-L-12B / Comet-3.6-B-12B)
+stylus --version   # Stylus 4.2.0 (Comet-3.7-L-12B / Comet-3.6-B-12B)
 stylus --help
 ```
 
@@ -178,10 +178,18 @@ Zero-clone MCP JSON config (paste into **Claude Code, Cursor, Antigravity, Codex
 - **Global tool install (`uv tool install --with mcp git+https://github.com/Misaka16384/stylus.git`):** use `"command": "stylus-mcp"` and `"args": []` (pass `["--config", "/path/to/styles.yaml"]` or set `STYLUS_CONFIG` / `ASR_CONFIG` for custom configs).
 - Legacy `"asr-mcp"` works identically.
 
-### 4. Troubleshooting (Windows & Plugin Validation)
+### 4. Antigravity Install & Windows Troubleshooting
 
-1. **Transient Windows `rename ... Access is denied` during `agy plugin install`:** Windows Defender / antivirus scanners or IDE file watchers can briefly lock the freshly extracted plugin directory during atomic rename. Simply **re-run `agy plugin install https://github.com/Misaka16384/stylus` once** — it succeeds cleanly on retry.
-2. **Windows Git behind a corporate or custom-CA HTTPS proxy (`schannel: SEC_E_UNTRUSTED_ROOT`):** Git for Windows defaults to `schannel`, which can reject custom proxy certificates during `agy plugin install` or `uvx --from git+...`. Switch Git to OpenSSL for the current shell without modifying global git config:
+1. **Windows Safe Upgrade Sequence (preventing `stylus-mcp.exe` folder-lock errors):** On Windows, the running `stylus-mcp.exe` process holds the plugin directory as its current working directory (`cwd`), which can cause in-place `agy plugin uninstall` / reinstall to fail with `Access is denied`. Always disable first so `stylus-mcp` exits cleanly:
+   ```powershell
+   agy plugin disable stylus
+   # Wait ~2s for stylus-mcp to exit (or close Antigravity), then:
+   agy plugin uninstall stylus
+   agy plugin install https://github.com/Misaka16384/stylus
+   ```
+2. **Antigravity App Sidebar Cache Note:** After `agy plugin install`, reload or restart the Antigravity App once for Stylus to appear in **Customizations -> Installed** (skills & MCP tools already work immediately in new turns).
+3. **Transient Windows `rename ... Access is denied` during `agy plugin install`:** Windows Defender / antivirus scanners or IDE file watchers can briefly lock the freshly extracted plugin directory during atomic rename. Simply **re-run `agy plugin install https://github.com/Misaka16384/stylus` once** — it succeeds cleanly on retry.
+4. **Windows Git behind a corporate or custom-CA HTTPS proxy (`schannel: SEC_E_UNTRUSTED_ROOT`):** Git for Windows defaults to `schannel`, which can reject custom proxy certificates during `agy plugin install` or `uvx --from git+...`. Switch Git to OpenSSL for the current shell without modifying global git config:
    - **PowerShell:**
      ```powershell
      $env:GIT_CONFIG_COUNT = "1"
@@ -192,7 +200,7 @@ Zero-clone MCP JSON config (paste into **Claude Code, Cursor, Antigravity, Codex
      ```bash
      export GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=http.sslBackend GIT_CONFIG_VALUE_0=openssl
      ```
-3. **Expected 3 multi-ecosystem warnings under `agy plugin validate --strict`:** Stylus intentionally ships `.mcp.json` (Claude Code / Cursor), `mcp.json` (OpenAI Codex / portable), and root `plugin.json` (OpenAI Codex / portable) alongside `.antigravity-plugin/plugin.json` and `mcp_config.json`. Under `agy plugin validate --strict`, those 3 sibling manifests trigger expected multi-ecosystem warnings; standard `agy plugin validate` exits `0` with zero errors, and both `SKILL.md` bodies are strictly `< 24 KB` (zero silent truncation).
+5. **Expected 3 multi-ecosystem warnings under `agy plugin validate --strict`:** Stylus intentionally ships `.mcp.json` (Claude Code / Cursor), `mcp.json` (OpenAI Codex / portable), and root `plugin.json` (OpenAI Codex / portable) alongside `.antigravity-plugin/plugin.json` and `mcp_config.json`. Under `agy plugin validate --strict`, those 3 sibling manifests trigger expected multi-ecosystem warnings; standard `agy plugin validate` exits `0` with zero errors, and both `SKILL.md` bodies are strictly `< 24 KB` (zero silent truncation).
 
 ---
 
@@ -276,13 +284,13 @@ ln -sf gemma-4-12B-Q4_K_M.gguf models/base.gguf
 
 ### Zero-Local-GPU Quickstart (`stylus colab-serve`)
 
-No local GPU and don't want to download 7 GB locally? If you have a **Google AI Pro / Ultra (Gemini)** or **Google Colab** subscription, **`stylus colab-serve start`** automatically fetches **`google/gemma-4-12B` Base** *and* both **`Comet-3.7-L-12B`** / **`Comet-3.6-B-12B`** GGUFs directly from GitHub Releases `v4.1.2` onto an on-demand Colab GPU and tunnels it privately to `http://127.0.0.1:8080`:
+No local GPU and don't want to download 7 GB locally? If you have a **Google AI Pro / Ultra (Gemini)** or **Google Colab** subscription, **`stylus colab-serve start`** (compatible with both **`google-colab-cli` `0.7.5` and `0.8.1+`** via `colab new` + `colab exec`) automatically fetches **`google/gemma-4-12B` Base** *and* both **`Comet-3.7-L-12B`** / **`Comet-3.6-B-12B`** GGUFs directly from GitHub Releases `v4.1.2` on Colab's datacenter link and forwards it privately to `http://127.0.0.1:8080` (automatically falling back to a private loopback **`exec_bridge`** HTTP forwarder if `colab ssh --proxy-mode` returns HTTP 403):
 
 ```bash
 uv tool install --with keyrings.alt google-colab-cli
 colab login
-stylus colab-serve start --gpu T4 --no-json   # auto-fetches Comet v4.1.2 GGUFs if local files are absent
-stylus colab-serve tunnel                     # run in a second terminal (Colab :18080 -> local :8080)
+stylus colab-serve start --gpu T4 --no-json   # defaults to fast datacenter download of Comet v4.1.2 GGUFs
+stylus colab-serve tunnel                     # run in a second terminal (--transport auto|ssh|exec_bridge)
 # ... draft normally with `stylus draft` or `stylus-mcp` ...
 stylus colab-serve stop --no-json             # stop immediately when done (0.00 CU/hr!)
 ```
@@ -293,6 +301,22 @@ stylus colab-serve stop --no-json             # stop immediately when done (0.00
 
 Ollama `>= 0.34.1` removed Modelfile `ADAPTER` support. Run **`llama-server` (`llama.cpp >= 1.1`)** to serve **1 shared Base GGUF + multiple hot-swapped Comet LoRA adapters** with concurrent Best-of-N batching.
 
+### Persistent User/Plugin Config + 1-Command `stylus serve`
+
+Running **`stylus setup`** once automatically calibrates and persists your local serving profile:
+
+1. **Active Device Enumeration & Fast Micro-Calibration:** Probes `llama-server --list-devices` to pin the discrete GPU (`--device Vulkan0` / `CUDA0`) on dual-GPU laptops (avoiding slow integrated iGPUs), then runs a fast **10–15s `llama-bench` micro-calibration** to pick a safe `--n-gpu-layers` (e.g., **`38`** on 8 GB Windows GPUs with 2 × 125 MiB LoRAs + 2-slot `q8_0` KV to avoid the **7.6× WDDM shared-memory swap cliff**!).
+2. **Cross-Workspace Persistence:** Saves your absolute model/LoRA paths and calibrated profile to persistent user/plugin config (resolution order: `$STYLUS_CONFIG_DIR/config.json` → Antigravity/Codex `$PLUGIN_DATA/config.json` → `~/.gemini/antigravity/plugin_data/stylus/config.json` → `%APPDATA%\stylus\config.json` on Windows or `~/.config/stylus/config.json` on macOS/Linux).
+3. **1-Command Launch From Any Paper Directory:** Open any `.tex` manuscript workspace and run **`stylus serve`** — it automatically loads your persisted absolute model paths, calibrated `--device`, and `--n-gpu-layers`!
+
+```bash
+# Launch llama-server immediately from any paper workspace using your calibrated persistent config:
+stylus serve
+# Preview the resolved command without spawning, or override calibrated settings on the fly:
+stylus serve --dry-run
+stylus serve --device Vulkan0 --n-gpu-layers 38 --port 8080
+```
+
 ### Critical `llama.cpp >= 1.1` Rules
 
 1. **Base checkpoint ONLY:** Always load `google/gemma-4-12B` Base GGUF — **never** `gemma-4-12B-it`.
@@ -300,17 +324,18 @@ Ollama `>= 0.34.1` removed Modelfile `ADAPTER` support. Run **`llama-server` (`l
    `--lora models/loras/comet-3.7-L-12B-f16.gguf,models/loras/comet-3.6-B-12B-f16.gguf`
    *(Repeating `--lora` twice drops the first adapter! In Windows PowerShell, wrap the comma-separated list in double quotes `"..."` so `,` is not parsed as PowerShell's array operator.)*
 3. **Context per slot:** `--ctx-size` is split across `--parallel` slots. Always keep `ctx_size / parallel >= 1024` (e.g., `--ctx-size 4096 --parallel 4` or `--ctx-size 2048 --parallel 2`) with `--flash-attn on --cache-type-k q8_0 --cache-type-v q8_0`.
+4. **Dual-GPU & 8 GB Windows WDDM safety:** Pin your discrete GPU via `--device Vulkan0` / `CUDA0` on dual-GPU laptops and keep `--n-gpu-layers 38` (or your `stylus setup` calibrated value) on 8 GB Windows GPUs so desktop VRAM + 2 × 125 MiB LoRAs never spill across the 7.6× WDDM shared-memory cliff.
 
 ### Hardware & Quantization Matrix
 
 | Platform / Hardware Tier | Recommended Base Model (`google/gemma-4-12B`) | Preset / Backend | Key Flags | Memory & Verified Benchmark |
 |---|---|---|---|---|
-| **8 GB Discrete GPU** *(Windows/Linux: NVIDIA CUDA, AMD RDNA / Intel Vulkan)* | `gemma-4-12B-IQ4_XS.gguf` (6.18 GiB) | `--preset 8gb` | `--n-gpu-layers 99 --ctx-size 2048 --parallel 2` | Verified **7,308 MiB** VRAM, **64/64 (100.0%)** pass (`prose_penalty = 0.0`, zero drop vs. bf16) |
-| **8 GB Discrete GPU — Tight Desktop Fallback** *(if OS desktop uses >1 GB VRAM)* | `gemma-4-12B-Q3_K_M.gguf` (5.67 GiB) | `--preset 8gb` | `--n-gpu-layers 99 --ctx-size 2048 --parallel 2` | Verified **6,786 MiB** VRAM, **98.4%** cand pass / **100%** Pass@4 |
+| **8 GB Discrete GPU** *(Windows/Linux: NVIDIA CUDA, AMD RDNA / Intel Vulkan)* | `gemma-4-12B-IQ4_XS.gguf` (6.18 GiB) | `--preset 8gb` | `--n-gpu-layers 38 --ctx-size 2048 --parallel 2` *(+ `--device Vulkan0`/`CUDA0` on dual-GPU laptops)* | Safe pre-cliff default avoiding Windows 7.6× WDDM swap cliff with 2 LoRAs + 2-slot `q8_0` KV (verified **64/64 (100.0%)** pass; headless Linux 8 GB can use `99`) |
+| **8 GB Discrete GPU — Tight Desktop Fallback** *(if OS desktop uses >1 GB VRAM)* | `gemma-4-12B-Q3_K_M.gguf` (5.67 GiB) | `--preset 8gb` | `--n-gpu-layers 38 --ctx-size 2048 --parallel 2` | Verified **6,786 MiB** VRAM, **98.4%** cand pass / **100%** Pass@4 |
 | **16 GB Apple Silicon Mac** *(M1/M2/M3/M4, Metal unified memory)* | `gemma-4-12B-IQ4_XS.gguf` (6.18 GiB) | `--preset apple-16gb` | `--n-gpu-layers 99 --ctx-size 2048 --parallel 2` | ~7.3 GB unified memory (headroom for macOS + editor) |
 | **12–24 GB+ Discrete GPU** *(Windows/Linux: CUDA / Vulkan / ROCm)* **or 24 GB+ Apple Silicon Mac** *(Metal)* | `gemma-4-12B-Q4_K_M.gguf` (6.87 GiB) | `--preset 12gb` *(or `default`)* | `--n-gpu-layers 99 --ctx-size 4096 --parallel 4` | Verified **8,376 MiB** VRAM, **64/64 (100.0%)** pass, ~10–13 s per Best-of-4 |
 | **CPU-Only Fallback** *(Windows / macOS / Linux, 16+ GB RAM)* | `gemma-4-12B-IQ4_XS.gguf` or `Q4_K_M.gguf` | `--preset cpu` | `--n-gpu-layers 0 --ctx-size 2048 --parallel 1` | Works without a GPU (slower; consider `--n 2`) |
-| **Cloud — On-Demand Google Colab** *(T4 16 GB / L4 24 GB)* | `gemma-4-12B-Q4_K_M.gguf` | `stylus colab-serve` | Auto-fetches Comet `v4.1.2` GGUFs; SSH tunnel `:18080` → `:8080` | Fast ~7 s binary boot, zero local GPU or downloads |
+| **Cloud — On-Demand Google Colab** *(T4 16 GB / L4 24 GB)* | `gemma-4-12B-Q4_K_M.gguf` | `stylus colab-serve` | `colab new` + `colab exec`; datacenter `v4.1.2` LoRAs; auto SSH / loopback `exec_bridge` `:18080` → `:8080` | Fast ~7 s binary boot, zero local GPU or downloads |
 | **Cloud — Hugging Face Spaces (ZeroGPU)** *(no local GPU required)* | `google/gemma-4-12B` Base (bf16 PEFT) | `--backend hf_space` ([`deploy/hf_space/`](deploy/hf_space/)) | Local masking before HTTP; optional `HF_TOKEN` | Space only sees `<MATH_k>` placeholders |
 
 ### Install & Launch `llama-server`
@@ -319,17 +344,18 @@ Ollama `>= 0.34.1` removed Modelfile `ADAPTER` support. Run **`llama-server` (`l
 - **Windows:** `winget install ggml.llamacpp` or download the official prebuilt `llama.cpp` CUDA/Vulkan GitHub Release `.zip` and add it to `PATH`.
 - **Linux:** Download the official prebuilt `llama.cpp` GitHub Release tarball (`cuda` for NVIDIA, `vulkan` for AMD/Intel GPUs — no ROCm needed, or CPU) and add to `PATH`, or build with CMake (`-DGGML_CUDA=ON`, `-DGGML_VULKAN=ON`, or `-DGGML_HIP=ON`).
 
-Generate the exact launch command for your hardware preset and shell (`--shell auto` selects PowerShell on Windows and POSIX on macOS/Linux):
+Launch directly with **`stylus serve`** (reads your calibrated persistent config) or print the exact launch command for any preset/device/shell via **`stylus serve-cmd`** (`--shell auto` selects PowerShell on Windows and POSIX on macOS/Linux):
 
 ```bash
-stylus serve-cmd                    # default preset from configs/styles.yaml (ctx=4096, parallel=4)
-stylus serve-cmd --preset 8gb       # 8 GB discrete GPU (ctx=2048, parallel=2)
-stylus serve-cmd --preset apple-16gb  # 16 GB Apple Silicon Mac (ctx=2048, parallel=2)
-stylus serve-cmd --preset 12gb      # 12–24 GB+ GPU or 24 GB+ Mac (ctx=4096, parallel=4)
-stylus serve-cmd --preset cpu       # CPU-only fallback (--n-gpu-layers 0, parallel=1)
+stylus serve                                     # 1-command launcher from any workspace (uses calibrated config!)
+stylus serve-cmd                                 # print resolved command (uses calibrated config or default preset)
+stylus serve-cmd --preset 8gb                    # 8 GB discrete GPU (--n-gpu-layers 38, ctx=2048, parallel=2)
+stylus serve-cmd --preset apple-16gb             # 16 GB Apple Silicon Mac (ctx=2048, parallel=2)
+stylus serve-cmd --preset 12gb                   # 12–24 GB+ GPU or 24 GB+ Mac (ctx=4096, parallel=4)
+stylus serve-cmd --preset cpu                    # CPU-only fallback (--n-gpu-layers 0, parallel=1)
 
-# Override shell or base GGUF path explicitly:
-stylus serve-cmd --preset 8gb --shell powershell --model models/gemma-4-12B-IQ4_XS.gguf
+# Pin discrete GPU device, layer count, shell, or base GGUF path explicitly:
+stylus serve-cmd --preset 8gb --device Vulkan0 --n-gpu-layers 38 --shell powershell --model models/gemma-4-12B-IQ4_XS.gguf
 ```
 
 **Direct Copy-Paste — macOS (Metal) / Linux (CUDA or Vulkan), 8 GB GPU or 16 GB Mac:**
@@ -349,12 +375,13 @@ llama-server \
   --port 8080
 ```
 
-**Direct Copy-Paste — Windows PowerShell (CUDA / Vulkan), 8 GB GPU:**
+**Direct Copy-Paste — Windows PowerShell (CUDA / Vulkan), 8 GB GPU (safe pre-cliff default):**
 
 ```powershell
 llama-server `
   --model models/base.gguf `
-  --n-gpu-layers 99 `
+  --device Vulkan0 `
+  --n-gpu-layers 38 `
   --ctx-size 2048 `
   --parallel 2 `
   --flash-attn on `
@@ -366,9 +393,9 @@ llama-server `
   --port 8080
 ```
 
-*(For 12–24 GB+ GPUs or 24 GB+ Apple Silicon Macs with `Q4_K_M`, use `--ctx-size 4096 --parallel 4`; for CPU-only, use `--n-gpu-layers 0 --ctx-size 2048 --parallel 1`.)*
+*(Omit or adjust `--device` for single-GPU / CUDA machines; for 12–24 GB+ GPUs or 24 GB+ Apple Silicon Macs with `Q4_K_M`, use `--n-gpu-layers 99 --ctx-size 4096 --parallel 4`; for CPU-only, use `--n-gpu-layers 0 --ctx-size 2048 --parallel 1`.)*
 
-Verify OS, workspace detection, and server readiness:
+Verify OS, workspace detection, persistent config, and server readiness:
 
 ```bash
 stylus detect-env --no-json
@@ -384,9 +411,10 @@ Confirm `server: http://127.0.0.1:8080 (reachable, 2 LoRA(s))` *(or `(reachable,
 
 Backed by [`google-colab-cli`](https://pypi.org/project/google-colab-cli/) for **Google AI Pro / Ultra (Gemini)** and **Colab** subscribers across Windows, macOS, and Linux:
 
-- **Zero local weights required:** If `models/loras/comet-3.7-L-12B-f16.gguf` or `comet-3.6-B-12B-f16.gguf` are absent locally, `stylus colab-serve start` automatically downloads them on Colab directly from GitHub Releases `v4.1.2` (or uploads your local GGUFs if present; explicit `--prl-url` / `--prb-url` also supported).
+- **Works across `google-colab-cli` `0.7.5` and `0.8.1+`:** Allocates/reuses runtimes via `colab new` and runs bootstrap/health probes via `colab exec` (zero `colab start` or unsupported `colab ssh -- <cmd>` errors, and `stdin=DEVNULL` prevents OAuth stdin hangs).
+- **Fast datacenter LoRA download by default:** Always downloads SHA-256-verified official `v4.1.2` Comet LoRAs directly onto Colab in ~2s instead of slow ~250 MB local uploads (local files are uploaded only when explicitly passed via `--prl-lora` / `--prb-lora`; custom `--prl-url` / `--prb-url` also supported).
+- **Automatic SSH + Private Loopback `exec_bridge` Tunnel:** `stylus colab-serve tunnel --transport auto|ssh|exec_bridge` probes OpenSSH `ProxyCommand` (`colab ssh --proxy-mode`) and automatically falls back to a private loopback **`exec_bridge`** HTTP forwarder (`http://127.0.0.1:8080` → Colab `127.0.0.1:18080`) whenever `colab ssh --proxy-mode` returns HTTP 403!
 - **Fast ~7 s boot & SM auto-tuning:** Fetches official prebuilt `llama.cpp` Ubuntu CUDA binaries + `gemma-4-12B-Q4_K_M.gguf` on Colab's datacenter link; automatically uses `--flash-attn off` on Turing T4 (SM 7.5) and `--flash-attn on --cache-type-k q8_0 --cache-type-v q8_0` on L4/A100/G4 (SM `>= 8.0`).
-- **Zero `styles.yaml` edits:** Remote `llama-server` listens on `127.0.0.1:18080` and tunnels privately to `http://127.0.0.1:8080` via OpenSSH `ProxyCommand` (`colab ssh --proxy-mode`).
 
 ```bash
 # 1. One-time install & Google/Gemini login
@@ -396,8 +424,8 @@ colab login
 # 2. Boot multi-LoRA llama-server on Colab T4 (~1.3 CU/hr) or L4 (~2.7 CU/hr)
 stylus colab-serve start --gpu T4 --no-json   # or --gpu L4
 
-# 3. Open private SSH tunnel (in a second terminal; or print command via `stylus colab-serve cmd`)
-stylus colab-serve tunnel
+# 3. Open private loopback tunnel (second terminal; auto-selects SSH or exec_bridge fallback on HTTP 403)
+stylus colab-serve tunnel [--transport auto|ssh|exec_bridge]
 
 # 4. Draft normally — zero config changes!
 stylus detect-env --no-json
@@ -434,12 +462,15 @@ To use HF Spaces with `stylus-mcp` and `stylus detect-env`, set `serving.backend
 All CLI commands normalize UTF-8 and LF/CRLF line endings automatically across Windows, macOS, and Linux. Every `stylus` command works identically under the backward-compatible `asr` alias.
 
 ```bash
-# Version, organized help panels, first-time wizard, model downloader, workspace/hardware check & agent installer
+# Version, organized help panels, first-time wizard, model downloader, serving, workspace/hardware check & agent installer
 stylus --version
 stylus --help
 stylus setup [--non-interactive] [--agent auto|...] [--backend auto|local|colab|hf_space|phase1_only] \
   [--quant auto|Q4_K_M|IQ4_XS|Q3_K_M] [--with-mcp | --no-mcp] [--download | --no-download] [--force] [--dry-run] [--json]
 stylus download-models [--quant auto|Q4_K_M|IQ4_XS|Q3_K_M] [--dry-run] [--json]
+stylus serve [--preset default|12gb|8gb|apple-16gb|cpu] [--device Vulkan0] [--n-gpu-layers 38] [--model PATH] [--port 8080] [--dry-run]
+stylus serve-cmd [--preset default|12gb|8gb|apple-16gb|cpu] [--device Vulkan0] [--n-gpu-layers 38] [--shell auto|posix|powershell] [--model PATH]
+stylus colab-serve start|tunnel|status|cmd|stop [--gpu T4|L4] [--transport auto|ssh|exec_bridge] [--no-json]
 stylus detect-env [WORKSPACE] [--no-check-server] [--json | --no-json]
 stylus styles [--json]
 stylus install-agent [--agent auto|claude|antigravity|codex|cursor|copilot|windsurf|opencode|generic|all] \

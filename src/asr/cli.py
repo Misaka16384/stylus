@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import shutil
 import subprocess
 import sys
 from pathlib import Path
@@ -15,8 +16,14 @@ import yaml
 from pydantic import ValidationError
 
 from asr import __version__
+from asr import colab as asr_colab
 from asr.audit import audit_draft, check_skeleton_drift
-from asr.backend import SERVE_PRESETS, SERVE_SHELLS, format_llama_server_shell
+from asr.backend import (
+    SERVE_PRESETS,
+    SERVE_SHELLS,
+    build_llama_server_command,
+    format_llama_server_shell,
+)
 from asr.build_check import SUPPORTED_ENGINES, BuildCheckReport, check_latex_build
 from asr.colab import (
     DEFAULT_BASE_GGUF_REPO,
@@ -67,6 +74,7 @@ from asr.setup_wizard import (
     format_setup_report_human,
     run_setup_wizard,
 )
+from asr.user_config import load_user_config
 from asr.validator import validate_candidate
 
 PANEL_REVIEW = "Manuscript Review (Phase 1)"
@@ -143,7 +151,7 @@ def _load_cfg(config_path: Optional[Path]) -> AppConfig:
         typer.echo(f"Error: expected a config file but got a directory: {path}", err=True)
         raise typer.Exit(code=1)
     try:
-        return load_config(path)
+        return load_config(config_path)
     except (yaml.YAMLError, ValidationError, ValueError, OSError) as exc:
         typer.echo(f"Error: invalid config file ({path}): {exc}", err=True)
         raise typer.Exit(code=1)
@@ -1243,6 +1251,141 @@ def styles(
         typer.echo(f"{name:10s}  [lora_id={p.lora_id}]  {p.display_name} — {p.description}")
 
 
+@app.command("serve", rich_help_panel=PANEL_SERVING)
+def serve_launcher_cmd(
+    config_path: Annotated[
+        Optional[Path],
+        typer.Option("--config", "-c", help="Path to styles.yaml config."),
+    ] = None,
+    preset: Annotated[
+        Optional[str],
+        typer.Option(
+            "--preset",
+            "-p",
+            help="Optional hardware preset override: default | 8gb | 12gb | apple-16gb | cpu.",
+        ),
+    ] = None,
+    device: Annotated[
+        Optional[str],
+        typer.Option(
+            "--device",
+            help="Optional explicit llama-server --device override (e.g. Vulkan0, CUDA0).",
+        ),
+    ] = None,
+    n_gpu_layers: Annotated[
+        Optional[int],
+        typer.Option(
+            "--n-gpu-layers",
+            "--ngl",
+            help="Optional explicit --n-gpu-layers override (e.g. 38 for 8 GB Windows GPUs).",
+        ),
+    ] = None,
+    model_path: Annotated[
+        Optional[str],
+        typer.Option("--model", "-m", help="Optional google/gemma-4-12B Base GGUF path override."),
+    ] = None,
+    host: Annotated[
+        Optional[str],
+        typer.Option("--host", help="Optional bind host override (default: calibrated config or 127.0.0.1)."),
+    ] = None,
+    port: Annotated[
+        Optional[int],
+        typer.Option("--port", help="Optional bind port override (default: calibrated config or 8080)."),
+    ] = None,
+    shell: Annotated[
+        str,
+        typer.Option(
+            "--shell",
+            help="Shell syntax for printing the resolved command: auto | posix | powershell.",
+        ),
+    ] = "auto",
+    dry_run: Annotated[
+        bool,
+        typer.Option(
+            "--dry-run",
+            help="Print the resolved calibrated `llama-server` command without launching it.",
+        ),
+    ] = False,
+) -> None:
+    """Launch local multi-LoRA `llama-server` in 1 command using saved calibrated config (`stylus setup`)."""
+    if preset is not None and preset not in SERVE_PRESETS:
+        valid = ", ".join(SERVE_PRESETS.keys())
+        typer.echo(f"Error: invalid --preset '{preset}'. Expected one of: {valid}.", err=True)
+        raise typer.Exit(code=2)
+    if shell not in SERVE_SHELLS:
+        valid = ", ".join(SERVE_SHELLS)
+        typer.echo(f"Error: invalid --shell '{shell}'. Expected one of: {valid}.", err=True)
+        raise typer.Exit(code=2)
+    if n_gpu_layers is not None and n_gpu_layers < 0:
+        typer.echo(f"Error: --n-gpu-layers must be >= 0, got {n_gpu_layers}.", err=True)
+        raise typer.Exit(code=2)
+    if port is not None and not (1 <= port <= 65535):
+        typer.echo(f"Error: --port must be between 1 and 65535, got {port}.", err=True)
+        raise typer.Exit(code=2)
+
+    cfg = _load_cfg(config_path)
+    user_cfg = load_user_config() if config_path is None else None
+
+    cmd = build_llama_server_command(
+        cfg,
+        preset=preset,
+        model_path=model_path,
+        device=device,
+        n_gpu_layers=n_gpu_layers,
+        host=host,
+        port=port,
+        user_config=user_cfg,
+    )
+    formatted = format_llama_server_shell(
+        cfg,
+        preset=preset,
+        shell=shell,
+        model_path=model_path,
+        device=device,
+        n_gpu_layers=n_gpu_layers,
+        host=host,
+        port=port,
+        user_config=user_cfg,
+    )
+
+    if dry_run:
+        typer.echo(formatted)
+        return
+
+    raw_bin = cmd[0]
+    bin_path = Path(raw_bin).expanduser()
+    resolved_bin = str(bin_path) if bin_path.is_file() else shutil.which(raw_bin)
+    if not resolved_bin:
+        typer.echo(
+            f"Error: `llama-server` binary not found ({raw_bin}). "
+            "Run `stylus setup` or `stylus download-models` first (and install llama.cpp).",
+            err=True,
+        )
+        raise typer.Exit(code=1)
+
+    model_idx = cmd.index("--model") + 1 if "--model" in cmd else -1
+    resolved_model = cmd[model_idx] if 0 <= model_idx < len(cmd) else cfg.serving.base_model_gguf
+    if not Path(resolved_model).expanduser().is_file():
+        typer.echo(
+            f"Error: base model GGUF not found at '{resolved_model}'. "
+            "Run `stylus setup` or `stylus download-models` first.",
+            err=True,
+        )
+        raise typer.Exit(code=1)
+
+    launch_cmd = [resolved_bin, *cmd[1:]]
+    typer.echo(formatted)
+    try:
+        proc = subprocess.run(launch_cmd, check=False)
+    except KeyboardInterrupt:
+        return
+    except OSError as exc:
+        typer.echo(f"Error: failed to launch llama-server: {exc}", err=True)
+        raise typer.Exit(code=1)
+    if proc.returncode != 0:
+        raise typer.Exit(code=proc.returncode)
+
+
 @app.command("serve-cmd", rich_help_panel=PANEL_SERVING)
 def serve_cmd(
     config_path: Annotated[
@@ -1250,13 +1393,28 @@ def serve_cmd(
         typer.Option("--config", "-c", help="Path to styles.yaml config."),
     ] = None,
     preset: Annotated[
-        str,
+        Optional[str],
         typer.Option(
             "--preset",
             "-p",
-            help="Hardware preset: default | 8gb | 12gb | apple-16gb | cpu.",
+            help="Hardware preset: default | 8gb | 12gb | apple-16gb | cpu (default: calibrated config or 'default').",
         ),
-    ] = "default",
+    ] = None,
+    device: Annotated[
+        Optional[str],
+        typer.Option(
+            "--device",
+            help="Optional llama-server --device pin (e.g. Vulkan0, CUDA0).",
+        ),
+    ] = None,
+    n_gpu_layers: Annotated[
+        Optional[int],
+        typer.Option(
+            "--n-gpu-layers",
+            "--ngl",
+            help="Optional explicit --n-gpu-layers override (e.g. 38 for 8 GB Windows GPUs).",
+        ),
+    ] = None,
     shell: Annotated[
         str,
         typer.Option(
@@ -1270,7 +1428,7 @@ def serve_cmd(
     ] = None,
 ) -> None:
     """Print the recommended `llama-server` multi-LoRA launch command for Comet-3.7-L-12B and Comet-3.6-B-12B."""
-    if preset not in SERVE_PRESETS:
+    if preset is not None and preset not in SERVE_PRESETS:
         valid = ", ".join(SERVE_PRESETS.keys())
         typer.echo(f"Error: invalid --preset '{preset}'. Expected one of: {valid}.", err=True)
         raise typer.Exit(code=2)
@@ -1278,8 +1436,22 @@ def serve_cmd(
         valid = ", ".join(SERVE_SHELLS)
         typer.echo(f"Error: invalid --shell '{shell}'. Expected one of: {valid}.", err=True)
         raise typer.Exit(code=2)
+    if n_gpu_layers is not None and n_gpu_layers < 0:
+        typer.echo(f"Error: --n-gpu-layers must be >= 0, got {n_gpu_layers}.", err=True)
+        raise typer.Exit(code=2)
     cfg = _load_cfg(config_path)
-    typer.echo(format_llama_server_shell(cfg, preset=preset, shell=shell, model_path=model_path))
+    user_cfg = load_user_config() if config_path is None else None
+    typer.echo(
+        format_llama_server_shell(
+            cfg,
+            preset=preset,
+            shell=shell,
+            model_path=model_path,
+            device=device,
+            n_gpu_layers=n_gpu_layers,
+            user_config=user_cfg,
+        )
+    )
 
 
 @app.command("install-agent", rich_help_panel=PANEL_SERVING)
@@ -1572,6 +1744,13 @@ def setup_cmd(
             help="Install loose skill and MCP files even when a native plugin installation is already detected.",
         ),
     ] = False,
+    calibrate: Annotated[
+        bool,
+        typer.Option(
+            "--calibrate/--no-calibrate",
+            help="Run active llama-server device enumeration and fast llama-bench micro-calibration for local GPU setup.",
+        ),
+    ] = True,
     non_interactive: Annotated[
         bool,
         typer.Option(
@@ -1642,6 +1821,7 @@ def setup_cmd(
             download=download,
             dry_run=dry_run,
             force=force,
+            calibrate=calibrate,
             models_dir=models_dir,
             base_repo=base_repo,
             config_path=config_path,
@@ -1668,8 +1848,8 @@ colab_app = typer.Typer(
     name="colab-serve",
     help=(
         "On-demand Google Colab GPU serving via `google-colab-cli` for Comet-3.7-L-12B (PRL) and "
-        "Comet-3.6-B-12B (PRB/PRX) — zero local GPU or local weights required (auto-fetches "
-        "Stylus v4.1.2 GitHub Release GGUFs when absent locally)."
+        "Comet-3.6-B-12B (PRB/PRX) — zero local GPU or local weights required (downloads Stylus "
+        "v4.1.2 GitHub Release GGUFs directly on Colab by default)."
     ),
     no_args_is_help=True,
 )
@@ -1682,19 +1862,19 @@ def colab_serve_start_cmd(
     gpu: Annotated[str, typer.Option("--gpu", "-g", help="Colab GPU: T4 (~1.3 CU/hr) | L4 (~2.7 CU/hr) | A100 | G4.")] = DEFAULT_COLAB_GPU,
     quant: Annotated[str, typer.Option("--quant", "-q", help="Base GGUF quantization: Q4_K_M | IQ4_XS | Q3_K_M.")] = "Q4_K_M",
     base_repo: Annotated[str, typer.Option("--base-repo", help="Hugging Face repo for google/gemma-4-12B Base GGUF.")] = DEFAULT_BASE_GGUF_REPO,
-    local_port: Annotated[int, typer.Option("--local-port", help="Local port for SSH tunnel (8080 matches styles.yaml).")] = DEFAULT_LOCAL_PORT,
+    local_port: Annotated[int, typer.Option("--local-port", help="Local port for SSH / exec_bridge tunnel (8080 matches styles.yaml).")] = DEFAULT_LOCAL_PORT,
     remote_port: Annotated[int, typer.Option("--remote-port", help="Remote port on Colab (18080 avoids Colab proxy on 8080).")] = DEFAULT_REMOTE_PORT,
     ctx_size: Annotated[int, typer.Option("--ctx-size", help="Total context size across parallel slots.")] = 4096,
     parallel: Annotated[int, typer.Option("--parallel", help="Concurrent Best-of-N slots.")] = 4,
-    prl_lora: Annotated[Optional[Path], typer.Option("--prl-lora", help="Local Comet-3.7-L-12B PRL LoRA GGUF path (default: styles.yaml; auto-falls back to Release URL if absent).")] = None,
-    prb_lora: Annotated[Optional[Path], typer.Option("--prb-lora", help="Local Comet-3.6-B-12B PRB/PRX LoRA GGUF path (default: styles.yaml; auto-falls back to Release URL if absent).")] = None,
-    prl_url: Annotated[Optional[str], typer.Option("--prl-url", help="Direct URL to fetch Comet-3.7-L-12B PRL LoRA on Colab (defaults to Stylus v4.1.2 GitHub Release if local file is missing).")] = None,
-    prb_url: Annotated[Optional[str], typer.Option("--prb-url", help="Direct URL to fetch Comet-3.6-B-12B PRB/PRX LoRA on Colab (defaults to Stylus v4.1.2 GitHub Release if local file is missing).")] = None,
+    prl_lora: Annotated[Optional[Path], typer.Option("--prl-lora", help="Custom local PRL LoRA GGUF to upload (omit to download official Comet-3.7-L-12B Release GGUF directly on Colab).")] = None,
+    prb_lora: Annotated[Optional[Path], typer.Option("--prb-lora", help="Custom local PRB/PRX LoRA GGUF to upload (omit to download official Comet-3.6-B-12B Release GGUF directly on Colab).")] = None,
+    prl_url: Annotated[Optional[str], typer.Option("--prl-url", help="Direct URL to fetch PRL LoRA on Colab (defaults to Stylus v4.1.2 GitHub Release unless --prl-lora is passed).")] = None,
+    prb_url: Annotated[Optional[str], typer.Option("--prb-url", help="Direct URL to fetch PRB/PRX LoRA on Colab (defaults to Stylus v4.1.2 GitHub Release unless --prb-lora is passed).")] = None,
     shell: Annotated[str, typer.Option("--shell", help="Shell syntax for tunnel command: auto | posix | powershell.")] = "auto",
     config_path: Annotated[Optional[Path], typer.Option("--config", "-c", help="Path to styles.yaml config.")] = None,
     as_json: Annotated[bool, typer.Option("--json/--no-json", help="Emit JSON report (default) or concise human-readable summary.")] = True,
 ) -> None:
-    """Start or reuse a Colab GPU runtime and boot multi-LoRA `llama-server` (Comet-3.7-L-12B + Comet-3.6-B-12B; auto-fetches Release GGUFs if absent locally)."""
+    """Start or reuse a Colab GPU runtime and boot multi-LoRA `llama-server` (Comet-3.7-L-12B + Comet-3.6-B-12B; downloads v4.1.2 Release GGUFs directly on Colab by default)."""
     cfg = _load_cfg(config_path)
     try:
         res = start_colab_server(
@@ -1759,12 +1939,57 @@ def colab_serve_tunnel_cmd(
     session: Annotated[str, typer.Option("--session", "-s", help="Colab session name.")] = DEFAULT_COLAB_SESSION,
     local_port: Annotated[int, typer.Option("--local-port", help="Local bind port (8080 matches styles.yaml).")] = DEFAULT_LOCAL_PORT,
     remote_port: Annotated[int, typer.Option("--remote-port", help="Remote llama-server port on Colab.")] = DEFAULT_REMOTE_PORT,
+    transport: Annotated[
+        str,
+        typer.Option(
+            "--transport",
+            "-t",
+            help="Tunnel transport: auto (SSH with exec_bridge fallback) | ssh | exec_bridge.",
+        ),
+    ] = "auto",
     identity: Annotated[Optional[str], typer.Option("--identity", "-i", help="Optional SSH key path.")] = None,
 ) -> None:
-    """Open the private foreground SSH tunnel forwarding Colab `127.0.0.1:18080` to local `http://127.0.0.1:8080`."""
+    """Open the private foreground tunnel forwarding Colab `127.0.0.1:18080` to local `http://127.0.0.1:8080`."""
+    transport_norm = transport.strip().lower()
+    if transport_norm not in ("auto", "ssh", "exec_bridge"):
+        typer.echo(
+            f"Error: invalid --transport '{transport}'. Expected one of: auto, ssh, exec_bridge.",
+            err=True,
+        )
+        raise typer.Exit(code=2)
+
+    run_tunnel = getattr(asr_colab, "run_colab_tunnel", None)
+    if callable(run_tunnel):
+        typer.echo(
+            f"Forwarding Colab session '{session}' (127.0.0.1:{remote_port}) -> "
+            f"http://127.0.0.1:{local_port} [transport={transport_norm}] (Ctrl+C to close tunnel)..."
+        )
+        try:
+            rc = run_tunnel(
+                session=session,
+                local_port=local_port,
+                remote_port=remote_port,
+                transport=transport_norm,
+                identity=identity,
+            )
+        except KeyboardInterrupt:
+            return
+        except ValueError as exc:
+            typer.echo(f"Error: {exc}", err=True)
+            raise typer.Exit(code=2)
+        except (RuntimeError, OSError) as exc:
+            typer.echo(f"Error: {exc}", err=True)
+            raise typer.Exit(code=1)
+        if rc != 0:
+            raise typer.Exit(code=rc)
+        return
+
     colab_bin = detect_colab_cli()
     if colab_bin is None:
-        typer.echo("Error: `colab` CLI not found on PATH. Install with `uv tool install --with keyrings.alt google-colab-cli`.", err=True)
+        typer.echo(
+            "Error: `colab` CLI not found on PATH. Install with `uv tool install --with keyrings.alt google-colab-cli`.",
+            err=True,
+        )
         raise typer.Exit(code=1)
     cmd = build_colab_tunnel_command(
         session=session,

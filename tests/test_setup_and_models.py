@@ -50,6 +50,12 @@ from asr.setup_wizard import run_setup_wizard
 runner = CliRunner()
 
 
+@pytest.fixture(autouse=True)
+def _isolate_user_config(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("STYLUS_CONFIG_DIR", str(tmp_path / "_stylus_user_cfg"))
+    monkeypatch.delenv("PLUGIN_DATA", raising=False)
+
+
 # ---------------------------------------------------------------------------
 # 1. Hardware, RAM, Local-Model & Readiness Probing (`asr.env`)
 # ---------------------------------------------------------------------------
@@ -670,14 +676,29 @@ def test_setup_wizard_interactive_local_gpu_with_mocked_download(
     assert (ws / ".agents" / "mcp_config.json").is_file()
     assert (models_dir / "base.gguf").read_bytes() == base_bytes
     assert (models_dir / "loras" / "comet-3.7-L-12B-f16.gguf").read_bytes() == prl_bytes
+    assert any("stylus serve" in s for s in report.next_steps)
     assert any("stylus serve-cmd --preset 12gb" in s for s in report.next_steps)
+    assert report.user_config_path is not None
+    assert Path(report.user_config_path).is_file()
 
 
-def test_setup_wizard_interactive_colab_and_skip_phase1_only(tmp_path: Path) -> None:
+def test_setup_wizard_interactive_colab_and_skip_phase1_only(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     home = tmp_path / "home"
     ws = tmp_path / "ws"
     home.mkdir()
     ws.mkdir()
+
+    monkeypatch.setattr(
+        "asr.colab.preflight_colab_cli",
+        lambda: {
+            "colab_cli_path": None,
+            "authenticated": False,
+            "usage": "",
+            "error": "`colab` CLI not found on PATH.",
+        },
+    )
 
     env_cpu = EnvReport(
         mode="draft_only",
@@ -767,6 +788,7 @@ def test_cli_setup_and_download_models_non_interactive_json_human_and_errors(
     assert data["selected_agents"] == ["cursor"]
     assert data["selected_backend"] == "hf_space"
     assert data["with_mcp"] is True
+    assert data["user_config_path"] is None
     assert list(ws.iterdir()) == []
 
     # 2. Real non-interactive human run installs skill + setup skill + MCP config
@@ -839,7 +861,7 @@ def test_setup_skips_duplicate_when_antigravity_native_plugin_installed(
     # Simulate an existing Antigravity native plugin installation at user scope
     native_plugin_dir = fake_home / ".gemini" / "config" / "plugins" / "stylus"
     native_plugin_dir.mkdir(parents=True)
-    (native_plugin_dir / "plugin.json").write_text('{"name":"stylus","version":"4.1.3"}\n', encoding="utf-8")
+    (native_plugin_dir / "plugin.json").write_text('{"name":"stylus","version":"4.2.0"}\n', encoding="utf-8")
 
     # 1. Interactive setup wizard displays native plugin status in Step 1 & Step 3 recap,
     #    skips duplicate loose skill/MCP, and proceeds cleanly to Phase-2 AMD Vulkan setup

@@ -1,7 +1,7 @@
 ---
 name: stylus
 description: >-
-  Stylus (v4.1.3) — Review, restructure, and draft theoretical physics LaTeX manuscripts
+  Stylus (v4.2.0) — Review, restructure, and draft theoretical physics LaTeX manuscripts
   (whole-paper notation, narrative architecture, figure/PDF layout readability, compile-loop
   verification, and paragraph-level PRL or PRB/PRX journal prose powered by Comet-3.7-L-12B
   & Comet-3.6-B-12B) via the deterministic Stylus CLI (`stylus` / `asr`) and MCP server
@@ -9,7 +9,7 @@ description: >-
 license: Apache-2.0
 compatibility: Requires Python >=3.11 and uv (or pip) for stylus CLI / stylus-mcp.
 ---
-# Stylus (v4.1.3) — Upstream Agent Protocol (Comet-3.7-L-12B & Comet-3.6-B-12B)
+# Stylus (v4.2.0) — Upstream Agent Protocol (Comet-3.7-L-12B & Comet-3.6-B-12B)
 
 You are the **Brain** (environment detection, whole-manuscript Layer A/B/C macro review, multimodal figure & PDF typesetting inspection, lossless Skeleton IR extraction with `[[...]]` transparent term locking, Style-First voice selection + minimal-span surgical repair, claim-by-claim fidelity auditing, and compile-loop verification).
 The deterministic `stylus` CLI / `stylus-mcp` server (11 tools; legacy aliases `asr` / `asr-mcp` work identically) is the **Guardrail**.
@@ -43,16 +43,16 @@ Run before scanning or drafting:
 Inspect:
 1. **`mode`**: `draft_only` *(default)*, `physanchor_static` (`physanchor.toml` present, CLI absent), or `physanchor_full` (both present — enables dynamic `physanchor frontier --json` & `physanchor lint`).
 2. **`project_rules_path`** (optional `.asr-rules.yaml` discovered upward) and **`pdf_renderer`** (`pdftoppm`, `mutool`, `pypdfium2`, `fitz`).
-3. **Hardware, Weights & Brush Readiness:** `os_name`, `arch`, `gpu_name`, `gpu_vendor` (`nvidia` CUDA / `amd`·`intel` Vulkan / `apple` Metal), `gpu_vram_gb`, `system_ram_gb`, `llama_server_path` (`llama_install_hint`), `local_models` (`base_gguf`, `prl_lora`, `prb_lora`), `colab_cli_path`, `phase1_ready`, `server_reachable`, `serving_backend`, `recommended_backend`, `recommended_quant`, `recommended_preset`.
-4. **Native Plugin Awareness:** When guiding `stylus setup` / `stylus install-agent`, native plugin installs (Antigravity, Claude Code, Codex) are auto-detected and report `managed_by_native_plugin`, skipping duplicate loose skill/MCP files automatically unless `--force` is passed.
+3. **Hardware, Persistent Config & Brush Readiness:** `os_name`, `arch`, `gpu_name`, `gpu_vendor` (`nvidia` CUDA / `amd`·`intel` Vulkan / `apple` Metal), `gpu_vram_gb`, `system_ram_gb`, `llama_server_path` (`llama_install_hint`), `llama_devices`, `user_config_path`, `calibrated_device`, `calibrated_ngl`, `local_models` (`base_gguf`, `prl_lora`, `prb_lora` — checked cross-workspace via persistent config), `colab_cli_path`, `phase1_ready`, `server_reachable`, `serving_backend`, `recommended_backend`, `recommended_quant`, `recommended_preset`.
+4. **Native Plugin Awareness:** When guiding `stylus setup` / `stylus install-agent`, native plugin installs (Antigravity, Claude Code, Codex) are auto-detected as `managed_by_native_plugin`, skipping duplicate loose skill/MCP files unless `--force` is passed.
 
 ### First-Run / Unreachable-Server Triage (`server_reachable: false`)
 
 Do **NOT** fail awkwardly and do **NOT** silently fall back to writing raw journal prose without Comet:
 1. **Lead with Zero-GPU Immediate Value:** Tell the user **Phase 1 whole-manuscript review (`scan-paper`, `render-pages`, `check-build`) + deterministic audit/lint need ZERO GPU** and can run right now.
 2. **Present the Top-Recommended Phase-2 Compute Path** using `recommended_backend`, `gpu_vendor`, `recommended_quant`, and `recommended_preset` (or direct them to **`/stylus-setup`** in `skills/stylus-setup/SKILL.md`):
-   - **Local GPU (`>= 8 GB` VRAM, NVIDIA CUDA or AMD/Intel Vulkan) or Apple Silicon (`>= 16 GB` RAM):** run `stylus setup` or `stylus download-models --quant auto` + `stylus serve-cmd --preset <recommended_preset>` *(if `llama_server_path` is `null`, share vendor-matched `llama_install_hint`)*.
-   - **Google Colab CLI (zero local GPU, Gemini/Colab subscribers):** `stylus colab-serve start --gpu T4` *(or `L4`; auto-fetches `Comet-3.7-L-12B` & `Comet-3.6-B-12B` from GitHub Releases `v4.1.2` + Base GGUF)* → `stylus colab-serve tunnel` (`http://127.0.0.1:8080`) → always run `stylus colab-serve stop` when done (`0.00 CU/hr`).
+   - **Local GPU (`>= 8 GB` VRAM, NVIDIA CUDA or AMD/Intel Vulkan) or Apple Silicon (`>= 16 GB` RAM):** run `stylus setup` (active `--list-devices` + `llama-bench` calibration pins `--device Vulkan0`/`CUDA0` & safe `ngl=38` on 8 GB Windows GPUs to avoid WDDM swap cliff, saving persistent config) then **`stylus serve`** from any workspace *(or `stylus serve-cmd --preset <recommended_preset> [--device ...] [--n-gpu-layers ...]`; share `llama_install_hint` if `llama_server_path` is `null`)*.
+   - **Google Colab CLI (zero local GPU, Gemini/Colab subscribers):** `stylus colab-serve start --gpu T4` *(or `L4`; `colab new` + `colab exec`, defaults to fast datacenter `v4.1.2` Comet LoRAs)* → `stylus colab-serve tunnel [--transport auto|ssh|exec_bridge]` *(auto loopback `exec_bridge` fallback on SSH HTTP 403)* → always run `stylus colab-serve stop` when done (`0.00 CU/hr`).
    - **Hugging Face Spaces ZeroGPU (free hosted, zero local GPU):** `--backend hf_space --base-url https://<user>-<space>.hf.space` (local masking keeps equations as `<MATH_k>` before HTTP; see `deploy/hf_space/README.md`).
 
 ---
@@ -178,7 +178,7 @@ After finishing a section or before delivering final `.tex` edits:
 | Step | CLI (`stylus`) | MCP Tool (`stylus-mcp`) |
 |---|---|---|
 | Setup & weights | `stylus setup` / `stylus download-models --quant auto` | *(CLI helpers; or `/stylus-setup`)* |
-| Serving | `stylus serve-cmd` / `stylus colab-serve start\|tunnel\|stop` | *(CLI helpers)* |
+| Serving | `stylus serve` / `stylus serve-cmd` / `stylus colab-serve start\|tunnel\|stop` | *(CLI helpers)* |
 | Step 0 Env | `stylus detect-env [WORKSPACE]` | `detect_environment` |
 | Styles | `stylus styles [--json]` | `list_styles` |
 | Phase 1A Scan | `stylus scan-paper main.tex [--sm ...] --export-context ...` | `scan_latex_paper` |

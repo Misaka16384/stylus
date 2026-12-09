@@ -18,6 +18,13 @@ from asr.mcp_server import build_mcp_server
 
 runner = CliRunner()
 
+
+@pytest.fixture(autouse=True)
+def _isolate_user_config(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("STYLUS_CONFIG_DIR", str(tmp_path / "_stylus_user_cfg"))
+    monkeypatch.delenv("PLUGIN_DATA", raising=False)
+
+
 EXPECTED_MCP_TOOLS = {
     "detect_environment",
     "list_styles",
@@ -107,7 +114,7 @@ def test_cli_styles_and_serve_cmd() -> None:
     ("preset", "expected_ctx", "expected_parallel", "expected_ngl"),
     [
         ("default", "4096", "4", "99"),
-        ("8gb", "2048", "2", "99"),
+        ("8gb", "2048", "2", "38"),
         ("12gb", "4096", "4", "99"),
         ("apple-16gb", "2048", "2", "99"),
         ("cpu", "2048", "1", "0"),
@@ -1618,7 +1625,7 @@ def test_cli_version_help_panels_and_mcp_help() -> None:
 
     from asr import __version__
 
-    assert __version__ == "4.1.3"
+    assert __version__ == "4.2.0"
     expected_version = f"Stylus {__version__} (Comet-3.7-L-12B / Comet-3.6-B-12B)"
 
     for flag in ("--version", "-V"):
@@ -1637,6 +1644,7 @@ def test_cli_version_help_panels_and_mcp_help() -> None:
         "Corpus & Training Tools",
     ):
         assert panel in clean_help, f"Missing help panel {panel!r} in:\n{clean_help}"
+    assert "serve" in clean_help
     assert "Comet-3.7-L-12B" in clean_help
     assert "Comet-3.6-B-12B" in clean_help
 
@@ -1650,3 +1658,57 @@ def test_cli_version_help_panels_and_mcp_help() -> None:
     assert proc_mcp.returncode == 0, proc_mcp.stderr
     mcp_help_flat = " ".join(proc_mcp.stdout.split())
     assert "Stylus MCP server (stdio, 11 tools) — powered by Comet-3.7-L-12B / Comet-3.6-B-12B" in mcp_help_flat
+
+
+def test_cli_colab_serve_tunnel_transport_delegates_to_run_colab_tunnel(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from asr import colab as asr_colab
+
+    calls: list[dict[str, object]] = []
+
+    def _fake_run_colab_tunnel(
+        session: str = "asr-serve",
+        *,
+        local_port: int = 8080,
+        remote_port: int = 18080,
+        transport: str = "auto",
+        identity: str | None = None,
+    ) -> int:
+        calls.append(
+            {
+                "session": session,
+                "local_port": local_port,
+                "remote_port": remote_port,
+                "transport": transport,
+                "identity": identity,
+            }
+        )
+        return 0
+
+    monkeypatch.setattr(asr_colab, "run_colab_tunnel", _fake_run_colab_tunnel, raising=False)
+
+    for transport_val in ("auto", "ssh", "exec_bridge"):
+        res = runner.invoke(
+            app,
+            [
+                "colab-serve",
+                "tunnel",
+                "--session",
+                "my-sess",
+                "--local-port",
+                "8085",
+                "--remote-port",
+                "18085",
+                "--transport",
+                transport_val,
+            ],
+        )
+        assert res.exit_code == 0, res.output
+
+    assert [c["transport"] for c in calls] == ["auto", "ssh", "exec_bridge"]
+    assert all(c["session"] == "my-sess" and c["local_port"] == 8085 and c["remote_port"] == 18085 for c in calls)
+
+    res_bad = runner.invoke(app, ["colab-serve", "tunnel", "--transport", "carrier_pigeon"])
+    assert res_bad.exit_code == 2
+    assert "invalid --transport" in res_bad.output.lower()

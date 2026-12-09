@@ -130,8 +130,65 @@ class AppConfig(BaseModel):
         return self.styles[style]
 
 
-def load_config(config_path: Path | str | None = None) -> AppConfig:
+def _should_apply_persisted_path(persisted: str | None, current: str | None) -> bool:
+    if not persisted or not persisted.strip():
+        return False
+    persisted_path = Path(persisted).expanduser()
+    if persisted_path.is_file():
+        return True
+    if not current or not current.strip():
+        return True
+    return not Path(current).expanduser().is_file()
+
+
+def apply_user_config_overrides(cfg: AppConfig, user_cfg: object) -> AppConfig:
+    """Apply persisted `UserConfig` model/LoRA paths and `host`/`port` into `AppConfig`."""
+    from asr.user_config import UserConfig
+
+    if not isinstance(user_cfg, UserConfig):
+        return cfg
+
+    base_persisted = user_cfg.resolved_base_model_gguf()
+    if _should_apply_persisted_path(base_persisted, cfg.serving.base_model_gguf):
+        assert base_persisted is not None
+        cfg.serving.base_model_gguf = base_persisted
+
+    if "prl" in cfg.styles:
+        prl_persisted = user_cfg.resolved_prl_lora_path()
+        if _should_apply_persisted_path(prl_persisted, cfg.styles["prl"].lora_path):
+            assert prl_persisted is not None
+            cfg.styles["prl"].lora_path = prl_persisted
+
+    if "prb_prx" in cfg.styles:
+        prb_persisted = user_cfg.resolved_prb_lora_path()
+        if _should_apply_persisted_path(prb_persisted, cfg.styles["prb_prx"].lora_path):
+            assert prb_persisted is not None
+            cfg.styles["prb_prx"].lora_path = prb_persisted
+
+    profile = user_cfg.serving_profile
+    if profile is not None and cfg.serving.backend == "llama_server":
+        host = (profile.host or "").strip()
+        port = profile.port
+        if host and port:
+            cfg.serving.base_url = f"http://{host}:{port}"
+
+    return cfg
+
+
+def load_config(
+    config_path: Path | str | None = None,
+    *,
+    apply_user_config: bool = True,
+) -> AppConfig:
     path = Path(config_path) if config_path else resolve_default_config_path()
     with path.open("r", encoding="utf-8") as fh:
         raw = yaml.safe_load(fh) or {}
-    return AppConfig.model_validate(raw)
+    cfg = AppConfig.model_validate(raw)
+    if not config_path and apply_user_config:
+        from asr.user_config import load_user_config
+
+        user_cfg = load_user_config()
+        if user_cfg is not None:
+            apply_user_config_overrides(cfg, user_cfg)
+    return cfg
+

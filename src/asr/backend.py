@@ -16,13 +16,16 @@ import platform
 import re
 import shlex
 from dataclasses import dataclass
-from typing import Protocol
+from typing import TYPE_CHECKING, Protocol
 from urllib.parse import urlparse
 
 import httpx
 
 from asr.config import AppConfig, ServingConfig, StyleProfile
 from asr.prompting import STOP_SEQUENCES, strip_completion_markers
+
+if TYPE_CHECKING:
+    from asr.user_config import UserConfig
 
 
 @dataclass
@@ -365,7 +368,7 @@ async def generate_mixed_candidates(
 
 SERVE_PRESETS: dict[str, dict[str, int | None]] = {
     "default": {"ctx_size": None, "parallel": None, "n_gpu_layers": 99},
-    "8gb": {"ctx_size": 2048, "parallel": 2, "n_gpu_layers": 99},
+    "8gb": {"ctx_size": 2048, "parallel": 2, "n_gpu_layers": 38},
     "12gb": {"ctx_size": 4096, "parallel": 4, "n_gpu_layers": 99},
     "apple-16gb": {"ctx_size": 2048, "parallel": 2, "n_gpu_layers": 99},
     "cpu": {"ctx_size": 2048, "parallel": 1, "n_gpu_layers": 0},
@@ -401,61 +404,154 @@ def _group_command_lines(cmd: list[str], quote_fn) -> list[str]:
 def build_llama_server_command(
     config: AppConfig,
     *,
-    preset: str = "default",
+    preset: str | None = None,
     model_path: str | None = None,
+    device: str | None = None,
+    n_gpu_layers: int | None = None,
+    ctx_size: int | None = None,
+    parallel: int | None = None,
+    flash_attn: str | None = None,
+    cache_type_k: str | None = None,
+    cache_type_v: str | None = None,
+    host: str | None = None,
+    port: int | None = None,
+    llama_server_bin: str | None = None,
+    user_config: UserConfig | None = None,
 ) -> list[str]:
     """Build the best-practice `llama-server` command for shared base + multi-LoRA serving."""
-    if preset not in SERVE_PRESETS:
+    if preset is not None and preset not in SERVE_PRESETS:
         valid = ", ".join(SERVE_PRESETS.keys())
         raise ValueError(f"Unknown preset '{preset}'. Expected one of: {valid}")
 
-    spec = SERVE_PRESETS[preset]
+    sp = user_config.serving_profile if user_config is not None else None
+    if preset is not None:
+        effective_preset = preset
+    elif sp is not None and sp.preset in SERVE_PRESETS:
+        effective_preset = sp.preset
+    else:
+        effective_preset = "default"
+
+    use_profile_tuning = (
+        sp is not None
+        and effective_preset != "cpu"
+        and (preset is None or preset == sp.preset or (preset == "default" and sp.preset is None))
+    )
+
+    spec = SERVE_PRESETS[effective_preset]
     srv = config.serving
-    ctx_size = spec["ctx_size"] if spec["ctx_size"] is not None else srv.ctx_size
-    parallel = spec["parallel"] if spec["parallel"] is not None else srv.parallel_slots
-    n_gpu_layers = spec["n_gpu_layers"]
+
+    eff_bin = (
+        (llama_server_bin or "").strip()
+        or ((user_config.llama_server_path or "").strip() if user_config is not None else "")
+        or "llama-server"
+    )
+    eff_model = (
+        (model_path or "").strip()
+        or (user_config.resolved_base_model_gguf() if user_config is not None else None)
+        or srv.base_model_gguf
+    )
+
+    if device is not None:
+        eff_device: str | None = device.strip() or None
+    elif effective_preset == "cpu":
+        eff_device = None
+    elif sp is not None and sp.device:
+        eff_device = sp.device.strip() or None
+    else:
+        eff_device = None
+
+    if n_gpu_layers is not None:
+        eff_ngl: int | None = n_gpu_layers
+    elif use_profile_tuning and sp is not None and sp.n_gpu_layers is not None:
+        eff_ngl = sp.n_gpu_layers
+    else:
+        eff_ngl = spec["n_gpu_layers"]
+
+    if ctx_size is not None:
+        eff_ctx = ctx_size
+    elif use_profile_tuning and sp is not None and sp.ctx_size is not None:
+        eff_ctx = sp.ctx_size
+    elif spec["ctx_size"] is not None:
+        eff_ctx = spec["ctx_size"]
+    else:
+        eff_ctx = srv.ctx_size
+
+    if parallel is not None:
+        eff_parallel = parallel
+    elif use_profile_tuning and sp is not None and sp.parallel is not None:
+        eff_parallel = sp.parallel
+    elif spec["parallel"] is not None:
+        eff_parallel = spec["parallel"]
+    else:
+        eff_parallel = srv.parallel_slots
 
     # Enforce per-slot context floor (>= 1024 tokens/slot) for GPU presets
-    if preset != "cpu" and parallel > 0 and ctx_size < parallel * 1024:
-        ctx_size = parallel * 1024
+    if effective_preset != "cpu" and eff_parallel > 0 and eff_ctx < eff_parallel * 1024:
+        eff_ctx = eff_parallel * 1024
+
+    eff_flash_attn = (
+        flash_attn
+        if flash_attn is not None
+        else (sp.flash_attn if (sp is not None and sp.flash_attn) else "on")
+    )
+    eff_cache_k = (
+        cache_type_k
+        if cache_type_k is not None
+        else (sp.cache_type_k if (sp is not None and sp.cache_type_k is not None) else "q8_0")
+    )
+    eff_cache_v = (
+        cache_type_v
+        if cache_type_v is not None
+        else (sp.cache_type_v if (sp is not None and sp.cache_type_v is not None) else "q8_0")
+    )
 
     ordered_styles = sorted(config.styles.items(), key=lambda kv: kv[1].lora_id)
     cmd = [
-        "llama-server",
+        eff_bin,
         "--model",
-        model_path or srv.base_model_gguf,
+        eff_model,
     ]
-    if n_gpu_layers is not None:
-        cmd.extend(["--n-gpu-layers", str(n_gpu_layers)])
+    if eff_device:
+        cmd.extend(["--device", eff_device])
+    if eff_ngl is not None:
+        cmd.extend(["--n-gpu-layers", str(eff_ngl)])
     cmd.extend(
         [
             "--ctx-size",
-            str(ctx_size),
+            str(eff_ctx),
             "--parallel",
-            str(parallel),
-            "--flash-attn",
-            "on",
-            "--cache-type-k",
-            "q8_0",
-            "--cache-type-v",
-            "q8_0",
-            "--lora-init-without-apply",
+            str(eff_parallel),
         ]
     )
+    if eff_flash_attn:
+        cmd.extend(["--flash-attn", eff_flash_attn])
+    if eff_cache_k:
+        cmd.extend(["--cache-type-k", eff_cache_k])
+    if eff_cache_v:
+        cmd.extend(["--cache-type-v", eff_cache_v])
+    cmd.append("--lora-init-without-apply")
+
     # Collect unique physical LoRA adapter paths ordered by `lora_id`.
     # Single-adapter profiles establish canonical `(lora_id -> lora_path)` slots first
     # so composite `lora_adapters` profiles never duplicate a GGUF or shift adapter IDs.
+    user_lora_overrides: dict[str, str | None] = {}
+    if user_config is not None:
+        user_lora_overrides = {
+            "prl": user_config.resolved_prl_lora_path(),
+            "prb_prx": user_config.resolved_prb_lora_path(),
+        }
+
     lora_by_id: dict[int, str] = {}
     seen_paths: set[str] = set()
-    for _style_name, profile in ordered_styles:
-        path = (profile.lora_path or "").strip()
+    for style_name, profile in ordered_styles:
+        path = (user_lora_overrides.get(style_name) or profile.lora_path or "").strip()
         if not path or profile.lora_adapters:
             continue
         if path not in seen_paths and profile.lora_id not in lora_by_id:
             lora_by_id[profile.lora_id] = path
             seen_paths.add(path)
-    for _style_name, profile in ordered_styles:
-        path = (profile.lora_path or "").strip()
+    for style_name, profile in ordered_styles:
+        path = (user_lora_overrides.get(style_name) or profile.lora_path or "").strip()
         if not path or not profile.lora_adapters:
             continue
         if path not in seen_paths and profile.lora_id not in lora_by_id:
@@ -466,22 +562,48 @@ def build_llama_server_command(
         cmd.extend(["--lora", ",".join(lora_paths)])
 
     # Extract host & port cleanly from base_url (handles paths like http://127.0.0.1:8080/v1)
+    url_host: str | None = None
+    url_port: int | None = None
     raw_url = (srv.base_url or "").strip()
     if raw_url:
         parsed = urlparse(raw_url if "://" in raw_url else f"http://{raw_url}")
-        if parsed.hostname:
-            cmd.extend(["--host", parsed.hostname])
-        if parsed.port is not None:
-            cmd.extend(["--port", str(parsed.port)])
+        url_host = parsed.hostname
+        url_port = parsed.port
+
+    eff_host = (
+        (host.strip() if host else None)
+        or (sp.host.strip() if (sp is not None and sp.host) else None)
+        or url_host
+    )
+    eff_port = (
+        port
+        if port is not None
+        else (sp.port if (sp is not None and sp.port is not None) else url_port)
+    )
+    if eff_host:
+        cmd.extend(["--host", eff_host])
+    if eff_port is not None:
+        cmd.extend(["--port", str(eff_port)])
     return cmd
 
 
 def format_llama_server_shell(
     config: AppConfig,
     *,
-    preset: str = "default",
+    preset: str | None = None,
     shell: str = "auto",
     model_path: str | None = None,
+    device: str | None = None,
+    n_gpu_layers: int | None = None,
+    ctx_size: int | None = None,
+    parallel: int | None = None,
+    flash_attn: str | None = None,
+    cache_type_k: str | None = None,
+    cache_type_v: str | None = None,
+    host: str | None = None,
+    port: int | None = None,
+    llama_server_bin: str | None = None,
+    user_config: UserConfig | None = None,
 ) -> str:
     if shell not in SERVE_SHELLS:
         valid = ", ".join(SERVE_SHELLS)
@@ -491,7 +613,22 @@ def format_llama_server_shell(
     if resolved_shell == "auto":
         resolved_shell = "powershell" if platform.system().lower() == "windows" else "posix"
 
-    cmd = build_llama_server_command(config, preset=preset, model_path=model_path)
+    cmd = build_llama_server_command(
+        config,
+        preset=preset,
+        model_path=model_path,
+        device=device,
+        n_gpu_layers=n_gpu_layers,
+        ctx_size=ctx_size,
+        parallel=parallel,
+        flash_attn=flash_attn,
+        cache_type_k=cache_type_k,
+        cache_type_v=cache_type_v,
+        host=host,
+        port=port,
+        llama_server_bin=llama_server_bin,
+        user_config=user_config,
+    )
     if resolved_shell == "powershell":
         return " `\n  ".join(_group_command_lines(cmd, _quote_powershell))
     return " \\\n  ".join(_group_command_lines(cmd, shlex.quote))

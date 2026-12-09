@@ -1,10 +1,10 @@
-# Stylus v4.1.3 — Extended CLI, MCP & Protocol Reference
+# Stylus v4.2.0 — Extended CLI, MCP & Protocol Reference
 
 Companion reference for [`../SKILL.md`](../SKILL.md) (kept external so `SKILL.md` stays well under agent 24 KB context limits). Every `stylus` / `stylus-mcp` invocation also works identically under the legacy `asr` / `asr-mcp` aliases.
 
 ---
 
-## 1. Environment Detection Schema (`detect_environment` / `stylus detect-env`)
+## 1. Environment Detection, Persistent Config & Serving (`detect_environment` / `stylus serve`)
 
 ```text
 CLI: stylus detect-env [WORKSPACE] [--no-check-server] [--json | --no-json]
@@ -22,18 +22,37 @@ Key returned JSON fields:
 | `gpu_name`, `gpu_vendor`, `gpu_vram_gb` | Discrete/Apple GPU name, vendor (`nvidia` \| `amd` \| `intel` \| `apple` \| `null`), and dedicated VRAM in GiB (probed via `nvidia-smi`, Windows DXGI, `vulkaninfo`, Linux DRM sysfs, or Apple Silicon Metal) |
 | `system_ram_gb` | Total host RAM in GiB (used for Apple Silicon unified memory and CPU fallback) |
 | `llama_server_path`, `llama_install_hint` | Resolved `llama-server` executable and platform/vendor-tailored install hint (CUDA for NVIDIA, Vulkan for AMD/Intel, Homebrew Metal for Apple Silicon) |
-| `local_models` | Presence map `{base_gguf, prl_lora, prb_lora}` |
+| `llama_devices` | Active `llama-server --list-devices` probe entries (device ID, adapter name, total/free MiB) used to distinguish discrete GPUs from integrated iGPUs |
+| `user_config_path` | Active persistent user/plugin `config.json` path (if found), else `null` |
+| `calibrated_device`, `calibrated_ngl`, `preferred_backend` | Persisted discrete GPU device (`Vulkan0` / `CUDA0`), calibrated `--n-gpu-layers` (e.g. `38` on 8 GB Windows GPUs), and preferred backend (`local` \| `colab` \| `hf_space` \| `phase1_only`) |
+| `local_models` | Presence map `{base_gguf, prl_lora, prb_lora}` resolved across **both** workspace-relative `models/` and persisted absolute paths in `user_config_path` |
 | `colab_cli_path` | Resolved `colab` CLI path if `google-colab-cli` is installed |
 | `phase1_ready` | Always `true` (Phase 1 macro scan, visual review, build check, and deterministic audit need 0 GPU) |
 | `server_reachable`, `serving_backend` | Live reachability of configured `llama_server`, `openai_compat`, or `hf_space` endpoint |
 | `recommended_backend` | `local_gpu_12gb`, `local_gpu_8gb`, `apple_silicon_24gb`, `apple_silicon_16gb`, `colab`, or `colab_or_hf_space` |
 | `recommended_quant`, `recommended_preset` | Base GGUF quant (`Q4_K_M` or `IQ4_XS`) and `serve-cmd` preset (`12gb`, `8gb`, `default`, `apple-16gb`, `cpu`) |
 
-### Native Plugin Awareness (`managed_by_native_plugin`)
+### Persistent User/Plugin Config, Active Calibration & 1-Command `stylus serve`
 
-When running `stylus setup` or `stylus install-agent`, Stylus checks for existing native plugin installs (Google Antigravity `~/.gemini/config/plugins/stylus` or `<ws>/.agents/plugins/stylus`, Claude Code `~/.claude/plugins/`, OpenAI Codex `~/.codex/plugins/`). When a native plugin is already installed:
-- Stylus skips writing duplicate loose `SKILL.md` / `references/` / MCP config files and reports `skill_status: "managed_by_native_plugin"` and `mcp_status: "managed_by_native_plugin"` alongside `native_plugin_path`.
-- Pass `--force` only when intentionally overriding a native plugin with loose files.
+- **Config Resolution Order:**
+  1. `$STYLUS_CONFIG_DIR/config.json` (when `STYLUS_CONFIG_DIR` is set)
+  2. `$PLUGIN_DATA/config.json` (Antigravity / Codex plugin data directory)
+  3. `~/.gemini/antigravity/plugin_data/stylus/config.json` (if present / Antigravity plugin data dir exists)
+  4. Platform user config: `%APPDATA%\stylus\config.json` (Windows) or `~/.config/stylus/config.json` (macOS/Linux)
+- **Active Dual-GPU & WDDM Cliff Calibration (`stylus setup`):** Probes `llama-server --list-devices` to pin the discrete GPU (`--device Vulkan0`/`CUDA0`) on dual-GPU laptops, then runs a fast 10–15s `llama-bench` micro-calibration around the VRAM heuristic estimate to detect Windows WDDM shared-memory swap cliffs (e.g., picking `--n-gpu-layers 38` on 8 GB Windows GPUs with 2 × 125 MiB LoRAs + 2-slot `q8_0` KV to avoid the 7.6× cliff at `ngl=42+`), persisting absolute model paths + calibrated profile to `config.json`.
+- **1-Command Serving From Any Paper Workspace:** Run **`stylus serve`** from any `.tex` directory to launch `llama-server` with persisted absolute paths and calibrated `--device` / `--n-gpu-layers` (override via `--preset`, `--device`, `--n-gpu-layers`, `--model`, `--port`, or inspect via `--dry-run` / `stylus serve-cmd`).
+
+### Colab Serving (`stylus colab-serve`) — `0.7.5` & `0.8.1+` + Loopback `exec_bridge`
+
+- Uses `colab new` + `colab exec` (compatible with both `google-colab-cli 0.7.5` and `0.8.1+`) with `stdin=DEVNULL` to prevent interactive OAuth hangs; preflight checks via `colab usage` bill `0.00 CU`.
+- Defaults to fast datacenter download of SHA-256-verified official `v4.1.2` Comet LoRAs on Colab (local upload only when `--prl-lora` / `--prb-lora` are explicitly passed).
+- `stylus colab-serve tunnel --transport auto|ssh|exec_bridge`: in `auto` mode probes OpenSSH `ProxyCommand` (`colab ssh --proxy-mode`) and automatically falls back to a private loopback `exec_bridge` HTTP forwarder (`127.0.0.1:8080` → Colab `127.0.0.1:18080`) when SSH returns HTTP 403.
+
+### Native Plugin Awareness & Windows Antigravity Safe Upgrade
+
+When running `stylus setup` or `stylus install-agent`, Stylus checks for existing native plugin installs (Google Antigravity `~/.gemini/config/plugins/stylus` or `<ws>/.agents/plugins/stylus`, Claude Code `~/.claude/plugins/`, OpenAI Codex `~/.codex/plugins/`, Gemini CLI `~/.gemini/extensions/stylus/`). When present, Stylus skips writing duplicate loose `SKILL.md` / `references/` / MCP config files and reports `skill_status: "managed_by_native_plugin"` and `mcp_status: "managed_by_native_plugin"` alongside `native_plugin_path` (pass `--force` only to intentionally override).
+
+- **Windows Antigravity Safe Upgrade:** Because `stylus-mcp.exe` holds the plugin directory as `cwd`, disable before uninstalling: `agy plugin disable stylus` → wait ~2s → `agy plugin uninstall stylus` → `agy plugin install https://github.com/Misaka16384/stylus`. Reload/restart the Antigravity App once for Stylus to appear in Customizations -> Installed (skills & MCP tools work immediately in new turns).
 
 ---
 
@@ -193,8 +212,9 @@ stylus install-agent [--agent auto|claude|antigravity|codex|cursor|copilot|winds
 # Environment & Serving
 stylus detect-env [WORKSPACE] [--no-check-server] [--json | --no-json]
 stylus styles [--json]
-stylus serve-cmd [--preset default|12gb|8gb|apple-16gb|cpu] [--shell auto|posix|powershell] [--model PATH]
-stylus colab-serve start|tunnel|status|cmd|stop [--gpu T4|L4] [--no-json]
+stylus serve [--preset default|12gb|8gb|apple-16gb|cpu] [--device Vulkan0] [--n-gpu-layers 38] [--model PATH] [--port 8080] [--dry-run]
+stylus serve-cmd [--preset default|12gb|8gb|apple-16gb|cpu] [--device Vulkan0] [--n-gpu-layers 38] [--shell auto|posix|powershell] [--model PATH]
+stylus colab-serve start|tunnel|status|cmd|stop [--gpu T4|L4] [--transport auto|ssh|exec_bridge] [--no-json]
 
 # Phase 1 — Whole-Manuscript Review (Zero GPU)
 stylus scan-paper main.tex [--sm supplement.tex] [--rules .asr-rules.yaml] [--export-context paper_context.json] [--json | --no-json]

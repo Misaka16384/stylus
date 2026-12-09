@@ -132,7 +132,7 @@ def test_all_manifest_json_files_exist_and_parse(rel_path: str) -> None:
 
 def test_all_manifest_versions_match_package_and_pyproject() -> None:
     expected_version = asr.__version__
-    assert expected_version == "4.1.3"
+    assert expected_version == "4.2.0"
 
     pyproject = tomllib.loads((REPO_ROOT / "pyproject.toml").read_text(encoding="utf-8"))
     assert pyproject["project"]["version"] == expected_version
@@ -459,3 +459,41 @@ def test_stylus_skill_links_cli_mcp_reference_and_keeps_all_mcp_tools() -> None:
     ]
     for tool_name in expected_mcp_tools:
         assert tool_name in body, f"MCP tool {tool_name!r} missing from skills/stylus/SKILL.md body"
+
+
+def test_readme_and_skill_relative_links_resolve() -> None:
+    """Every relative markdown file link in README.md and skill docs must resolve inside the repo."""
+    doc_paths = [
+        REPO_ROOT / "README.md",
+        REPO_ROOT / "skills" / "stylus" / "SKILL.md",
+        REPO_ROOT / "skills" / "stylus" / "references" / "cli_mcp_reference.md",
+        REPO_ROOT / "skills" / "stylus-setup" / "SKILL.md",
+    ]
+    link_re = re.compile(r"\[[^\]]+\]\(([^)]+)\)")
+    heading_re = re.compile(r"^#{1,6}\s+(.+?)\s*$", re.MULTILINE)
+
+    def _gh_slug(heading: str) -> str:
+        text = re.sub(r"[`*_~]", "", heading.strip().lower())
+        text = re.sub(r"[^\w\s-]", "", text)
+        text = re.sub(r"\s+", "-", text)
+        return text
+
+    for doc in doc_paths:
+        assert doc.is_file(), f"Missing doc: {doc}"
+        raw = doc.read_text(encoding="utf-8")
+        # Strip fenced code blocks before scanning links/headings
+        stripped = re.sub(r"```.*?```", "", raw, flags=re.DOTALL)
+        slugs = {_gh_slug(m.group(1)) for m in heading_re.finditer(stripped)}
+        for m in link_re.finditer(stripped):
+            target = m.group(1).strip()
+            if target.startswith(("http://", "https://", "mailto:")):
+                continue
+            if target.startswith("#"):
+                anchor = target[1:]
+                assert anchor in slugs, f"Broken anchor {target!r} in {doc.relative_to(REPO_ROOT)}"
+                continue
+            path_part = target.split("#", 1)[0]
+            resolved = (doc.parent / path_part).resolve()
+            resolved.relative_to(REPO_ROOT.resolve())
+            assert resolved.exists(), f"Broken relative link {target!r} in {doc.relative_to(REPO_ROOT)}"
+

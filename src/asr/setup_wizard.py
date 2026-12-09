@@ -1,4 +1,4 @@
-"""Interactive and non-interactive first-time setup wizard for Stylus v4.1.3 (`stylus setup`).
+"""Interactive and non-interactive first-time setup wizard for Stylus v4.2.0 (`stylus setup`).
 
 Guides users across Windows, macOS, and Linux to:
 1. Inspect detected hardware (GPU/VRAM or Apple Silicon RAM, `llama-server`, `colab` CLI,
@@ -7,7 +7,9 @@ Guides users across Windows, macOS, and Linux to:
    detecting existing native plugin installs to prevent duplicate loose skills/MCP configs.
 3. Choose a Phase-2 compute backend (`local` | `colab` | `hf_space` | `phase1_only`) for
    Comet-3.7-L-12B (PRL) and Comet-3.6-B-12B (PRB/PRX), optionally downloading & verifying
-   local GGUF weights.
+   local GGUF weights, actively calibrating `--device` / `--n-gpu-layers` (preventing the
+   8 GB Windows WDDM swap cliff), and saving persistent cross-workspace config so
+   `stylus serve` works in 1 command from any paper workspace.
 """
 
 from __future__ import annotations
@@ -22,6 +24,8 @@ from typing import Any
 import httpx
 
 from asr import __version__
+from asr import colab as asr_colab
+from asr.calibration import calibrate_local_serving, fetch_latest_llama_cpp_release
 from asr.colab import COLAB_INSTALL_HINT, DEFAULT_BASE_GGUF_REPO
 from asr.env import EnvReport, detect_environment
 from asr.installer import (
@@ -39,6 +43,7 @@ from asr.models_dl import (
     download_models,
     resolve_quant_choice,
 )
+from asr.user_config import UserConfig, load_user_config, save_user_config
 
 WIZARD_AGENTS: tuple[str, ...] = (
     "antigravity",
@@ -77,6 +82,10 @@ class SetupReport:
     model_download: dict[str, Any] | None = None
     native_plugin_commands: dict[str, str] = field(default_factory=dict)
     next_steps: list[str] = field(default_factory=list)
+    calibration: dict[str, Any] | None = None
+    colab_preflight: dict[str, Any] | None = None
+    user_config_path: str | None = None
+    llama_release_hint: dict[str, str] | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -198,6 +207,23 @@ def _collect_native_plugin_commands(
     return cmds
 
 
+def _safe_preflight_colab() -> dict[str, Any] | None:
+    """Invoke `asr.colab.preflight_colab_cli()` safely (0 CU billed) without ever raising."""
+    fn = getattr(asr_colab, "preflight_colab_cli", None)
+    if not callable(fn):
+        return None
+    try:
+        res = fn()
+        return res if isinstance(res, dict) else None
+    except Exception as exc:
+        return {
+            "colab_cli_path": None,
+            "authenticated": False,
+            "usage": "",
+            "error": str(exc),
+        }
+
+
 def _build_next_steps(
     *,
     selected_backend: str,
@@ -205,24 +231,39 @@ def _build_next_steps(
     resolved_quant: str,
     recommended_preset: str,
     models_downloaded_now: bool,
+    llama_release_hint: dict[str, str] | None = None,
+    colab_preflight: dict[str, Any] | None = None,
 ) -> list[str]:
     steps: list[str] = []
     if selected_backend == "local":
-        if not env_report.llama_server_path and env_report.llama_install_hint:
-            steps.append(f"Install llama-server: {env_report.llama_install_hint}")
+        if not env_report.llama_server_path:
+            if llama_release_hint and llama_release_hint.get("download_url"):
+                tag = llama_release_hint.get("tag", "latest")
+                asset = llama_release_hint.get("asset_name", "llama.cpp")
+                steps.append(
+                    f"Install llama-server ({tag} / {asset}): {llama_release_hint['download_url']}"
+                )
+            elif env_report.llama_install_hint:
+                steps.append(f"Install llama-server: {env_report.llama_install_hint}")
         all_local_present = bool(env_report.local_models) and all(env_report.local_models.values())
         if not models_downloaded_now and not all_local_present:
             steps.append(f"Download & verify Comet-12B + Base GGUF: stylus download-models --quant {resolved_quant}")
         steps.append(
-            f"Launch local multi-LoRA llama-server: stylus serve-cmd --preset {recommended_preset}"
+            f"Launch local multi-LoRA llama-server in 1 command: stylus serve "
+            f"(or inspect exact command: stylus serve-cmd --preset {recommended_preset})"
         )
     elif selected_backend == "colab":
-        if not env_report.colab_cli_path:
+        cli_missing = (not env_report.colab_cli_path) or (
+            colab_preflight is not None and not colab_preflight.get("colab_cli_path")
+        )
+        if cli_missing:
             steps.append(f"Install & authenticate Colab CLI: {COLAB_INSTALL_HINT}")
+        elif colab_preflight is not None and not colab_preflight.get("authenticated"):
+            steps.append("Authenticate Colab CLI once (0 CU billed): colab login")
         steps.append(
             f"Boot Colab GPU server (auto-fetches v4.1.2 Comet GGUFs): stylus colab-serve start --gpu T4 --quant {resolved_quant}"
         )
-        steps.append("Open private SSH tunnel: stylus colab-serve tunnel")
+        steps.append("Open private tunnel (auto SSH / exec_bridge): stylus colab-serve tunnel")
         steps.append("Stop Colab GPU when done (0.00 CU/hr): stylus colab-serve stop")
     elif selected_backend == "hf_space":
         steps.append("Configure or deploy a Hugging Face ZeroGPU Space (see deploy/hf_space/README.md)")
@@ -287,6 +328,8 @@ def run_setup_wizard(
     download: bool = False,
     dry_run: bool = False,
     force: bool = False,
+    calibrate: bool = True,
+    fetch_llama_release: bool | None = None,
     models_dir: Path | str = Path("models"),
     base_repo: str = DEFAULT_BASE_GGUF_REPO,
     config_path: Path | str | None = None,
@@ -334,6 +377,7 @@ def run_setup_wizard(
     chosen_mcp = with_mcp
     chosen_backend = default_backend if backend_norm == "auto" else backend_norm
     should_download = download
+    colab_preflight: dict[str, Any] | None = None
 
     if interactive:
         for line in _format_hardware_banner(env, detected_agents, available_clis):
@@ -470,10 +514,17 @@ def run_setup_wizard(
             if not should_download:
                 say(f"  Skipped download for now. Run later: stylus download-models --quant {resolved_quant}")
         elif chosen_backend == "colab":
+            colab_preflight = _safe_preflight_colab()
             if env.colab_cli_path:
                 say(f"  colab CLI found at: {env.colab_cli_path}")
             else:
                 say(f"  colab CLI not installed. {COLAB_INSTALL_HINT}")
+            if colab_preflight is not None:
+                if colab_preflight.get("authenticated"):
+                    usage_txt = (colab_preflight.get("usage") or "").strip()
+                    say(f"  Colab preflight (0 CU billed): authenticated{f' — {usage_txt}' if usage_txt else ''}")
+                elif colab_preflight.get("error"):
+                    say(f"  Colab preflight (0 CU billed): {colab_preflight['error']}")
             say(
                 f"  Start on Colab (auto-fetches v4.1.2 Comet GGUFs from GitHub Releases): "
                 f"stylus colab-serve start --gpu T4 --quant {resolved_quant}"
@@ -498,7 +549,7 @@ def run_setup_wizard(
                 agent, home_dir=home, workspace=ws, scope=chosen_scope
             )
 
-    # Step 3: Execute & Recap
+    # Step 3: Execute, Calibrate, Persist UserConfig & Recap
     agent_install_dict: dict[str, Any] | None = None
     if selected_agents:
         install_rep = install_agent_integrations(
@@ -529,6 +580,109 @@ def run_setup_wizard(
         model_download_dict = dl_rep.to_dict()
         models_downloaded_now = not dry_run
 
+    calibration_dict: dict[str, Any] | None = None
+    llama_release_hint: dict[str, str] | None = None
+    user_config_path_str: str | None = None
+    should_fetch_release = (
+        (transport is None and env_report is None)
+        if fetch_llama_release is None
+        else bool(fetch_llama_release)
+    )
+
+    if chosen_backend == "local" and not dry_run:
+        models_dir_abs = Path(models_dir).expanduser().resolve()
+        base_gguf_abs = models_dir_abs / "base.gguf"
+        prl_lora_abs = models_dir_abs / "loras" / "comet-3.7-L-12B-f16.gguf"
+        prb_lora_abs = models_dir_abs / "loras" / "comet-3.6-B-12B-f16.gguf"
+
+        fallback_vram_mib = (
+            int(env.gpu_vram_gb * 1024 * 0.90) if env.gpu_vram_gb is not None else None
+        )
+        cal_res = calibrate_local_serving(
+            base_gguf_path=base_gguf_abs if base_gguf_abs.is_file() else None,
+            llama_server_bin=env.llama_server_path,
+            run_bench=(calibrate and base_gguf_abs.is_file()),
+            is_windows=(env.platform_os.lower() == "windows") if env.platform_os else None,
+            fallback_preset=recommended_preset,
+            fallback_vram_mib=fallback_vram_mib,
+        )
+        calibration_dict = cal_res.to_dict()
+        if cal_res.selected_device is not None:
+            recommended_preset = cal_res.recommended_preset
+
+        if not env.llama_server_path and should_fetch_release:
+            llama_release_hint = fetch_latest_llama_cpp_release(
+                os_name=env.platform_os,
+                arch=env.arch,
+                gpu_vendor=env.gpu_vendor,
+                timeout=3.0,
+                transport=transport,
+            )
+
+        existing_cfg = load_user_config(home_dir=home) or UserConfig()
+        prev_host = (
+            existing_cfg.serving_profile.host
+            if existing_cfg.serving_profile is not None
+            else "127.0.0.1"
+        )
+        prev_port = (
+            existing_cfg.serving_profile.port
+            if existing_cfg.serving_profile is not None
+            else 8080
+        )
+        updated_cfg = existing_cfg.model_copy(
+            update={
+                "models_dir": str(models_dir_abs),
+                "base_model_gguf": str(base_gguf_abs),
+                "prl_lora_path": str(prl_lora_abs),
+                "prb_lora_path": str(prb_lora_abs),
+                "llama_server_path": env.llama_server_path or existing_cfg.llama_server_path,
+                "preferred_backend": "local",
+                "serving_profile": cal_res.to_serving_profile(host=prev_host, port=prev_port),
+                "calibration_meta": {
+                    "method": cal_res.method,
+                    "device_id": cal_res.recommended_device_id,
+                    "device_name": cal_res.selected_device.name if cal_res.selected_device else None,
+                    "total_vram_mib": cal_res.selected_device.total_vram_mib if cal_res.selected_device else None,
+                    "free_vram_mib": cal_res.selected_device.free_vram_mib if cal_res.selected_device else None,
+                    "estimated_ngl": cal_res.estimated_ngl,
+                    "calibrated_ngl": cal_res.calibrated_ngl,
+                    "cliff_detected_at": cal_res.cliff_detected_at,
+                    "bench_points": [bp.to_dict() for bp in cal_res.bench_points],
+                    "quant": resolved_quant,
+                },
+            }
+        )
+        saved_path = save_user_config(updated_cfg, home_dir=home)
+        user_config_path_str = str(saved_path)
+    elif chosen_backend == "colab":
+        if colab_preflight is None and not dry_run:
+            colab_preflight = _safe_preflight_colab()
+        if not dry_run:
+            existing_cfg = load_user_config(home_dir=home) or UserConfig()
+            colab_meta = dict(existing_cfg.colab)
+            colab_meta.update(
+                {
+                    "quant": resolved_quant,
+                    "gpu": "T4",
+                    "authenticated": bool(colab_preflight.get("authenticated")) if colab_preflight else False,
+                    "usage": str(colab_preflight.get("usage") or "") if colab_preflight else "",
+                }
+            )
+            updated_cfg = existing_cfg.model_copy(
+                update={
+                    "preferred_backend": "colab",
+                    "colab": colab_meta,
+                }
+            )
+            saved_path = save_user_config(updated_cfg, home_dir=home)
+            user_config_path_str = str(saved_path)
+    elif not dry_run:
+        existing_cfg = load_user_config(home_dir=home) or UserConfig()
+        updated_cfg = existing_cfg.model_copy(update={"preferred_backend": chosen_backend})
+        saved_path = save_user_config(updated_cfg, home_dir=home)
+        user_config_path_str = str(saved_path)
+
     native_plugin_commands = _collect_native_plugin_commands(selected_agents, available_clis)
     next_steps = _build_next_steps(
         selected_backend=chosen_backend,
@@ -536,6 +690,8 @@ def run_setup_wizard(
         resolved_quant=resolved_quant,
         recommended_preset=recommended_preset,
         models_downloaded_now=models_downloaded_now,
+        llama_release_hint=llama_release_hint,
+        colab_preflight=colab_preflight,
     )
 
     report = SetupReport(
@@ -555,6 +711,10 @@ def run_setup_wizard(
         model_download=model_download_dict,
         native_plugin_commands=native_plugin_commands,
         next_steps=next_steps,
+        calibration=calibration_dict,
+        colab_preflight=colab_preflight,
+        user_config_path=user_config_path_str,
+        llama_release_hint=llama_release_hint,
     )
 
     if interactive:
@@ -594,10 +754,21 @@ def _format_recap_box(report: SetupReport) -> list[str]:
         f"Phase 2 backend: {report.selected_backend} "
         f"(quant={report.resolved_quant}, preset={report.recommended_preset})"
     )
+    if report.calibration is not None:
+        dev_id = report.calibration.get("recommended_device_id") or "auto"
+        ngl = report.calibration.get("calibrated_ngl")
+        method = report.calibration.get("method")
+        lines.append(f"Calibration ({method}): device={dev_id}, n_gpu_layers={ngl}")
+    if report.colab_preflight is not None:
+        auth = "authenticated" if report.colab_preflight.get("authenticated") else "not authenticated"
+        usage = (report.colab_preflight.get("usage") or "").strip()
+        lines.append(f"Colab preflight: {auth}{f' ({usage})' if usage else ''}")
     if report.model_download is not None:
         dl_items = report.model_download.get("items", [])
         summary = ", ".join(f"{it['asset']}={it['status']}" for it in dl_items)
         lines.append(f"Models ({report.model_download.get('models_dir')}): {summary}")
+    if report.user_config_path:
+        lines.append(f"Saved config: {report.user_config_path}")
 
     lines.append("")
     lines.append("Next Steps:")

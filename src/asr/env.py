@@ -24,11 +24,18 @@ from typing import Any
 
 import httpx
 
+from asr.calibration import list_llama_devices
 from asr.colab import detect_colab_cli
-from asr.config import AppConfig, load_config, resolve_default_config_path
+from asr.config import (
+    AppConfig,
+    apply_user_config_overrides,
+    load_config,
+    resolve_default_config_path,
+)
 from asr.hf_space import DEFAULT_API_NAME, normalize_space_url
 from asr.pdf_render import detect_pdf_renderer
 from asr.rules import find_project_rules
+from asr.user_config import UserConfig, load_user_config_with_source
 
 _PCI_VENDOR_MAP: dict[int, str] = {
     0x10DE: "nvidia",
@@ -73,6 +80,11 @@ class EnvReport:
     recommended_backend: str = ""
     recommended_quant: str = "Q4_K_M"
     recommended_preset: str = "default"
+    user_config_path: str | None = None
+    calibrated_device: str | None = None
+    calibrated_ngl: int | None = None
+    preferred_backend: str | None = None
+    llama_devices: list[dict[str, Any]] = field(default_factory=list)
 
     def __post_init__(self) -> None:
         if not self.os_name and self.platform_os:
@@ -752,8 +764,13 @@ def _build_llama_install_hint(
     return "Download a prebuilt binary from https://github.com/ggml-org/llama.cpp/releases"
 
 
-def _check_local_models(cfg: AppConfig, workspace_dir: Path) -> dict[str, bool]:
-    """Check whether configured base GGUF and Comet LoRA GGUFs exist under workspace or cwd."""
+def _check_local_models(
+    cfg: AppConfig,
+    workspace_dir: Path,
+    *,
+    user_config: UserConfig | None = None,
+) -> dict[str, bool]:
+    """Check whether configured base GGUF and Comet LoRA GGUFs exist locally or in persistent UserConfig."""
     cwd = Path.cwd()
 
     def _exists(path_str: str | None) -> bool:
@@ -766,10 +783,15 @@ def _check_local_models(cfg: AppConfig, workspace_dir: Path) -> dict[str, bool]:
 
     prl_path = cfg.styles["prl"].lora_path if "prl" in cfg.styles else None
     prb_path = cfg.styles["prb_prx"].lora_path if "prb_prx" in cfg.styles else None
+
+    persisted_base = user_config.resolved_base_model_gguf() if user_config is not None else None
+    persisted_prl = user_config.resolved_prl_lora_path() if user_config is not None else None
+    persisted_prb = user_config.resolved_prb_lora_path() if user_config is not None else None
+
     return {
-        "base_gguf": _exists(cfg.serving.base_model_gguf),
-        "prl_lora": _exists(prl_path),
-        "prb_lora": _exists(prb_path),
+        "base_gguf": _exists(cfg.serving.base_model_gguf) or _exists(persisted_base),
+        "prl_lora": _exists(prl_path) or _exists(persisted_prl),
+        "prb_lora": _exists(prb_path) or _exists(persisted_prb),
     }
 
 
@@ -996,9 +1018,40 @@ def detect_environment(
     ws_path = Path(workspace_dir).resolve()
     search_start = ws_path.parent if ws_path.is_file() else ws_path
 
+    user_cfg, user_cfg_source = load_user_config_with_source(workspace_dir=search_start)
+    user_config_path = str(user_cfg_source) if user_cfg_source is not None else None
+    calibrated_device = (
+        user_cfg.serving_profile.device
+        if (user_cfg is not None and user_cfg.serving_profile is not None)
+        else None
+    )
+    calibrated_ngl = (
+        user_cfg.serving_profile.n_gpu_layers
+        if (user_cfg is not None and user_cfg.serving_profile is not None)
+        else None
+    )
+    preferred_backend = user_cfg.preferred_backend if user_cfg is not None else None
+
     platform_os = platform.system()
     arch = platform.machine()
     llama_server_path = shutil.which("llama-server")
+    if (
+        llama_server_path is None
+        and user_cfg is not None
+        and user_cfg.llama_server_path
+        and Path(user_cfg.llama_server_path).expanduser().is_file()
+    ):
+        llama_server_path = user_cfg.llama_server_path
+
+    llama_devices: list[dict[str, Any]] = []
+    if llama_server_path:
+        try:
+            llama_devices = [
+                dev.to_dict() for dev in list_llama_devices(llama_server_path, timeout=3.0)
+            ]
+        except Exception:
+            llama_devices = []
+
     gpu_name, gpu_vram_gb, gpu_vendor = _probe_gpu(platform_os, arch, timeout=3.0)
     system_ram_gb = _probe_system_ram_gb(platform_os, timeout=3.0)
     llama_install_hint = _build_llama_install_hint(platform_os, gpu_vendor=gpu_vendor)
@@ -1061,12 +1114,14 @@ def detect_environment(
     else:
         default_cfg_path = resolve_default_config_path()
         if default_cfg_path.is_file():
-            cfg = load_config(default_cfg_path)
+            cfg = load_config(default_cfg_path, apply_user_config=False)
         else:
             cfg = AppConfig()
+        if user_cfg is not None:
+            apply_user_config_overrides(cfg, user_cfg)
 
     colab_cli_path = detect_colab_cli()
-    local_models = _check_local_models(cfg, search_start)
+    local_models = _check_local_models(cfg, search_start, user_config=user_cfg)
     recommended_backend, recommended_quant, recommended_preset = _recommend_compute_profile(
         platform_os,
         arch,
@@ -1090,12 +1145,28 @@ def detect_environment(
         notes.append(f"Detected GPU: {gpu_name}.")
     if system_ram_gb is not None:
         notes.append(f"Detected system RAM: {system_ram_gb:.1f} GB.")
+    if user_config_path:
+        calib_parts: list[str] = []
+        if preferred_backend:
+            calib_parts.append(f"backend={preferred_backend}")
+        if calibrated_device:
+            calib_parts.append(f"device={calibrated_device}")
+        if calibrated_ngl is not None:
+            calib_parts.append(f"ngl={calibrated_ngl}")
+        calib_suffix = f" ({', '.join(calib_parts)})" if calib_parts else ""
+        notes.append(f"Loaded persistent Stylus user config at {user_config_path}{calib_suffix}.")
     if backend_type == "hf_space":
         notes.append(
             "Configured serving backend: hf_space (remote Hugging Face Space; local llama-server is optional)."
         )
     elif llama_server_path:
-        notes.append(f"Found `llama-server` on PATH at {llama_server_path}.")
+        notes.append(f"Found `llama-server` at {llama_server_path}.")
+        if llama_devices:
+            dev_labels = ", ".join(
+                f"{d['device_id']}={d['name']} ({d['free_vram_mib']}/{d['total_vram_mib']} MiB free)"
+                for d in llama_devices
+            )
+            notes.append(f"Enumerated `llama-server --list-devices`: {dev_labels}.")
     elif colab_cli_path:
         notes.append(
             f"`llama-server` not found locally, but `colab` CLI detected at {colab_cli_path} — "
@@ -1163,6 +1234,11 @@ def detect_environment(
         recommended_backend=recommended_backend,
         recommended_quant=recommended_quant,
         recommended_preset=recommended_preset,
+        user_config_path=user_config_path,
+        calibrated_device=calibrated_device,
+        calibrated_ngl=calibrated_ngl,
+        preferred_backend=preferred_backend,
+        llama_devices=llama_devices,
     )
 
 
@@ -1191,6 +1267,12 @@ def format_environment_human(report: EnvReport, *, check_server: bool = True) ->
         lines.append(f"llama-server: {report.llama_server_path or 'not found on PATH'}")
         if not report.llama_server_path and report.llama_install_hint:
             lines.append(f"llama install hint: {report.llama_install_hint}")
+        if report.llama_devices:
+            dev_str = ", ".join(
+                f"{d.get('device_id')} ({d.get('name')}, {d.get('free_vram_mib')} MiB free)"
+                for d in report.llama_devices
+            )
+            lines.append(f"llama devices: {dev_str}")
     lines.append(f"colab CLI: {report.colab_cli_path or 'not installed'}")
 
     if report.local_models:
@@ -1199,6 +1281,18 @@ def format_environment_human(report: EnvReport, *, check_server: bool = True) ->
             for key, present in report.local_models.items()
         ]
         lines.append(f"local models: {', '.join(model_parts)}")
+
+    if report.user_config_path:
+        lines.append(f"user config: {report.user_config_path}")
+    if report.calibrated_device or report.calibrated_ngl is not None:
+        cal_parts: list[str] = []
+        if report.calibrated_device:
+            cal_parts.append(f"device={report.calibrated_device}")
+        if report.calibrated_ngl is not None:
+            cal_parts.append(f"ngl={report.calibrated_ngl}")
+        if report.preferred_backend:
+            cal_parts.append(f"backend={report.preferred_backend}")
+        lines.append(f"calibrated profile: {', '.join(cal_parts)}")
 
     phase1_label = "ready" if report.phase1_ready else "unavailable"
     lines.append(f"Phase 1 (Zero-GPU Review): {phase1_label}")
@@ -1234,7 +1328,7 @@ def format_environment_human(report: EnvReport, *, check_server: bool = True) ->
 
     lines.append(
         "next step: Run `stylus setup` for interactive agent & Phase 2 compute setup "
-        "(or `stylus download-models --quant auto` for local Comet-12B weights)."
+        "(or `stylus serve` if already calibrated)."
     )
 
     if report.recommended_workflow:
