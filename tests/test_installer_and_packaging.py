@@ -17,8 +17,10 @@ from asr.installer import (
     CONCRETE_AGENTS,
     DEFAULT_MCP_SERVER_ENTRY,
     detect_installed_agents,
+    detect_native_plugin_install,
     install_agent_integrations,
     mcp_target_path,
+    resolve_packaged_reference_path,
     resolve_packaged_skill_path,
     skill_target_path,
 )
@@ -100,22 +102,77 @@ def test_resolve_packaged_skill_path_repo_and_wheel_fallback(
 
 
 @pytest.mark.parametrize(
-    ("agent", "expected_user_rel", "expected_project_rel", "expected_project_mcp_rel"),
+    (
+        "agent",
+        "expected_user_rel",
+        "expected_user_mcp_rel",
+        "expected_project_rel",
+        "expected_project_mcp_rel",
+    ),
     [
-        ("claude", ".claude/skills/stylus/SKILL.md", ".claude/skills/stylus/SKILL.md", ".mcp.json"),
-        ("antigravity", ".gemini/config/skills/stylus/SKILL.md", ".agents/skills/stylus/SKILL.md", "mcp_config.json"),
-        ("codex", ".agents/skills/stylus/SKILL.md", ".agents/skills/stylus/SKILL.md", ".mcp.json"),
-        ("cursor", ".cursor/skills/stylus/SKILL.md", ".cursor/skills/stylus/SKILL.md", ".cursor/mcp.json"),
-        ("copilot", ".copilot/skills/stylus/SKILL.md", ".github/skills/stylus/SKILL.md", ".mcp.json"),
-        ("windsurf", ".codeium/windsurf/skills/stylus/SKILL.md", ".windsurf/skills/stylus/SKILL.md", ".mcp.json"),
-        ("opencode", ".config/opencode/skills/stylus/SKILL.md", ".opencode/skills/stylus/SKILL.md", ".mcp.json"),
-        ("generic", ".agents/skills/stylus/SKILL.md", ".agents/skills/stylus/SKILL.md", ".mcp.json"),
+        (
+            "claude",
+            ".claude/skills/stylus/SKILL.md",
+            ".claude.json",
+            ".claude/skills/stylus/SKILL.md",
+            ".mcp.json",
+        ),
+        (
+            "antigravity",
+            ".gemini/config/skills/stylus/SKILL.md",
+            ".gemini/config/mcp_config.json",
+            ".agents/skills/stylus/SKILL.md",
+            ".agents/mcp_config.json",
+        ),
+        (
+            "codex",
+            ".agents/skills/stylus/SKILL.md",
+            ".codex/mcp.json",
+            ".agents/skills/stylus/SKILL.md",
+            ".mcp.json",
+        ),
+        (
+            "cursor",
+            ".cursor/skills/stylus/SKILL.md",
+            ".cursor/mcp.json",
+            ".cursor/skills/stylus/SKILL.md",
+            ".cursor/mcp.json",
+        ),
+        (
+            "copilot",
+            ".copilot/skills/stylus/SKILL.md",
+            ".copilot/mcp-config.json",
+            ".github/skills/stylus/SKILL.md",
+            ".mcp.json",
+        ),
+        (
+            "windsurf",
+            ".codeium/windsurf/skills/stylus/SKILL.md",
+            ".codeium/windsurf/mcp_config.json",
+            ".windsurf/skills/stylus/SKILL.md",
+            ".mcp.json",
+        ),
+        (
+            "opencode",
+            ".config/opencode/skills/stylus/SKILL.md",
+            ".config/opencode/mcp.json",
+            ".opencode/skills/stylus/SKILL.md",
+            ".mcp.json",
+        ),
+        (
+            "generic",
+            ".agents/skills/stylus/SKILL.md",
+            ".agents/mcp.json",
+            ".agents/skills/stylus/SKILL.md",
+            ".mcp.json",
+        ),
     ],
 )
 def test_installer_exact_destination_paths_all_agents(
     tmp_path: Path,
     agent: str,
     expected_user_rel: str,
+    expected_user_mcp_rel: str,
     expected_project_rel: str,
     expected_project_mcp_rel: str,
 ) -> None:
@@ -125,13 +182,20 @@ def test_installer_exact_destination_paths_all_agents(
     ws.mkdir()
 
     assert skill_target_path(agent, "user", home_dir=home, workspace=ws) == home / expected_user_rel
+    assert mcp_target_path(agent, "user", home_dir=home, workspace=ws) == home / expected_user_mcp_rel
     assert skill_target_path(agent, "project", home_dir=home, workspace=ws) == ws / expected_project_rel
     assert mcp_target_path(agent, "project", home_dir=home, workspace=ws) == ws / expected_project_mcp_rel
 
-    rep_user = install_agent_integrations(agent=agent, scope="user", workspace=ws, home_dir=home)
+    rep_user = install_agent_integrations(
+        agent=agent, scope="user", workspace=ws, with_mcp=True, home_dir=home
+    )
     assert rep_user.resolved_agents == [agent]
     assert (home / expected_user_rel).is_file()
+    assert (home / expected_user_mcp_rel).is_file()
+    user_mcp_json = json.loads((home / expected_user_mcp_rel).read_text(encoding="utf-8"))
+    assert user_mcp_json["mcpServers"]["stylus"] == DEFAULT_MCP_SERVER_ENTRY
     assert rep_user.actions[0].skill_status == "installed"
+    assert rep_user.actions[0].mcp_status == "created"
 
     rep_proj = install_agent_integrations(
         agent=agent, scope="project", workspace=ws, with_mcp=True, home_dir=home
@@ -191,7 +255,7 @@ def test_installer_auto_detection_fallback_comma_list_and_all(tmp_path: Path) ->
     assert (ws_all / ".claude" / "skills" / "stylus" / "SKILL.md").is_file()
     assert (ws_all / ".github" / "skills" / "stylus" / "SKILL.md").is_file()
     assert (ws_all / ".cursor" / "mcp.json").is_file()
-    assert (ws_all / "mcp_config.json").is_file()
+    assert (ws_all / ".agents" / "mcp_config.json").is_file()
     assert (ws_all / ".mcp.json").is_file()
 
 
@@ -251,6 +315,228 @@ def test_installer_dry_run_writes_zero_files_and_mcp_merge_is_non_destructive(tm
     assert rep_again.actions[0].mcp_status == "unchanged"
 
 
+def test_installer_detects_native_plugins_skips_duplicates_and_respects_force(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    home = tmp_path / "home"
+    ws = tmp_path / "workspace"
+    home.mkdir()
+    ws.mkdir()
+
+    # 1. Antigravity user-scope native plugin (plugin.json)
+    agy_user_plugin = home / ".gemini" / "config" / "plugins" / "stylus"
+    agy_user_plugin.mkdir(parents=True)
+    (agy_user_plugin / "plugin.json").write_text('{"name":"stylus","version":"4.1.3"}\n', encoding="utf-8")
+    assert (
+        detect_native_plugin_install("antigravity", home_dir=home, workspace=ws, scope="user")
+        == agy_user_plugin
+    )
+    # Project scope is not falsely triggered by user-scope plugin
+    assert (
+        detect_native_plugin_install("antigravity", home_dir=home, workspace=ws, scope="project")
+        is None
+    )
+
+    rep_agy_user = install_agent_integrations(
+        agent="antigravity", scope="user", workspace=ws, with_mcp=True, home_dir=home
+    )
+    act_agy = rep_agy_user.actions[0]
+    assert act_agy.skill_status == "managed_by_native_plugin"
+    assert act_agy.mcp_status == "managed_by_native_plugin"
+    assert act_agy.native_plugin_path == str(agy_user_plugin)
+    assert act_agy.extra_skill_paths == []
+    assert act_agy.extra_reference_paths == []
+    assert not (home / ".gemini" / "config" / "skills" / "stylus" / "SKILL.md").exists()
+    assert not (home / ".gemini" / "config" / "skills" / "stylus-setup" / "SKILL.md").exists()
+    assert not (home / ".gemini" / "config" / "skills" / "stylus" / "references").exists()
+    assert not (home / ".gemini" / "config" / "mcp_config.json").exists()
+
+    # 2. Antigravity project-scope native plugin (.antigravity-plugin/plugin.json)
+    agy_proj_plugin = ws / ".agents" / "plugins" / "stylus"
+    (agy_proj_plugin / ".antigravity-plugin").mkdir(parents=True)
+    (agy_proj_plugin / ".antigravity-plugin" / "plugin.json").write_text(
+        '{"name":"stylus"}\n', encoding="utf-8"
+    )
+    assert (
+        detect_native_plugin_install("antigravity", home_dir=home, workspace=ws, scope="project")
+        == agy_proj_plugin
+    )
+    rep_agy_proj = install_agent_integrations(
+        agent="antigravity", scope="project", workspace=ws, with_mcp=True, home_dir=home
+    )
+    assert rep_agy_proj.actions[0].skill_status == "managed_by_native_plugin"
+    assert rep_agy_proj.actions[0].mcp_status == "managed_by_native_plugin"
+    assert rep_agy_proj.actions[0].native_plugin_path == str(agy_proj_plugin)
+    assert not (ws / ".agents" / "skills" / "stylus" / "SKILL.md").exists()
+    assert not (ws / ".agents" / "mcp_config.json").exists()
+
+    # --force overrides native plugin detection and writes loose files cleanly
+    rep_force = install_agent_integrations(
+        agent="antigravity",
+        scope="project",
+        workspace=ws,
+        with_mcp=True,
+        force=True,
+        home_dir=home,
+    )
+    assert rep_force.force is True
+    assert rep_force.actions[0].skill_status == "installed"
+    assert rep_force.actions[0].mcp_status == "created"
+    assert (ws / ".agents" / "skills" / "stylus" / "SKILL.md").is_file()
+    assert (ws / ".agents" / "mcp_config.json").is_file()
+
+    # 3. Claude Code user-scope: installed_plugins.json ("stylus@..." and "name": "stylus") + cache dir
+    claude_plugins = home / ".claude" / "plugins"
+    claude_plugins.mkdir(parents=True)
+    installed_json = claude_plugins / "installed_plugins.json"
+    installed_json.write_text(
+        json.dumps({"version": 2, "plugins": {"stylus@stylus-plugins": [{"scope": "user"}]}}),
+        encoding="utf-8",
+    )
+    assert (
+        detect_native_plugin_install("claude", home_dir=home, workspace=ws, scope="user")
+        == installed_json
+    )
+    rep_claude = install_agent_integrations(
+        agent="claude", scope="user", workspace=ws, with_mcp=True, home_dir=home
+    )
+    assert rep_claude.actions[0].skill_status == "managed_by_native_plugin"
+    assert rep_claude.actions[0].mcp_status == "managed_by_native_plugin"
+    assert not (home / ".claude" / "skills" / "stylus" / "SKILL.md").exists()
+    assert not (home / ".claude.json").exists()
+
+    # Also detects {"plugins": [{"name": "stylus"}]} entry and handles corrupt JSON safely
+    installed_json.write_text(json.dumps({"plugins": [{"name": "stylus"}]}), encoding="utf-8")
+    assert (
+        detect_native_plugin_install("claude", home_dir=home, workspace=ws, scope="user")
+        == installed_json
+    )
+    installed_json.write_text("{corrupt json", encoding="utf-8")
+    assert detect_native_plugin_install("claude", home_dir=home, workspace=ws, scope="user") is None
+
+    claude_cache = claude_plugins / "cache" / "stylus-plugins" / "stylus"
+    claude_cache.mkdir(parents=True)
+    assert (
+        detect_native_plugin_install("claude", home_dir=home, workspace=ws, scope="user")
+        == claude_cache
+    )
+
+    # 4. Codex user-scope: plugins/stylus and cache/stylus-plugins/stylus
+    codex_plugin = home / ".codex" / "plugins" / "stylus"
+    codex_plugin.mkdir(parents=True)
+    assert (
+        detect_native_plugin_install("codex", home_dir=home, workspace=ws, scope="user")
+        == codex_plugin
+    )
+    rep_codex = install_agent_integrations(
+        agent="codex", scope="user", workspace=ws, with_mcp=False, home_dir=home
+    )
+    assert rep_codex.actions[0].skill_status == "managed_by_native_plugin"
+    assert rep_codex.actions[0].mcp_status is None
+    assert not (home / ".agents" / "skills" / "stylus" / "SKILL.md").exists()
+
+    codex_cache = home / ".codex" / "plugins" / "cache" / "stylus-plugins" / "stylus"
+    codex_cache.mkdir(parents=True)
+    assert (
+        detect_native_plugin_install("codex", home_dir=home, workspace=ws, scope="user")
+        == codex_cache
+    )
+
+    # 5. Gemini CLI extension helper
+    gemini_ext = home / ".gemini" / "extensions" / "stylus"
+    gemini_ext.mkdir(parents=True)
+    (gemini_ext / "gemini-extension.json").write_text('{"name":"stylus"}\n', encoding="utf-8")
+    assert (
+        detect_native_plugin_install("gemini", home_dir=home, workspace=ws, scope="user")
+        == gemini_ext
+    )
+
+    # 6. CLI `stylus install-agent` respects native plugin and `--force`
+    monkeypatch.setattr(Path, "home", classmethod(lambda _cls: home))
+    res_skip = runner.invoke(
+        app,
+        ["install-agent", "--agent", "antigravity", "--scope", "user", "--with-mcp", "--no-json"],
+    )
+    assert res_skip.exit_code == 0, res_skip.output
+    assert "managed_by_native_plugin" in res_skip.output
+    assert "skipping duplicate loose skill/MCP" in res_skip.output
+    assert not (home / ".gemini" / "config" / "mcp_config.json").exists()
+
+    res_cli_force = runner.invoke(
+        app,
+        ["install-agent", "--agent", "antigravity", "--scope", "user", "--with-mcp", "--force", "--json"],
+    )
+    assert res_cli_force.exit_code == 0, res_cli_force.output
+    forced_data = json.loads(res_cli_force.output)
+    assert forced_data["force"] is True
+    assert forced_data["actions"][0]["skill_status"] == "installed"
+    assert (home / ".gemini" / "config" / "mcp_config.json").is_file()
+
+
+def test_installer_copies_cli_mcp_reference_and_respects_dry_run(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    home = tmp_path / "home"
+    ws = tmp_path / "ws"
+    home.mkdir()
+    ws.mkdir()
+
+    # Verify wheel fallback resolution when repo path is absent
+    fake_ref = tmp_path / "site-packages" / "asr" / "_data" / "references" / "cli_mcp_reference.md"
+    fake_ref.parent.mkdir(parents=True)
+    fake_ref.write_text("# CLI & MCP Reference\n- stylus draft\n", encoding="utf-8")
+
+    monkeypatch.setattr(
+        asr_installer,
+        "_REPO_REFERENCE_PATH",
+        tmp_path / "missing_repo" / "references" / "cli_mcp_reference.md",
+    )
+    monkeypatch.setattr(asr_installer, "_PACKAGED_REFERENCE_PATH", fake_ref)
+    assert resolve_packaged_reference_path() == fake_ref
+
+    # Dry-run records target path in extra_reference_paths without creating files
+    rep_dry = install_agent_integrations(
+        agent="claude", scope="project", workspace=ws, home_dir=home, dry_run=True
+    )
+    expected_ref = ws / ".claude" / "skills" / "stylus" / "references" / "cli_mcp_reference.md"
+    assert rep_dry.actions[0].extra_reference_paths == [str(expected_ref)]
+    assert list(ws.iterdir()) == []
+
+    # Real install copies references/cli_mcp_reference.md alongside stylus/SKILL.md
+    rep_real = install_agent_integrations(
+        agent="antigravity", scope="user", workspace=ws, home_dir=home
+    )
+    expected_user_ref = (
+        home / ".gemini" / "config" / "skills" / "stylus" / "references" / "cli_mcp_reference.md"
+    )
+    assert rep_real.actions[0].extra_reference_paths == [str(expected_user_ref)]
+    assert expected_user_ref.is_file()
+    assert "CLI & MCP Reference" in expected_user_ref.read_text(encoding="utf-8")
+
+    # Absent in both repo and wheel -> gracefully returns None
+    monkeypatch.setattr(asr_installer, "_PACKAGED_REFERENCE_PATH", tmp_path / "also_missing.md")
+    assert resolve_packaged_reference_path() is None
+
+
+def test_bundled_skill_markdown_bodies_under_antigravity_truncation_limit() -> None:
+    """Guard against Antigravity's 24 KB SKILL.md body truncation limit (<= 22,000 UTF-8 bytes)."""
+    repo_root = Path(__file__).resolve().parents[1]
+    skill_files = sorted((repo_root / "skills").glob("*/SKILL.md"))
+    assert len(skill_files) >= 2
+
+    for skill_file in skill_files:
+        raw = skill_file.read_text(encoding="utf-8")
+        assert raw.startswith("---\n"), f"{skill_file} must start with YAML frontmatter"
+        end_idx = raw.find("\n---", 4)
+        assert end_idx != -1, f"{skill_file} is missing closing YAML frontmatter '---'"
+        body = raw[end_idx + 4 :].lstrip("\r\n")
+        body_bytes = len(body.encode("utf-8"))
+        assert body_bytes <= 22_000, (
+            f"{skill_file} body is {body_bytes} UTF-8 bytes (> 22,000 B guard; "
+            "Antigravity truncates SKILL.md bodies above 24,000 B)"
+        )
+
+
 # ---------------------------------------------------------------------------
 # CLI Integration (`stylus install-agent`) & `env.py` Hint Polish
 # ---------------------------------------------------------------------------
@@ -277,7 +563,7 @@ def test_cli_install_agent_json_human_hints_and_exit_codes(
     assert "gemini extensions install https://github.com/Misaka16384/stylus" in res_human.output
     assert (ws / ".claude" / "skills" / "stylus" / "SKILL.md").is_file()
     assert (ws / ".mcp.json").is_file()
-    assert (ws / "mcp_config.json").is_file()
+    assert (ws / ".agents" / "mcp_config.json").is_file()
 
     # 2. --json returns structured machine-readable payload
     res_json = runner.invoke(

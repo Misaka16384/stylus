@@ -1,4 +1,4 @@
-"""Pure-Python cross-platform model downloader for Stylus v4.1.2 (`stylus download-models`).
+"""Pure-Python cross-platform model downloader for Stylus (`stylus download-models`).
 
 Streams Comet-3.7-L-12B (PRL) and Comet-3.6-B-12B (PRB/PRX) LoRA GGUF adapters from
 GitHub Releases `v4.1.2` plus the matching `google/gemma-4-12B` Base GGUF (never `-it`!)
@@ -17,6 +17,7 @@ from typing import Any
 
 import httpx
 
+from asr import __version__
 from asr.colab import (
     DEFAULT_BASE_GGUF_REPO,
     DEFAULT_PRB_LORA_URL,
@@ -122,7 +123,7 @@ def compute_file_sha256(path: Path, *, chunk_size: int = 1024 * 1024) -> str:
 
 
 def _download_headers_for_url(url: str) -> dict[str, str]:
-    headers = {"User-Agent": "stylus-asr/4.1.2"}
+    headers = {"User-Agent": f"stylus-asr/{__version__}"}
     if "huggingface.co/" in url:
         token = (os.environ.get("HF_TOKEN") or os.environ.get("HUGGING_FACE_HUB_TOKEN") or "").strip()
         if token:
@@ -346,7 +347,7 @@ def format_download_report_human(report: ModelDownloadReport) -> str:
     lines: list[str] = []
     prefix = "DRY RUN — " if report.dry_run else ""
     lines.append(
-        f"{prefix}Stylus v4.1.2 model downloader "
+        f"{prefix}Stylus v{__version__} model downloader "
         f"(models_dir={report.models_dir}, quant={report.resolved_quant})"
     )
     if not report.items:

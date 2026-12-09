@@ -24,9 +24,15 @@ from asr.env import (
     EnvReport,
     _build_llama_install_hint,
     _check_local_models,
+    _detect_hardware_backend_hint,
+    _parse_vulkaninfo_summary,
+    _probe_gpu,
+    _probe_linux_drm_gpu,
     _probe_nvidia_gpu,
     _probe_system_ram_gb,
+    _probe_vulkan_gpu,
     _recommend_compute_profile,
+    _select_best_dxgi_adapter,
     detect_environment,
     format_environment_human,
 )
@@ -203,6 +209,175 @@ def test_detect_environment_local_models_and_human_format(
         "prl_lora": False,
         "prb_lora": False,
     }
+
+
+def test_windows_dxgi_adapter_selection_and_amd_8gb_vulkan_recommendation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Real-world Windows multi-adapter laptop scenario:
+    # - AMD Radeon RX 7600M XT discrete 8 GB (~7.98 GiB = 8573157376 bytes)
+    # - Intel(R) Arc(TM) integrated GPU (128 MiB dedicated + 18 GiB shared RAM -> must ignore!)
+    # - GameViewer Virtual Display Adapter (0 B dedicated -> must ignore!)
+    # - Microsoft Basic Render Driver (software flag 0x2 -> must ignore even if VRAM nonzero!)
+    adapters = [
+        {
+            "description": "Intel(R) Arc(TM) Graphics",
+            "vendor_id": 0x8086,
+            "dedicated_video_memory": 128 * 1024 * 1024,
+            "shared_system_memory": 18 * 1024**3,
+            "flags": 0,
+        },
+        {
+            "description": "GameViewer Virtual Display Adapter",
+            "vendor_id": 0x0000,
+            "dedicated_video_memory": 0,
+            "shared_system_memory": 16 * 1024**3,
+            "flags": 0,
+        },
+        {
+            "description": "AMD Radeon RX 7600M XT",
+            "vendor_id": 0x1002,
+            "dedicated_video_memory": 8_573_157_376,
+            "shared_system_memory": 16 * 1024**3,
+            "flags": 0,
+        },
+        {
+            "description": "Microsoft Basic Render Driver",
+            "vendor_id": 0x1414,
+            "dedicated_video_memory": 16 * 1024**3,
+            "shared_system_memory": 16 * 1024**3,
+            "flags": 0x2,
+        },
+    ]
+    name, vram_gb, vendor = _select_best_dxgi_adapter(adapters)
+    assert name == "AMD Radeon RX 7600M XT"
+    assert vram_gb == 7.98
+    assert vendor == "amd"
+
+    # End-to-end detect_environment on Windows with RX 7600M XT -> local_gpu_8gb, IQ4_XS, 8gb, Vulkan hint!
+    monkeypatch.setattr("asr.env.platform.system", lambda: "Windows")
+    monkeypatch.setattr("asr.env.platform.machine", lambda: "AMD64")
+    monkeypatch.setattr("asr.env._probe_nvidia_gpu", lambda timeout=3.0: (None, None))
+    monkeypatch.setattr("asr.env._probe_windows_dxgi_gpu", lambda: (name, vram_gb, vendor))
+    monkeypatch.setattr("asr.env._probe_system_ram_gb", lambda _os, timeout=3.0: 32.0)
+    monkeypatch.setattr("asr.env.detect_colab_cli", lambda: None)
+    monkeypatch.setattr("asr.env.shutil.which", lambda _name: None)
+
+    rep = detect_environment(tmp_path, check_server=False)
+    assert rep.gpu_name == "AMD Radeon RX 7600M XT"
+    assert rep.gpu_vram_gb == 7.98
+    assert rep.gpu_vendor == "amd"
+    assert rep.recommended_backend == "local_gpu_8gb"
+    assert rep.recommended_quant == "IQ4_XS"
+    assert rep.recommended_preset == "8gb"
+    assert "Vulkan" in rep.hardware_backend_hint
+    assert "win-vulkan-x64" in rep.hardware_backend_hint
+    assert "win-vulkan-x64" in rep.llama_install_hint
+    assert any("Detected AMD GPU: AMD Radeon RX 7600M XT" in n for n in rep.notes)
+    human = format_environment_human(rep, check_server=False)
+    assert "AMD Radeon RX 7600M XT (8.0 GB VRAM) [amd]" in human
+
+    # 12 GB+ Intel Arc discrete GPU recommends local_gpu_12gb + Q4_K_M + 12gb + Vulkan
+    intel_adapters = [
+        {
+            "Description": "Intel(R) Arc(TM) A770 Graphics",
+            "VendorId": 0x8086,
+            "DedicatedVideoMemory": 16 * 1024**3,
+            "Flags": 0,
+        }
+    ]
+    assert _select_best_dxgi_adapter(intel_adapters) == ("Intel(R) Arc(TM) A770 Graphics", 16.0, "intel")
+    assert _recommend_compute_profile(
+        "Windows", "AMD64", gpu_vram_gb=16.0, system_ram_gb=32.0, colab_cli_path=None, gpu_vendor="intel"
+    ) == ("local_gpu_12gb", "Q4_K_M", "12gb")
+    assert "Vulkan" in _detect_hardware_backend_hint("Linux", "x86_64", gpu_vendor="intel")
+    assert "Vulkan" in _build_llama_install_hint("Linux", gpu_vendor="amd")
+
+    # Integrated-only / virtual / software adapters -> clean (None, None, None)
+    assert _select_best_dxgi_adapter([adapters[0], adapters[1], adapters[3]]) == (None, None, None)
+
+
+def test_vulkaninfo_summary_and_linux_drm_sysfs_and_apple_silicon_probing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # 1. vulkaninfo --summary without memoryHeaps picks discrete GPU over integrated/CPU
+    vk_summary_no_heaps = """
+Devices:
+========
+GPU0:
+        apiVersion         = 1.3.280
+        vendorID           = 0x8086
+        deviceType         = PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU
+        deviceName         = Intel(R) Arc(TM) Graphics
+GPU1:
+        apiVersion         = 1.3.296
+        vendorID           = 0x1002
+        deviceType         = PHYSICAL_DEVICE_TYPE_DISCRETE_GPU
+        deviceName         = AMD Radeon RX 7600M XT
+GPU2:
+        vendorID           = 0x10005
+        deviceType         = PHYSICAL_DEVICE_TYPE_CPU
+        deviceName         = llvmpipe
+"""
+    assert _parse_vulkaninfo_summary(vk_summary_no_heaps) == ("AMD Radeon RX 7600M XT", None, "amd")
+
+    # 2. vulkaninfo with memoryHeaps extracts exact DEVICE_LOCAL GiB
+    vk_with_heaps = """
+GPU0:
+        vendorID           = 0x1002
+        deviceType         = PHYSICAL_DEVICE_TYPE_DISCRETE_GPU
+        deviceName         = AMD Radeon RX 7900 XTX
+        memoryHeaps: count = 2
+                memoryHeaps[0]:
+                        size = 25769803776 (0x600000000) (24.00 GiB)
+                        flags: count = 1
+                                MEMORY_HEAP_DEVICE_LOCAL_BIT
+                memoryHeaps[1]:
+                        size = 34359738368 (0x800000000) (32.00 GiB)
+                        flags: None
+        memoryTypes: count = 1
+"""
+    assert _parse_vulkaninfo_summary(vk_with_heaps) == ("AMD Radeon RX 7900 XTX", 24.0, "amd")
+
+    # 3. Mocked Linux /sys/class/drm sysfs probing (amdgpu 64-bit bytes, ignores <512 MiB & connectors)
+    drm_dir = tmp_path / "drm"
+    (drm_dir / "card0-DP-1" / "device").mkdir(parents=True)
+    (drm_dir / "card0-DP-1" / "device" / "mem_info_vram_total").write_text(str(16 * 1024**3), encoding="utf-8")
+
+    # Integrated card0 (< 512 MiB) -> ignored
+    (drm_dir / "card0" / "device").mkdir(parents=True)
+    (drm_dir / "card0" / "device" / "vendor").write_text("0x8086\n", encoding="utf-8")
+    (drm_dir / "card0" / "device" / "mem_info_vram_total").write_text(str(128 * 1024 * 1024), encoding="utf-8")
+
+    # Discrete AMD card1 (8 GB exact 64-bit bytes)
+    (drm_dir / "card1" / "device").mkdir(parents=True)
+    (drm_dir / "card1" / "device" / "vendor").write_text("0x1002\n", encoding="utf-8")
+    (drm_dir / "card1" / "device" / "device").write_text("0x7480\n", encoding="utf-8")
+    (drm_dir / "card1" / "device" / "mem_info_vram_total").write_text("8573157376\n", encoding="utf-8")
+
+    drm_name, drm_vram, drm_vendor = _probe_linux_drm_gpu(drm_root=drm_dir)
+    assert drm_name == "AMD GPU (0x7480)"
+    assert drm_vram == 7.98
+    assert drm_vendor == "amd"
+    assert _probe_linux_drm_gpu(drm_root=tmp_path / "missing_drm") == (None, None, None)
+
+    # 4. _probe_vulkan_gpu pairs vulkaninfo --summary name with Linux sysfs VRAM
+    monkeypatch.setattr("asr.env.shutil.which", lambda name: "/usr/bin/vulkaninfo" if name == "vulkaninfo" else None)
+    monkeypatch.setattr(
+        "asr.env.subprocess.run",
+        lambda *_a, **_kw: subprocess.CompletedProcess(["vulkaninfo"], 0, stdout=vk_summary_no_heaps, stderr=""),
+    )
+    monkeypatch.setattr(
+        "asr.env._probe_linux_drm_gpu",
+        lambda drm_root=drm_dir, preferred_vendor=None: _probe_linux_drm_gpu(
+            drm_root=drm_dir, preferred_vendor=preferred_vendor
+        ),
+    )
+    assert _probe_vulkan_gpu("Linux") == ("AMD Radeon RX 7600M XT", 7.98, "amd")
+
+    # 5. Apple Silicon (Darwin + arm64) returns gpu_vendor="apple"
+    monkeypatch.setattr("asr.env._probe_nvidia_gpu", lambda timeout=3.0: (None, None))
+    assert _probe_gpu("Darwin", "arm64") == ("Apple Silicon (Metal)", None, "apple")
 
 
 # ---------------------------------------------------------------------------
@@ -492,7 +667,7 @@ def test_setup_wizard_interactive_local_gpu_with_mocked_download(
     assert (ws / ".claude" / "skills" / "stylus" / "SKILL.md").is_file()
     assert (ws / ".claude" / "skills" / "stylus-setup" / "SKILL.md").is_file()
     assert (ws / ".mcp.json").is_file()
-    assert (ws / "mcp_config.json").is_file()
+    assert (ws / ".agents" / "mcp_config.json").is_file()
     assert (models_dir / "base.gguf").read_bytes() == base_bytes
     assert (models_dir / "loras" / "comet-3.7-L-12B-f16.gguf").read_bytes() == prl_bytes
     assert any("stylus serve-cmd --preset 12gb" in s for s in report.next_steps)
@@ -652,3 +827,136 @@ def test_cli_setup_and_download_models_non_interactive_json_human_and_errors(
         assert res_bad.exit_code == 2, f"args={bad_args} output={res_bad.output}"
         assert "Error:" in res_bad.output
         assert "Traceback" not in res_bad.output
+
+
+def test_setup_skips_duplicate_when_antigravity_native_plugin_installed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    fake_home = tmp_path / "home"
+    ws = tmp_path / "paper_ws"
+    ws.mkdir()
+
+    # Simulate an existing Antigravity native plugin installation at user scope
+    native_plugin_dir = fake_home / ".gemini" / "config" / "plugins" / "stylus"
+    native_plugin_dir.mkdir(parents=True)
+    (native_plugin_dir / "plugin.json").write_text('{"name":"stylus","version":"4.1.3"}\n', encoding="utf-8")
+
+    # 1. Interactive setup wizard displays native plugin status in Step 1 & Step 3 recap,
+    #    skips duplicate loose skill/MCP, and proceeds cleanly to Phase-2 AMD Vulkan setup
+    env_amd_8gb = EnvReport(
+        mode="draft_only",
+        workspace_dir=str(ws),
+        physanchor_toml=None,
+        physanchor_cli_installed=False,
+        physanchor_cli_path=None,
+        physanchor_version=None,
+        server_url="http://127.0.0.1:8080",
+        server_reachable=False,
+        platform_os="Windows",
+        arch="AMD64",
+        llama_server_path=None,
+        hardware_backend_hint="Windows -> Vulkan (AMD discrete GPU detected; win-vulkan-x64)",
+        llama_install_hint="Download the prebuilt Vulkan release (`win-vulkan-x64`) from https://github.com/ggml-org/llama.cpp/releases",
+        gpu_name="AMD Radeon RX 7600M XT",
+        gpu_vram_gb=7.98,
+        gpu_vendor="amd",
+        system_ram_gb=32.0,
+        local_models={"base_gguf": False, "prl_lora": False, "prb_lora": False},
+        phase1_ready=True,
+        recommended_backend="local_gpu_8gb",
+        recommended_quant="IQ4_XS",
+        recommended_preset="8gb",
+    )
+
+    answers = iter(["auto", "user", "y", "1", "n"])
+    echoed: list[str] = []
+    rep_interactive = run_setup_wizard(
+        interactive=True,
+        workspace=ws,
+        home_dir=fake_home,
+        env_report=env_amd_8gb,
+        prompt_fn=lambda _p: next(answers),
+        echo_fn=echoed.append,
+    )
+    transcript = "\n".join(echoed)
+    expected_notice = (
+        f"already managed by native plugin at {native_plugin_dir} — skipping duplicate loose skill/MCP"
+    )
+    assert transcript.count(expected_notice) >= 2  # Once in Step 1, once in Step 3 recap
+    assert "Vulkan" in transcript
+    assert "win-vulkan-x64" in transcript
+    assert rep_interactive.selected_agents == ["antigravity"]
+    assert rep_interactive.selected_backend == "local"
+    assert rep_interactive.resolved_quant == "IQ4_XS"
+    assert rep_interactive.recommended_preset == "8gb"
+    assert rep_interactive.agent_install is not None
+    action = rep_interactive.agent_install["actions"][0]
+    assert action["skill_status"] == "managed_by_native_plugin"
+    assert action["mcp_status"] == "managed_by_native_plugin"
+    assert action["native_plugin_path"] == str(native_plugin_dir)
+    assert not (fake_home / ".gemini" / "config" / "skills" / "stylus" / "SKILL.md").exists()
+    assert not (fake_home / ".gemini" / "config" / "mcp_config.json").exists()
+
+    # 2. Non-interactive CLI `stylus setup` reports managed_by_native_plugin cleanly in JSON & human modes
+    monkeypatch.setattr(Path, "home", classmethod(lambda _cls: fake_home))
+    res_json = runner.invoke(
+        app,
+        [
+            "setup",
+            "--non-interactive",
+            "--agent",
+            "antigravity",
+            "--scope",
+            "user",
+            "--backend",
+            "phase1_only",
+            "--json",
+        ],
+    )
+    assert res_json.exit_code == 0, res_json.output
+    payload = json.loads(res_json.output)
+    act_json = payload["agent_install"]["actions"][0]
+    assert act_json["skill_status"] == "managed_by_native_plugin"
+    assert act_json["mcp_status"] == "managed_by_native_plugin"
+    assert act_json["native_plugin_path"] == str(native_plugin_dir)
+    assert not (fake_home / ".gemini" / "config" / "mcp_config.json").exists()
+
+    res_human = runner.invoke(
+        app,
+        [
+            "setup",
+            "--non-interactive",
+            "--agent",
+            "antigravity",
+            "--scope",
+            "user",
+            "--backend",
+            "phase1_only",
+            "--no-json",
+        ],
+    )
+    assert res_human.exit_code == 0, res_human.output
+    assert expected_notice in res_human.output
+
+    # 3. `--force` overrides native plugin guard and installs loose files cleanly
+    res_force = runner.invoke(
+        app,
+        [
+            "setup",
+            "--non-interactive",
+            "--agent",
+            "antigravity",
+            "--scope",
+            "user",
+            "--backend",
+            "phase1_only",
+            "--force",
+            "--json",
+        ],
+    )
+    assert res_force.exit_code == 0, res_force.output
+    forced_payload = json.loads(res_force.output)
+    assert forced_payload["agent_install"]["actions"][0]["skill_status"] == "installed"
+    assert forced_payload["agent_install"]["actions"][0]["mcp_status"] == "created"
+    assert (fake_home / ".gemini" / "config" / "skills" / "stylus" / "SKILL.md").is_file()
+    assert (fake_home / ".gemini" / "config" / "mcp_config.json").is_file()

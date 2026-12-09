@@ -26,6 +26,16 @@ _REPO_SETUP_SKILL_PATH = (
     if len(Path(__file__).resolve().parents) >= 3
     else _PACKAGED_SETUP_SKILL_PATH
 )
+_PACKAGED_REFERENCE_PATH = _PACKAGE_DIR / "_data" / "references" / "cli_mcp_reference.md"
+_REPO_REFERENCE_PATH = (
+    Path(__file__).resolve().parents[2]
+    / "skills"
+    / "stylus"
+    / "references"
+    / "cli_mcp_reference.md"
+    if len(Path(__file__).resolve().parents) >= 3
+    else _PACKAGED_REFERENCE_PATH
+)
 
 CONCRETE_AGENTS: tuple[str, ...] = (
     "claude",
@@ -63,10 +73,12 @@ class AgentInstallAction:
     agent: str
     scope: str
     skill_path: str
-    skill_status: str  # "installed" | "updated" | "unchanged" | "dry_run"
+    skill_status: str  # "installed" | "updated" | "unchanged" | "dry_run" | "managed_by_native_plugin"
     mcp_path: str | None = None
-    mcp_status: str | None = None  # "created" | "merged" | "unchanged" | "dry_run" | None
+    mcp_status: str | None = None  # "created" | "merged" | "unchanged" | "dry_run" | "managed_by_native_plugin" | None
     extra_skill_paths: list[str] = field(default_factory=list)
+    extra_reference_paths: list[str] = field(default_factory=list)
+    native_plugin_path: str | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -83,6 +95,7 @@ class AgentInstallReport:
     dry_run: bool
     actions: list[AgentInstallAction] = field(default_factory=list)
     native_plugin_hints: dict[str, str] = field(default_factory=lambda: dict(NATIVE_PLUGIN_HINTS))
+    force: bool = False
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -93,6 +106,7 @@ class AgentInstallReport:
             "source_skill": self.source_skill,
             "with_mcp": self.with_mcp,
             "dry_run": self.dry_run,
+            "force": self.force,
             "actions": [a.to_dict() for a in self.actions],
             "native_plugin_hints": self.native_plugin_hints,
         }
@@ -116,6 +130,15 @@ def resolve_packaged_setup_skill_path() -> Path | None:
         return _REPO_SETUP_SKILL_PATH
     if _PACKAGED_SETUP_SKILL_PATH.is_file():
         return _PACKAGED_SETUP_SKILL_PATH
+    return None
+
+
+def resolve_packaged_reference_path() -> Path | None:
+    """Resolve companion `references/cli_mcp_reference.md` (repo `skills/stylus/references/` first, then wheel `asr/_data/references/`), or `None` if absent."""
+    if _REPO_REFERENCE_PATH.is_file():
+        return _REPO_REFERENCE_PATH
+    if _PACKAGED_REFERENCE_PATH.is_file():
+        return _PACKAGED_REFERENCE_PATH
     return None
 
 
@@ -162,7 +185,7 @@ def mcp_target_path(agent: str, scope: str, *, home_dir: Path, workspace: Path) 
     if scope == "user":
         mapping = {
             "claude": home_dir / ".claude.json",
-            "antigravity": home_dir / ".gemini" / "antigravity" / "mcp_config.json",
+            "antigravity": home_dir / ".gemini" / "config" / "mcp_config.json",
             "codex": home_dir / ".codex" / "mcp.json",
             "cursor": home_dir / ".cursor" / "mcp.json",
             "copilot": home_dir / ".copilot" / "mcp-config.json",
@@ -173,7 +196,7 @@ def mcp_target_path(agent: str, scope: str, *, home_dir: Path, workspace: Path) 
     else:
         mapping = {
             "claude": workspace / ".mcp.json",
-            "antigravity": workspace / "mcp_config.json",
+            "antigravity": workspace / ".agents" / "mcp_config.json",
             "codex": workspace / ".mcp.json",
             "cursor": workspace / ".cursor" / "mcp.json",
             "copilot": workspace / ".mcp.json",
@@ -187,6 +210,96 @@ def mcp_target_path(agent: str, scope: str, *, home_dir: Path, workspace: Path) 
             f"Unsupported agent '{agent}'. Expected one of: {', '.join(VALID_AGENTS)}."
         )
     return mapping[agent]
+
+
+def _claude_installed_plugins_has_stylus(data: Any) -> bool:
+    """Return True if parsed Claude Code `installed_plugins.json` registers a Stylus plugin."""
+    if isinstance(data, dict):
+        if data.get("name") == "stylus":
+            return True
+        for key, value in data.items():
+            if (
+                isinstance(key, str)
+                and (key == "stylus" or key.startswith("stylus@"))
+                and value is not None
+                and value is not False
+            ):
+                return True
+        plugins = data.get("plugins")
+        if isinstance(plugins, (dict, list)):
+            return _claude_installed_plugins_has_stylus(plugins)
+    elif isinstance(data, list):
+        for item in data:
+            if isinstance(item, dict):
+                if item.get("name") == "stylus":
+                    return True
+                for key, value in item.items():
+                    if (
+                        isinstance(key, str)
+                        and (key == "stylus" or key.startswith("stylus@"))
+                        and value is not None
+                        and value is not False
+                    ):
+                        return True
+    return False
+
+
+def detect_native_plugin_install(
+    agent: str,
+    *,
+    home_dir: Path,
+    workspace: Path,
+    scope: str,
+) -> Path | None:
+    """Return the existing native plugin installation path for `(agent, scope)`, or `None` if absent."""
+    agent_norm = agent.strip().lower()
+    scope_norm = scope.strip().lower()
+    home = home_dir.expanduser()
+    ws = workspace.resolve()
+
+    if agent_norm == "antigravity":
+        if scope_norm == "user":
+            plugin_dir = home / ".gemini" / "config" / "plugins" / "stylus"
+        elif scope_norm == "project":
+            plugin_dir = ws / ".agents" / "plugins" / "stylus"
+        else:
+            return None
+        for rel in ("plugin.json", ".antigravity-plugin/plugin.json"):
+            if (plugin_dir / rel).is_file():
+                return plugin_dir
+        return None
+
+    if agent_norm == "claude" and scope_norm == "user":
+        cache_dir = home / ".claude" / "plugins" / "cache" / "stylus-plugins" / "stylus"
+        if cache_dir.exists():
+            return cache_dir
+        installed_json = home / ".claude" / "plugins" / "installed_plugins.json"
+        if installed_json.is_file():
+            try:
+                raw = installed_json.read_text(encoding="utf-8")
+                parsed = json.loads(raw) if raw.strip() else {}
+            except (OSError, json.JSONDecodeError, ValueError):
+                return None
+            if _claude_installed_plugins_has_stylus(parsed):
+                return installed_json
+        return None
+
+    if agent_norm == "codex" and scope_norm == "user":
+        for candidate in (
+            home / ".codex" / "plugins" / "cache" / "stylus-plugins" / "stylus",
+            home / ".codex" / "plugins" / "stylus",
+        ):
+            if candidate.exists():
+                return candidate
+        return None
+
+    if agent_norm == "gemini" and scope_norm == "user":
+        ext_manifest = home / ".gemini" / "extensions" / "stylus" / "gemini-extension.json"
+        if ext_manifest.is_file():
+            return ext_manifest.parent
+        return None
+
+    return None
 
 
 def detect_installed_agents(
@@ -214,7 +327,11 @@ def detect_installed_agents(
     if scope == "project":
         project_extras: dict[str, list[Path]] = {
             "claude": [ws / ".claude"],
-            "antigravity": [ws / ".antigravity-plugin", ws / "mcp_config.json"],
+            "antigravity": [
+                ws / ".antigravity-plugin",
+                ws / ".agents" / "mcp_config.json",
+                ws / ".agents" / "plugins",
+            ],
             "codex": [ws / ".agents"],
             "cursor": [ws / ".cursor"],
             "copilot": [ws / ".github" / "skills", ws / ".github" / "copilot-instructions.md"],
@@ -329,11 +446,13 @@ def install_agent_integrations(
     workspace: Path | str = ".",
     with_mcp: bool = False,
     dry_run: bool = False,
+    force: bool = False,
     home_dir: Path | None = None,
     skill_source: Path | None = None,
     setup_skill_source: Path | None = None,
+    reference_source: Path | None = None,
 ) -> AgentInstallReport:
-    """Install Stylus `SKILL.md` (plus companion `stylus-setup/SKILL.md` when available) and optional MCP config."""
+    """Install Stylus `SKILL.md` (plus `references/cli_mcp_reference.md` and `stylus-setup/SKILL.md` when available) and optional MCP config."""
     scope_norm = scope.strip().lower()
     if scope_norm not in VALID_SCOPES:
         raise ValueError(f"Invalid --scope '{scope}'. Expected one of: {', '.join(VALID_SCOPES)}.")
@@ -358,10 +477,56 @@ def install_agent_integrations(
         else None
     )
 
+    src_reference = (
+        reference_source
+        if reference_source is not None
+        else resolve_packaged_reference_path()
+    )
+    reference_content = (
+        src_reference.read_text(encoding="utf-8")
+        if src_reference is not None and src_reference.is_file()
+        else None
+    )
+
     actions: list[AgentInstallAction] = []
     for agent_name in resolved:
         s_target = skill_target_path(agent_name, scope_norm, home_dir=home, workspace=ws)
+        m_target: Path | None = (
+            mcp_target_path(agent_name, scope_norm, home_dir=home, workspace=ws)
+            if with_mcp
+            else None
+        )
+
+        native_path = (
+            None
+            if force
+            else detect_native_plugin_install(
+                agent_name, home_dir=home, workspace=ws, scope=scope_norm
+            )
+        )
+        if native_path is not None:
+            actions.append(
+                AgentInstallAction(
+                    agent=agent_name,
+                    scope=scope_norm,
+                    skill_path=str(s_target),
+                    skill_status="managed_by_native_plugin",
+                    mcp_path=str(m_target) if m_target is not None else None,
+                    mcp_status="managed_by_native_plugin" if with_mcp else None,
+                    extra_skill_paths=[],
+                    extra_reference_paths=[],
+                    native_plugin_path=str(native_path),
+                )
+            )
+            continue
+
         s_status = _install_skill_file(s_target, skill_content, dry_run=dry_run)
+
+        extra_refs: list[str] = []
+        if reference_content is not None and src_reference is not None:
+            ref_target = s_target.parent / "references" / src_reference.name
+            _install_skill_file(ref_target, reference_content, dry_run=dry_run)
+            extra_refs.append(str(ref_target))
 
         extra_skills: list[str] = []
         if setup_skill_content is not None:
@@ -369,10 +534,8 @@ def install_agent_integrations(
             _install_skill_file(setup_target, setup_skill_content, dry_run=dry_run)
             extra_skills.append(str(setup_target))
 
-        m_target: Path | None = None
         m_status: str | None = None
-        if with_mcp:
-            m_target = mcp_target_path(agent_name, scope_norm, home_dir=home, workspace=ws)
+        if m_target is not None:
             m_status = _merge_mcp_config(m_target, dry_run=dry_run)
 
         actions.append(
@@ -384,6 +547,7 @@ def install_agent_integrations(
                 mcp_path=str(m_target) if m_target is not None else None,
                 mcp_status=m_status,
                 extra_skill_paths=extra_skills,
+                extra_reference_paths=extra_refs,
             )
         )
 
@@ -396,6 +560,7 @@ def install_agent_integrations(
         with_mcp=with_mcp,
         dry_run=dry_run,
         actions=actions,
+        force=force,
     )
 
 
@@ -409,7 +574,15 @@ def format_install_report_human(report: AgentInstallReport) -> str:
     )
     lines.append(f"source skill: {report.source_skill}")
     for act in report.actions:
+        if act.skill_status == "managed_by_native_plugin":
+            lines.append(
+                f"  [{act.agent}] managed_by_native_plugin: already managed by native plugin at "
+                f"{act.native_plugin_path} — skipping duplicate loose skill/MCP (pass --force to override)"
+            )
+            continue
         lines.append(f"  [{act.agent}] skill ({act.skill_status}): {act.skill_path}")
+        for ref in act.extra_reference_paths:
+            lines.append(f"  [{act.agent}] ref   ({act.skill_status}): {ref}")
         for extra in act.extra_skill_paths:
             lines.append(f"  [{act.agent}] setup ({act.skill_status}): {extra}")
         if act.mcp_path is not None:

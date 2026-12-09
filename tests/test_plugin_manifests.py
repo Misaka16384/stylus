@@ -116,6 +116,14 @@ def _parse_skill_frontmatter(skill_md: Path) -> dict:
     return frontmatter
 
 
+def _extract_skill_body(skill_md: Path) -> str:
+    content = skill_md.read_text(encoding="utf-8")
+    assert content.startswith("---\n"), f"{skill_md} must start with YAML frontmatter delimiter '---'"
+    end_idx = content.find("\n---\n", 4)
+    assert end_idx != -1, f"{skill_md} missing closing YAML frontmatter delimiter '---'"
+    return content[end_idx + len("\n---\n") :]
+
+
 @pytest.mark.parametrize("rel_path", ALL_MANIFEST_PATHS)
 def test_all_manifest_json_files_exist_and_parse(rel_path: str) -> None:
     data = _load_json(rel_path)
@@ -124,7 +132,7 @@ def test_all_manifest_json_files_exist_and_parse(rel_path: str) -> None:
 
 def test_all_manifest_versions_match_package_and_pyproject() -> None:
     expected_version = asr.__version__
-    assert expected_version == "4.1.2"
+    assert expected_version == "4.1.3"
 
     pyproject = tomllib.loads((REPO_ROOT / "pyproject.toml").read_text(encoding="utf-8"))
     assert pyproject["project"]["version"] == expected_version
@@ -404,3 +412,50 @@ def test_skill_frontmatter_matches_directory_and_strict_spec(skill_name: str) ->
     assert frontmatter.get("license") == EXPECTED_LICENSE
     compatibility = frontmatter.get("compatibility")
     assert isinstance(compatibility, str) and compatibility.strip()
+
+
+def test_all_skill_bodies_stay_strictly_under_antigravity_limit() -> None:
+    """Guard against Antigravity's 24,000-byte SKILL.md body truncation limit."""
+    skill_files = sorted((REPO_ROOT / "skills").glob("*/SKILL.md"))
+    found_names = {p.parent.name for p in skill_files}
+    assert {"stylus", "stylus-setup"} <= found_names
+
+    max_body_bytes = 22_000
+    for skill_md in skill_files:
+        body = _extract_skill_body(skill_md)
+        body_bytes = len(body.encode("utf-8"))
+        assert body_bytes > 0, f"{skill_md} body must not be empty"
+        assert body_bytes <= max_body_bytes, (
+            f"{skill_md} body is {body_bytes} UTF-8 bytes, exceeding strict "
+            f"{max_body_bytes}-byte guard (Antigravity truncates above 24,000 B)"
+        )
+
+
+def test_stylus_skill_links_cli_mcp_reference_and_keeps_all_mcp_tools() -> None:
+    ref_path = REPO_ROOT / "skills" / "stylus" / "references" / "cli_mcp_reference.md"
+    assert ref_path.is_file(), "Extended reference skills/stylus/references/cli_mcp_reference.md must exist"
+    assert len(ref_path.read_text(encoding="utf-8").strip()) > 200
+
+    skill_md = REPO_ROOT / "skills" / "stylus" / "SKILL.md"
+    body = _extract_skill_body(skill_md)
+    assert "(references/cli_mcp_reference.md)" in body, (
+        "skills/stylus/SKILL.md must link to references/cli_mcp_reference.md"
+    )
+    resolved_ref = (skill_md.parent / "references" / "cli_mcp_reference.md").resolve()
+    assert resolved_ref == ref_path.resolve()
+
+    expected_mcp_tools = [
+        "detect_environment",
+        "list_styles",
+        "scan_latex_paper",
+        "render_pdf_for_visual_review",
+        "check_latex_build",
+        "physanchor_to_skeleton",
+        "check_skeleton_draft",
+        "draft_latex_paragraph",
+        "validate_latex_draft",
+        "audit_latex_rewrite",
+        "mentor_lint_draft",
+    ]
+    for tool_name in expected_mcp_tools:
+        assert tool_name in body, f"MCP tool {tool_name!r} missing from skills/stylus/SKILL.md body"

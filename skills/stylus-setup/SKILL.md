@@ -1,15 +1,15 @@
 ---
 name: stylus-setup
 description: >-
-  First-time onboarding and hardware triage for Stylus (v4.1.2): detect OS,
-  GPU/VRAM or Apple Silicon RAM, llama-server, Colab CLI, and installed coding
-  agents; clarify that Phase 1 whole-manuscript review needs zero GPU; and
-  guide the user step-by-step to configure Local GPU/Mac, Google Colab, or
-  Hugging Face ZeroGPU for Comet-3.7-L-12B and Comet-3.6-B-12B drafting.
+  First-time onboarding and hardware triage for Stylus (v4.1.3): detect OS,
+  GPU vendor/VRAM (NVIDIA CUDA, AMD/Intel Vulkan) or Apple Silicon RAM, llama-server,
+  Colab CLI, and installed coding agents; clarify that Phase 1 whole-manuscript review
+  needs zero GPU; and guide the user step-by-step to configure Local GPU/Mac, Google
+  Colab, or Hugging Face ZeroGPU for Comet-3.7-L-12B and Comet-3.6-B-12B drafting.
 license: Apache-2.0
 compatibility: Requires Python >=3.11 and uv (or pip) for stylus CLI / stylus-mcp.
 ---
-# Stylus Setup (v4.1.2) — First-Time Onboarding & Hardware Triage
+# Stylus Setup (v4.1.3) — First-Time Onboarding & Hardware Triage
 
 Guide a first-time Stylus user from zero to productive in under a minute. Always detect the local environment first, lead with zero-GPU immediate value, and recommend the single best compute path for their hardware without dumping every backend at once.
 
@@ -27,8 +27,8 @@ Run the environment probe immediately (prefer the MCP tool when `stylus-mcp` is 
 - **CLI:** `stylus detect-env --json` *(or `stylus detect-env --no-json` for a compact terminal summary; legacy alias `asr detect-env` works identically)*
 
 Inspect and summarize the detected state in 3–5 concise bullets:
-1. **Platform & Hardware:** `os_name`, `arch`, `gpu_name`, `gpu_vram_gb`, `system_ram_gb`.
-2. **Local Runtime & Weights:** `llama_server_path` *(plus `llama_install_hint` if missing)* and `local_models` (`base_gguf`, `prl_lora`, `prb_lora`).
+1. **Platform & Hardware:** `os_name`, `arch`, `gpu_name`, `gpu_vendor` (`nvidia` CUDA / `amd`·`intel` Vulkan / `apple` Metal), `gpu_vram_gb`, `system_ram_gb`.
+2. **Local Runtime & Weights:** `llama_server_path` *(plus vendor-tailored `llama_install_hint` if missing)* and `local_models` (`base_gguf`, `prl_lora`, `prb_lora`).
 3. **Phase-1 Readiness, Cloud CLI & Live Server:** `phase1_ready` *(always `true`)*, `colab_cli_path`, `server_reachable`, and `serving_backend`.
 4. **Auto-Recommendation:** `recommended_backend` (`local_gpu_12gb`, `local_gpu_8gb`, `apple_silicon_24gb`, `apple_silicon_16gb`, `colab`, or `colab_or_hf_space`), `recommended_quant` (`Q4_K_M` or `IQ4_XS`), and `recommended_preset` (`12gb`, `8gb`, `default`, `apple-16gb`, or `cpu`).
 
@@ -55,13 +55,13 @@ Present the path matching **`recommended_backend` FIRST** as the default recomme
 
 ### Path A — Local GPU (`>= 8 GB` VRAM) or Apple Silicon (`>= 16 GB` Unified Memory)
 
-Best when `gpu_vram_gb >= 8` (NVIDIA CUDA or AMD/Intel Vulkan) or macOS `arm64` with `system_ram_gb >= 16`:
+Best when `gpu_vram_gb >= 8` (`gpu_vendor`: `nvidia` CUDA, or `amd` / `intel` Vulkan) or macOS `arm64` (`gpu_vendor: "apple"`) with `system_ram_gb >= 16`:
 
 1. **Ensure `llama-server` (`llama.cpp >= 1.1`) is installed:**
-   - If `llama_server_path` is `null`, share `llama_install_hint`:
+   - If `llama_server_path` is `null`, share the vendor-tailored `llama_install_hint`:
      - **macOS (Apple Silicon / Metal):** `brew install llama.cpp`
-     - **Windows:** `winget install ggml.llamacpp` *(or download the official `llama.cpp` CUDA/Vulkan GitHub Release `.zip` and add it to `PATH`)*
-     - **Linux:** Download the official prebuilt `llama.cpp` CUDA or Vulkan release tarball (or build with CMake `-DGGML_CUDA=ON` / `-DGGML_VULKAN=ON`).
+     - **Windows:** `winget install ggml.llamacpp` *(or download the official `llama.cpp` CUDA release for NVIDIA or `win-vulkan-x64` Vulkan release for AMD/Intel GPUs and add it to `PATH`)*
+     - **Linux:** Download the official prebuilt `llama.cpp` CUDA (NVIDIA) or Vulkan (AMD/Intel — no ROCm needed) release tarball (or build with CMake `-DGGML_CUDA=ON` / `-DGGML_VULKAN=ON`).
 2. **Download & SHA-256-verify Comet LoRAs + Base Model:**
    ```bash
    stylus download-models --quant auto
@@ -138,7 +138,7 @@ If the user wants Stylus (both `/stylus` and `/stylus-setup` skills + the 11-too
   # Or non-interactive agent Skill + MCP installation:
   stylus install-agent --agent auto --with-mcp
   ```
-  *(Without a local install yet, run either via `uvx --from "git+https://github.com/Misaka16384/stylus.git" stylus setup`.)*
+  *(Without a local install yet, run either via `uvx --from "git+https://github.com/Misaka16384/stylus.git" stylus setup`. Agents already installed via a native plugin are auto-detected as `managed_by_native_plugin` and skipped to prevent duplicate skills/MCP entries unless `--force` is passed.)*
 
 ---
 

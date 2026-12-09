@@ -1,10 +1,10 @@
-"""Interactive and non-interactive first-time setup wizard for Stylus v4.1.2 (`stylus setup`).
+"""Interactive and non-interactive first-time setup wizard for Stylus v4.1.3 (`stylus setup`).
 
 Guides users across Windows, macOS, and Linux to:
 1. Inspect detected hardware (GPU/VRAM or Apple Silicon RAM, `llama-server`, `colab` CLI,
    local models) and confirm Phase 1 Whole-Manuscript Review works immediately with 0 GPU.
 2. Select target coding agent(s), scope (`user` | `project`), and MCP wiring (`--with-mcp`),
-   highlighting native 1-command plugin installs where available.
+   detecting existing native plugin installs to prevent duplicate loose skills/MCP configs.
 3. Choose a Phase-2 compute backend (`local` | `colab` | `hf_space` | `phase1_only`) for
    Comet-3.7-L-12B (PRL) and Comet-3.6-B-12B (PRB/PRX), optionally downloading & verifying
    local GGUF weights.
@@ -29,6 +29,7 @@ from asr.installer import (
     VALID_AGENTS,
     VALID_SCOPES,
     detect_installed_agents,
+    detect_native_plugin_install,
     install_agent_integrations,
     parse_agent_selection,
 )
@@ -242,10 +243,12 @@ def _format_hardware_banner(
     detected_agents: list[str],
     available_clis: dict[str, str | None],
 ) -> list[str]:
+    gpu_vendor = getattr(env_report, "gpu_vendor", None)
+    vendor_tag = f" [{gpu_vendor}]" if gpu_vendor else ""
     gpu_str = (
-        f"{env_report.gpu_name} ({env_report.gpu_vram_gb:.1f} GB VRAM)"
+        f"{env_report.gpu_name} ({env_report.gpu_vram_gb:.1f} GB VRAM){vendor_tag}"
         if env_report.gpu_name and env_report.gpu_vram_gb is not None
-        else (env_report.gpu_name or "none detected")
+        else (f"{env_report.gpu_name}{vendor_tag}" if env_report.gpu_name else "none detected")
     )
     ram_str = f"{env_report.system_ram_gb:.1f} GB" if env_report.system_ram_gb is not None else "unknown"
     llama_str = env_report.llama_server_path or "not found"
@@ -257,14 +260,19 @@ def _format_hardware_banner(
     cli_hits = [name for name, path in available_clis.items() if path]
     cli_str = ", ".join(cli_hits) if cli_hits else "none on PATH"
 
-    return [
+    lines = [
         f"=== Stylus v{__version__} First-Time Setup (Comet-3.7-L-12B / Comet-3.6-B-12B) ===",
         f"Platform:     {env_report.platform_os} ({env_report.arch}) | GPU: {gpu_str} | RAM: {ram_str}",
         f"Runtimes:     llama-server={llama_str} | colab CLI={colab_str}",
         f"Local models: {models_str}",
         f"Agents found: {', '.join(detected_agents)} | Plugin CLIs: {cli_str}",
-        "Phase 1 Whole-Manuscript Review works immediately with 0 GPU! (`scan-paper`, `render-pages`, `check-build`, `audit`, `lint`)",
     ]
+    if env_report.hardware_backend_hint:
+        lines.append(f"Backend hint: {env_report.hardware_backend_hint}")
+    lines.append(
+        "Phase 1 Whole-Manuscript Review works immediately with 0 GPU! (`scan-paper`, `render-pages`, `check-build`, `audit`, `lint`)"
+    )
+    return lines
 
 
 def run_setup_wizard(
@@ -278,6 +286,7 @@ def run_setup_wizard(
     with_mcp: bool = True,
     download: bool = False,
     dry_run: bool = False,
+    force: bool = False,
     models_dir: Path | str = Path("models"),
     base_repo: str = DEFAULT_BASE_GGUF_REPO,
     config_path: Path | str | None = None,
@@ -334,7 +343,15 @@ def run_setup_wizard(
         # Step 1: Choose Agent(s)
         say("Step 1 — Choose Agent(s) to install Stylus Skill + onboarding skill:")
         for idx, ag in enumerate(WIZARD_AGENTS, 1):
-            marker = " [detected]" if ag in detected_agents else ""
+            tags: list[str] = []
+            if ag in detected_agents:
+                tags.append("detected")
+            native_at_initial = detect_native_plugin_install(
+                ag, home_dir=home, workspace=ws, scope=chosen_scope
+            )
+            if native_at_initial is not None:
+                tags.append(f"native plugin at {native_at_initial}")
+            marker = f" [{'; '.join(tags)}]" if tags else ""
             say(f"  {idx}. {ag}{marker}")
         say(f"  auto  -> detected agents ({', '.join(detected_agents)}) [default]")
         say("  all   -> install for all 8 agents")
@@ -382,6 +399,17 @@ def run_setup_wizard(
             )
             chosen_mcp = _parse_yes_no(raw_mcp, default=chosen_mcp)
 
+            if not force:
+                for ag in selected_agents:
+                    native_path = detect_native_plugin_install(
+                        ag, home_dir=home, workspace=ws, scope=chosen_scope
+                    )
+                    if native_path is not None:
+                        say(
+                            f"  [{ag}] already managed by native plugin at {native_path} — "
+                            "skipping duplicate loose skill/MCP (pass --force to override)"
+                        )
+
             native_cmds_preview = _collect_native_plugin_commands(selected_agents, available_clis)
             if native_cmds_preview:
                 say("Native 1-command plugin installs for your selected/detected agents:")
@@ -393,9 +421,15 @@ def run_setup_wizard(
         say("Step 2 — Choose Phase-2 Compute Backend (Comet-3.7-L-12B PRL / Comet-3.6-B-12B PRB/PRX):")
         rec_local = " [Recommended]" if default_backend == "local" else ""
         rec_colab = " [Recommended]" if default_backend == "colab" else ""
+        accel_label = (
+            "Vulkan"
+            if env.gpu_vendor in ("amd", "intel")
+            else ("CUDA" if env.gpu_vendor == "nvidia" else ("Metal" if env.gpu_vendor == "apple" else ""))
+        )
+        accel_suffix = f", {accel_label}" if accel_label else ""
         say(
             f"  1. local       — Local GPU / Apple Silicon `llama-server` "
-            f"(quant={resolved_quant}, --preset {recommended_preset}){rec_local}"
+            f"(quant={resolved_quant}, --preset {recommended_preset}{accel_suffix}){rec_local}"
         )
         say(
             f"  2. colab       — Google Colab T4/L4 (0 local GPU; auto-fetches v4.1.2 Comet GGUFs){rec_colab}"
@@ -418,8 +452,9 @@ def run_setup_wizard(
         chosen_backend = parsed_backend or default_backend
 
         if chosen_backend == "local":
+            accel_note = f" via {accel_label}" if accel_label else ""
             say(
-                f"  Local setup: recommended quant={resolved_quant}, preset=--preset {recommended_preset}."
+                f"  Local setup{accel_note}: recommended quant={resolved_quant}, preset=--preset {recommended_preset}."
             )
             if env.llama_server_path:
                 say(f"  llama-server found at: {env.llama_server_path}")
@@ -472,6 +507,7 @@ def run_setup_wizard(
             workspace=ws,
             with_mcp=chosen_mcp,
             dry_run=dry_run,
+            force=force,
             home_dir=home,
         )
         agent_install_dict = install_rep.to_dict()
@@ -538,7 +574,15 @@ def _format_recap_box(report: SetupReport) -> list[str]:
             f"{', '.join(report.selected_agents)}"
         )
         for act in actions:
+            if act.get("skill_status") == "managed_by_native_plugin":
+                lines.append(
+                    f"  [{act['agent']}] already managed by native plugin at "
+                    f"{act.get('native_plugin_path')} — skipping duplicate loose skill/MCP"
+                )
+                continue
             lines.append(f"  [{act['agent']}] skill ({act['skill_status']}): {act['skill_path']}")
+            for ref in act.get("extra_reference_paths", []):
+                lines.append(f"  [{act['agent']}] ref   ({act['skill_status']}): {ref}")
             for extra in act.get("extra_skill_paths", []):
                 lines.append(f"  [{act['agent']}] setup ({act['skill_status']}): {extra}")
             if act.get("mcp_path"):
@@ -567,11 +611,13 @@ def format_setup_report_human(report: SetupReport) -> str:
     env_d = report.env
     gpu_name = env_d.get("gpu_name")
     gpu_vram = env_d.get("gpu_vram_gb")
+    gpu_vendor = env_d.get("gpu_vendor")
     sys_ram = env_d.get("system_ram_gb")
+    vendor_tag = f" [{gpu_vendor}]" if gpu_vendor else ""
     gpu_str = (
-        f"{gpu_name} ({gpu_vram:.1f} GB VRAM)"
+        f"{gpu_name} ({gpu_vram:.1f} GB VRAM){vendor_tag}"
         if gpu_name and gpu_vram is not None
-        else (gpu_name or "none detected")
+        else (f"{gpu_name}{vendor_tag}" if gpu_name else "none detected")
     )
     ram_str = f"{sys_ram:.1f} GB" if sys_ram is not None else "unknown"
     prefix = "DRY RUN — " if report.dry_run else ""
@@ -580,6 +626,8 @@ def format_setup_report_human(report: SetupReport) -> str:
         f"Platform: {env_d.get('platform_os', '')} ({env_d.get('arch', '')}) | GPU: {gpu_str} | RAM: {ram_str}",
         "Phase 1 Whole-Manuscript Review: ready immediately (0 GPU)",
     ]
+    if env_d.get("hardware_backend_hint"):
+        lines.append(f"Backend hint: {env_d['hardware_backend_hint']}")
     if report.native_plugin_commands:
         lines.append("Native 1-command plugin installs:")
         for key, cmd in report.native_plugin_commands.items():

@@ -1325,6 +1325,13 @@ def install_agent_cmd(
             help="Preview planned skill and MCP config paths without writing any files.",
         ),
     ] = False,
+    force: Annotated[
+        bool,
+        typer.Option(
+            "--force",
+            help="Install loose skill and MCP files even when a native plugin installation is already detected.",
+        ),
+    ] = False,
     as_json: Annotated[
         bool,
         typer.Option(
@@ -1359,6 +1366,7 @@ def install_agent_cmd(
             workspace=workspace,
             with_mcp=with_mcp,
             dry_run=dry_run,
+            force=force,
         )
     except (FileNotFoundError, OSError, ValueError) as exc:
         typer.echo(f"Error: install-agent failed: {exc}", err=True)
@@ -1557,6 +1565,13 @@ def setup_cmd(
             help="Preview planned agent installs and model downloads without writing any files.",
         ),
     ] = False,
+    force: Annotated[
+        bool,
+        typer.Option(
+            "--force",
+            help="Install loose skill and MCP files even when a native plugin installation is already detected.",
+        ),
+    ] = False,
     non_interactive: Annotated[
         bool,
         typer.Option(
@@ -1626,6 +1641,7 @@ def setup_cmd(
             with_mcp=with_mcp,
             download=download,
             dry_run=dry_run,
+            force=force,
             models_dir=models_dir,
             base_repo=base_repo,
             config_path=config_path,

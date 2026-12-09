@@ -3,7 +3,7 @@
 > **Whole-Manuscript LaTeX Readability Reviewer & Style-First Drafting Engine for Theoretical Physics**
 > Powered by **Comet** (*COndensed Matter Exposition Transformer*) — **`Comet-3.7-L-12B`** (PRL) & **`Comet-3.6-B-12B`** (PRB/PRX)
 
-[![Release](https://img.shields.io/badge/release-v4.1.2-blue)](https://github.com/Misaka16384/stylus/releases/tag/v4.1.2)
+[![Release](https://img.shields.io/badge/release-v4.1.3-blue)](https://github.com/Misaka16384/stylus/releases)
 [![License](https://img.shields.io/badge/license-Apache--2.0-green)](LICENSE)
 [![Python](https://img.shields.io/badge/python-%3E%3D3.11-blue)](#installation--agent-plugin-setup)
 [![Platforms](https://img.shields.io/badge/platform-Windows%20%7C%20macOS%20%7C%20Linux-lightgrey)](#local-serving-quickstart-llama-server-multi-lora)
@@ -23,7 +23,7 @@
 uvx --from "git+https://github.com/Misaka16384/stylus.git" stylus setup
 ```
 
-Auto-detects your installed coding agents, probes your GPU/VRAM or Apple Silicon RAM & `llama-server` / Colab CLI, installs the **`/stylus`** & **`/stylus-setup`** skills + 11-tool MCP server, and optionally downloads & SHA-256-verifies **`Comet-3.7-L-12B`** + **`Comet-3.6-B-12B`** + **`google/gemma-4-12B` Base** GGUF.
+Auto-detects your installed coding agents (respecting existing native plugins via `managed_by_native_plugin`), probes your GPU/VRAM (**NVIDIA CUDA**, **AMD/Intel Vulkan** via Windows DXGI / `vulkaninfo` / Linux DRM, or **Apple Silicon** unified memory) & `llama-server` / Colab CLI, installs the **`/stylus`** & **`/stylus-setup`** skills + 11-tool MCP server, and optionally downloads & SHA-256-verifies **`Comet-3.7-L-12B`** + **`Comet-3.6-B-12B`** + **`google/gemma-4-12B` Base** GGUF.
 
 Or follow the **2-Step Decision Matrix**:
 
@@ -44,7 +44,7 @@ Or follow the **2-Step Decision Matrix**:
 | Your Hardware / Setup | How to Run | What You Get |
 |---|---|---|
 | **No GPU right now (Phase 1 Only)** | Ready immediately — run `/stylus` or `stylus scan-paper main.tex` | Whole-manuscript scan, notation/acronym audit, figure legibility & `check-build` need **0 GPU**. |
-| **Local NVIDIA GPU (`>= 8 GB`) or Apple Silicon Mac (`>= 16 GB`)** | `stylus download-models --quant auto` + `stylus serve-cmd` | Downloads & SHA-256-verifies Comet LoRAs + matching `google/gemma-4-12B` Base GGUF for fast private local drafting. |
+| **Local GPU (`>= 8 GB` NVIDIA CUDA or AMD/Intel Vulkan) or Apple Silicon Mac (`>= 16 GB`)** | `stylus download-models --quant auto` + `stylus serve-cmd` | Auto-detects discrete GPU vendor/VRAM (Windows DXGI / Vulkan / CUDA / Metal), downloads & SHA-256-verifies Comet LoRAs + matching `google/gemma-4-12B` Base GGUF for fast private local drafting. |
 | **No local GPU + Google AI Pro / Colab** | `stylus colab-serve start --gpu T4` → `stylus colab-serve tunnel` | Auto-fetches Comet GGUFs from `v4.1.2` on Colab (zero local downloads); stop with `stylus colab-serve stop` (`0.00 CU/hr`). |
 | **No local GPU + Free Hosted** | Hugging Face Spaces ZeroGPU ([`deploy/hf_space/README.md`](deploy/hf_space/README.md)) | Local masking keeps equations private as `<MATH_k>` (`stylus draft --backend hf_space --base-url ...`). |
 
@@ -52,11 +52,11 @@ Or follow the **2-Step Decision Matrix**:
 
 ## Architecture: Brain — Guardrail — Brush
 
-1. **Upstream Agent (Brain)** — Orchestrates first-run hardware triage via [`skills/stylus-setup/SKILL.md`](skills/stylus-setup/SKILL.md) (`/stylus-setup`) and end-to-end manuscript review via [`skills/stylus/SKILL.md`](skills/stylus/SKILL.md) (`/stylus`):
+1. **Upstream Agent (Brain)** — Orchestrates first-run hardware triage via [`skills/stylus-setup/SKILL.md`](skills/stylus-setup/SKILL.md) (`/stylus-setup`) and end-to-end manuscript review via [`skills/stylus/SKILL.md`](skills/stylus/SKILL.md) (`/stylus`, with extended flags/recipes in [`skills/stylus/references/cli_mcp_reference.md`](skills/stylus/references/cli_mcp_reference.md)):
    - Runs `stylus detect-env`; on whole manuscripts executes **Phase 1 Macro Review** (`scan-paper` Layers A+B+C + multimodal typesetting/figure legibility review via `render-pages` with Two-Phase author confirmation or unattended `auto` mode — **zero GPU required**).
    - Runs **Phase 2 Micro Prose** paragraph-by-paragraph: distills raw drafts into a lossless Paragraph Skeleton IR with transparent `[[...]]` term locks, selects the strongest authentic journal voice under **Style-First Best-of-4 + Minimal-Span Surgical Repair**, verifies 100% `ENTAILED` claim fidelity against the deterministic audit checklist, and closes the compile loop via `stylus check-build` → `stylus render-pages`.
 2. **Deterministic Guardrail Layer (`stylus` CLI + `stylus-mcp` server, 11 tools)** — Zero LLM guesswork on structure, math, or citations:
-   - **Auto-Environment & Hardware Detection (`stylus detect-env`)**: detects workspace mode (`draft_only`, `physanchor_static`, `physanchor_full`), `.asr-rules.yaml`, PDF renderers (`pdftoppm` / `mutool` / `pypdfium2` / `fitz`), OS/architecture, GPU/VRAM or Apple Silicon RAM, `llama-server` & local model readiness, recommended backend/quant/preset, and live `llama-server`, Google Colab CLI, or Hugging Face Spaces endpoints.
+   - **Auto-Environment & Hardware Detection (`stylus detect-env`)**: detects workspace mode (`draft_only`, `physanchor_static`, `physanchor_full`), `.asr-rules.yaml`, PDF renderers (`pdftoppm` / `mutool` / `pypdfium2` / `fitz`), OS/architecture, GPU vendor & VRAM (**NVIDIA CUDA** via `nvidia-smi`, **AMD/Intel Vulkan** discrete GPUs via Windows DXGI / `vulkaninfo` / Linux DRM sysfs, or **Apple Silicon** Metal RAM), `llama-server` & local model readiness, recommended backend/quant/preset, and live `llama-server`, Google Colab CLI, or Hugging Face Spaces endpoints.
    - **Multi-File Whole-Manuscript Scanner (`stylus scan-paper`)**: recursively resolves `\input`/`\include` + custom preamble macros across main text and optional Supplemental Material (`--sm`) for **Layer A** (symbol first-use definitions, main-text acronym reset independent of Abstract, vague metaphors vs. unpackable coined compounds, optional `.asr-rules.yaml`), **Layer B** (section/`\letterhead` tree, buried main results, formalism walls, SM bloat/dependence), and **Layer C** (figure captions, missing assets, subfigure label consistency, PDF readiness), exporting `paper_context.json`.
    - **PDF Page Renderer (`stylus render-pages`)**: renders compiled PDF pages to PNGs for multimodal equation-overflow, table-clipping, and figure-legibility inspection (zero color policing).
    - **Lossless LaTeX/Markdown Masker (`stylus mask` / `unmask`)**: brace-balanced placeholders (`<DMATH_k>`, `<MATH_k>`, `<CITE_k>`, `<REF_k>`, `<LABEL_k>`, `<MACRO_k>`, `<NUM_k>`, `<COMMENT_k>`) shared identically between training preprocessing and inference (UTF-8 and LF/CRLF safe).
@@ -133,7 +133,7 @@ Install globally as a `uv` tool (works from any manuscript directory out of the 
 
 ```bash
 uv tool install git+https://github.com/Misaka16384/stylus.git
-stylus --version   # Stylus 4.1.2 (Comet-3.7-L-12B / Comet-3.6-B-12B)
+stylus --version   # Stylus 4.1.3 (Comet-3.7-L-12B / Comet-3.6-B-12B)
 stylus --help
 ```
 
@@ -177,6 +177,22 @@ Zero-clone MCP JSON config (paste into **Claude Code, Cursor, Antigravity, Codex
 - **Local git checkout:** use `"command": "uv"` and `"args": ["run", "--directory", "/path/to/stylus", "stylus-mcp"]` *(on Windows, use forward slashes like `C:/path/to/stylus` or escaped backslashes)*.
 - **Global tool install (`uv tool install --with mcp git+https://github.com/Misaka16384/stylus.git`):** use `"command": "stylus-mcp"` and `"args": []` (pass `["--config", "/path/to/styles.yaml"]` or set `STYLUS_CONFIG` / `ASR_CONFIG` for custom configs).
 - Legacy `"asr-mcp"` works identically.
+
+### 4. Troubleshooting (Windows & Plugin Validation)
+
+1. **Transient Windows `rename ... Access is denied` during `agy plugin install`:** Windows Defender / antivirus scanners or IDE file watchers can briefly lock the freshly extracted plugin directory during atomic rename. Simply **re-run `agy plugin install https://github.com/Misaka16384/stylus` once** — it succeeds cleanly on retry.
+2. **Windows Git behind a corporate or custom-CA HTTPS proxy (`schannel: SEC_E_UNTRUSTED_ROOT`):** Git for Windows defaults to `schannel`, which can reject custom proxy certificates during `agy plugin install` or `uvx --from git+...`. Switch Git to OpenSSL for the current shell without modifying global git config:
+   - **PowerShell:**
+     ```powershell
+     $env:GIT_CONFIG_COUNT = "1"
+     $env:GIT_CONFIG_KEY_0 = "http.sslBackend"
+     $env:GIT_CONFIG_VALUE_0 = "openssl"
+     ```
+   - **Git Bash / POSIX:**
+     ```bash
+     export GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=http.sslBackend GIT_CONFIG_VALUE_0=openssl
+     ```
+3. **Expected 3 multi-ecosystem warnings under `agy plugin validate --strict`:** Stylus intentionally ships `.mcp.json` (Claude Code / Cursor), `mcp.json` (OpenAI Codex / portable), and root `plugin.json` (OpenAI Codex / portable) alongside `.antigravity-plugin/plugin.json` and `mcp_config.json`. Under `agy plugin validate --strict`, those 3 sibling manifests trigger expected multi-ecosystem warnings; standard `agy plugin validate` exits `0` with zero errors, and both `SKILL.md` bodies are strictly `< 24 KB` (zero silent truncation).
 
 ---
 
@@ -422,12 +438,12 @@ All CLI commands normalize UTF-8 and LF/CRLF line endings automatically across W
 stylus --version
 stylus --help
 stylus setup [--non-interactive] [--agent auto|...] [--backend auto|local|colab|hf_space|phase1_only] \
-  [--quant auto|Q4_K_M|IQ4_XS|Q3_K_M] [--with-mcp | --no-mcp] [--download | --no-download] [--dry-run] [--json]
+  [--quant auto|Q4_K_M|IQ4_XS|Q3_K_M] [--with-mcp | --no-mcp] [--download | --no-download] [--force] [--dry-run] [--json]
 stylus download-models [--quant auto|Q4_K_M|IQ4_XS|Q3_K_M] [--dry-run] [--json]
 stylus detect-env [WORKSPACE] [--no-check-server] [--json | --no-json]
 stylus styles [--json]
 stylus install-agent [--agent auto|claude|antigravity|codex|cursor|copilot|windsurf|opencode|generic|all] \
-  [--scope user|project] [--workspace DIR] [--with-mcp | --no-mcp] [--dry-run] [--json | --no-json]
+  [--scope user|project] [--workspace DIR] [--with-mcp | --no-mcp] [--force] [--dry-run] [--json | --no-json]
 ```
 
 ### Phase 1 — Whole-Manuscript Macro Review (Layers A + B + C)

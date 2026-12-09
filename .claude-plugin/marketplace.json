@@ -5,7 +5,7 @@
     "url": "https://github.com/Misaka16384"
   },
   "description": "Official Stylus plugin marketplace for deterministic LaTeX readability review and Style-First theoretical physics drafting.",
-  "version": "4.1.2",
+  "version": "4.1.3",
   "plugins": [
     {
       "name": "stylus",
