@@ -1,0 +1,654 @@
+"""Comprehensive tests for hardware/readiness probing (`asr.env`), pure-Python model
+downloader (`asr.models_dl`), companion onboarding skill installer (`asr.installer`),
+and interactive/non-interactive first-time setup wizard (`asr.setup_wizard` & CLI).
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import subprocess
+import types
+from pathlib import Path
+
+import httpx
+import pytest
+from typer.testing import CliRunner
+
+from asr import env as asr_env
+from asr import installer as asr_installer
+from asr import models_dl as asr_models_dl
+from asr.cli import app
+from asr.env import (
+    EnvironmentReport,
+    EnvReport,
+    _build_llama_install_hint,
+    _check_local_models,
+    _probe_nvidia_gpu,
+    _probe_system_ram_gb,
+    _recommend_compute_profile,
+    detect_environment,
+    format_environment_human,
+)
+from asr.installer import (
+    install_agent_integrations,
+    resolve_packaged_setup_skill_path,
+)
+from asr.models_dl import (
+    PRB_LORA_SHA256,
+    PRL_LORA_SHA256,
+    download_models,
+)
+from asr.setup_wizard import run_setup_wizard
+
+runner = CliRunner()
+
+
+# ---------------------------------------------------------------------------
+# 1. Hardware, RAM, Local-Model & Readiness Probing (`asr.env`)
+# ---------------------------------------------------------------------------
+
+
+def test_probe_nvidia_gpu_single_multi_and_failure_fallbacks(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Missing nvidia-smi -> clean (None, None)
+    monkeypatch.setattr("asr.env.shutil.which", lambda _name: None)
+    assert _probe_nvidia_gpu() == (None, None)
+
+    # Multi-GPU: must pick the max-VRAM GPU
+    monkeypatch.setattr("asr.env.shutil.which", lambda name: "/usr/bin/nvidia-smi" if name == "nvidia-smi" else None)
+    monkeypatch.setattr(
+        "asr.env.subprocess.run",
+        lambda *_a, **_kw: subprocess.CompletedProcess(
+            ["nvidia-smi"],
+            0,
+            stdout="NVIDIA GeForce RTX 3070, 8192\nNVIDIA GeForce RTX 4090, 24564\n",
+            stderr="",
+        ),
+    )
+    name, vram = _probe_nvidia_gpu()
+    assert name == "NVIDIA GeForce RTX 4090"
+    assert vram == round(24564 / 1024.0, 2)
+
+    # Timeout -> clean (None, None), never raises
+    def _raise_timeout(*_a, **_kw):
+        raise subprocess.TimeoutExpired(cmd="nvidia-smi", timeout=3.0)
+
+    monkeypatch.setattr("asr.env.subprocess.run", _raise_timeout)
+    assert _probe_nvidia_gpu() == (None, None)
+
+    # Non-zero exit / unparseable output -> clean (None, None)
+    monkeypatch.setattr(
+        "asr.env.subprocess.run",
+        lambda *_a, **_kw: subprocess.CompletedProcess(["nvidia-smi"], 1, stdout="error", stderr=""),
+    )
+    assert _probe_nvidia_gpu() == (None, None)
+
+
+def test_probe_system_ram_gb_darwin_windows_and_linux_fallbacks(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Linux real host probe never crashes and returns positive GB on Linux
+    lin_ram = _probe_system_ram_gb("Linux")
+    assert lin_ram is None or lin_ram > 0
+
+    # macOS sysctl hw.memsize (24 GiB)
+    monkeypatch.setattr(
+        "asr.env.subprocess.run",
+        lambda *_a, **_kw: subprocess.CompletedProcess(
+            ["sysctl"], 0, stdout=str(24 * 1024**3) + "\n", stderr=""
+        ),
+    )
+    assert _probe_system_ram_gb("Darwin") == 24.0
+
+    # macOS timeout -> clean None
+    def _raise_timeout(*_a, **_kw):
+        raise subprocess.TimeoutExpired(cmd="sysctl", timeout=3.0)
+
+    monkeypatch.setattr("asr.env.subprocess.run", _raise_timeout)
+    assert _probe_system_ram_gb("Darwin") is None
+
+    # Windows GlobalMemoryStatusEx mocked via ctypes.windll
+    class _FakeKernel32:
+        @staticmethod
+        def GlobalMemoryStatusEx(ref) -> int:
+            ref._obj.ullTotalPhys = 32 * 1024**3
+            return 1
+
+    fake_windll = types.SimpleNamespace(kernel32=_FakeKernel32())
+    monkeypatch.setattr(asr_env.ctypes, "windll", fake_windll, raising=False)
+    assert _probe_system_ram_gb("Windows") == 32.0
+
+    # Unknown OS -> clean None
+    assert _probe_system_ram_gb("FreeBSD") is None
+
+
+def test_llama_install_hints_and_compute_recommendations() -> None:
+    assert "brew install llama.cpp" in _build_llama_install_hint("Darwin")
+    win_hint = _build_llama_install_hint("Windows")
+    assert "winget install ggml.llamacpp" in win_hint
+    assert "ggml-org/llama.cpp/releases" in win_hint
+    assert "ggml-org/llama.cpp/releases" in _build_llama_install_hint("Linux")
+
+    assert _recommend_compute_profile(
+        "Linux", "x86_64", gpu_vram_gb=12.0, system_ram_gb=32.0, colab_cli_path=None
+    ) == ("local_gpu_12gb", "Q4_K_M", "12gb")
+
+    assert _recommend_compute_profile(
+        "Windows", "AMD64", gpu_vram_gb=8.0, system_ram_gb=16.0, colab_cli_path=None
+    ) == ("local_gpu_8gb", "IQ4_XS", "8gb")
+
+    assert _recommend_compute_profile(
+        "Darwin", "arm64", gpu_vram_gb=None, system_ram_gb=24.0, colab_cli_path=None
+    ) == ("apple_silicon_24gb", "Q4_K_M", "default")
+
+    assert _recommend_compute_profile(
+        "Darwin", "arm64", gpu_vram_gb=None, system_ram_gb=16.0, colab_cli_path=None
+    ) == ("apple_silicon_16gb", "IQ4_XS", "apple-16gb")
+
+    assert _recommend_compute_profile(
+        "Linux", "x86_64", gpu_vram_gb=None, system_ram_gb=16.0, colab_cli_path="/usr/local/bin/colab"
+    ) == ("colab", "Q4_K_M", "cpu")
+
+    assert _recommend_compute_profile(
+        "Linux", "x86_64", gpu_vram_gb=None, system_ram_gb=8.0, colab_cli_path=None
+    ) == ("colab_or_hf_space", "IQ4_XS", "cpu")
+
+
+def test_detect_environment_local_models_and_human_format(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    assert EnvironmentReport is EnvReport
+
+    # Create base_gguf and prl_lora inside workspace, leave prb_lora missing
+    (tmp_path / "models" / "loras").mkdir(parents=True)
+    (tmp_path / "models" / "base.gguf").write_bytes(b"base")
+    (tmp_path / "models" / "loras" / "comet-3.7-L-12B-f16.gguf").write_bytes(b"prl")
+
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr("asr.env._probe_nvidia_gpu", lambda timeout=3.0: ("RTX 4070", 12.0))
+    monkeypatch.setattr("asr.env._probe_system_ram_gb", lambda _os, timeout=3.0: 32.0)
+    monkeypatch.setattr("asr.env.detect_colab_cli", lambda: None)
+    monkeypatch.setattr("asr.env.shutil.which", lambda _name: None)
+
+    rep = detect_environment(tmp_path, check_server=False)
+    assert rep.phase1_ready is True
+    assert rep.os_name == rep.platform_os
+    assert rep.gpu_name == "RTX 4070"
+    assert rep.gpu_vram_gb == 12.0
+    assert rep.system_ram_gb == 32.0
+    assert rep.local_models == {"base_gguf": True, "prl_lora": True, "prb_lora": False}
+    assert rep.recommended_backend == "local_gpu_12gb"
+    assert rep.recommended_quant == "Q4_K_M"
+    assert rep.recommended_preset == "12gb"
+    assert rep.llama_install_hint != ""
+
+    human = format_environment_human(rep, check_server=False)
+    assert "RTX 4070 (12.0 GB VRAM)" in human
+    assert "RAM=32.0 GB" in human
+    assert "llama-server: not found on PATH" in human
+    assert "base_gguf=present" in human
+    assert "prl_lora=present" in human
+    assert "prb_lora=missing" in human
+    assert "Phase 1 (Zero-GPU Review): ready" in human
+    assert "Recommended Phase 2 backend: local_gpu_12gb" in human
+    assert "stylus setup" in human
+
+    # Direct check of _check_local_models with empty config
+    from asr.config import AppConfig
+
+    assert _check_local_models(AppConfig(), tmp_path) == {
+        "base_gguf": True,
+        "prl_lora": False,
+        "prb_lora": False,
+    }
+
+
+# ---------------------------------------------------------------------------
+# 2. Pure-Python Cross-Platform Model Downloader (`asr.models_dl`)
+# ---------------------------------------------------------------------------
+
+
+def test_download_models_dry_run_auto_quant_and_canonical_assets(tmp_path: Path) -> None:
+    models_dir = tmp_path / "models_dry"
+
+    # 8 GB GPU -> auto resolves to IQ4_XS; touches zero files/directories
+    env_8gb = EnvReport(
+        mode="draft_only",
+        workspace_dir=str(tmp_path),
+        physanchor_toml=None,
+        physanchor_cli_installed=False,
+        physanchor_cli_path=None,
+        physanchor_version=None,
+        server_url="http://127.0.0.1:8080",
+        server_reachable=False,
+        recommended_backend="local_gpu_8gb",
+        recommended_quant="IQ4_XS",
+        recommended_preset="8gb",
+    )
+    rep = download_models(models_dir, quant="auto", dry_run=True, env_report=env_8gb)
+
+    assert rep.dry_run is True
+    assert rep.resolved_quant == "IQ4_XS"
+    assert not models_dir.exists()
+    assert len(rep.items) == 3
+
+    by_asset = {item.asset: item for item in rep.items}
+    assert by_asset["prl"].status == "dry_run"
+    assert by_asset["prl"].expected_sha256 == PRL_LORA_SHA256
+    assert by_asset["prl"].url.endswith("/v4.1.2/comet-3.7-L-12B-f16.gguf")
+    assert Path(by_asset["prl"].target_path) == models_dir / "loras" / "comet-3.7-L-12B-f16.gguf"
+
+    assert by_asset["prb_prx"].expected_sha256 == PRB_LORA_SHA256
+    assert by_asset["prb_prx"].url.endswith("/v4.1.2/comet-3.6-B-12B-f16.gguf")
+    assert Path(by_asset["prb_prx"].target_path) == models_dir / "loras" / "comet-3.6-B-12B-f16.gguf"
+
+    assert by_asset["base"].quant == "IQ4_XS"
+    assert by_asset["base"].url == "https://huggingface.co/Xylolabs/gemma-4-12B-GGUF/resolve/main/gemma-4-12B-IQ4_XS.gguf"
+    assert "-it" not in by_asset["base"].url
+    assert Path(by_asset["base"].target_path) == models_dir / "base.gguf"
+
+
+def test_download_models_streaming_sha256_skip_force_and_mismatch_cleanup(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    prl_bytes = b"GGUF-COMET-3.7-L-12B-PAYLOAD"
+    prb_bytes = b"GGUF-COMET-3.6-B-12B-PAYLOAD"
+    base_bytes = b"GGUF-GEMMA-4-12B-BASE-PAYLOAD-Q4_K_M"
+    prl_sha = hashlib.sha256(prl_bytes).hexdigest()
+    prb_sha = hashlib.sha256(prb_bytes).hexdigest()
+
+    monkeypatch.setattr(
+        asr_models_dl,
+        "LORA_ASSETS",
+        (
+            {
+                "asset": "prl",
+                "filename": "comet-3.7-L-12B-f16.gguf",
+                "url": "https://example.test/comet-3.7-L-12B-f16.gguf",
+                "sha256": prl_sha,
+            },
+            {
+                "asset": "prb_prx",
+                "filename": "comet-3.6-B-12B-f16.gguf",
+                "url": "https://example.test/comet-3.6-B-12B-f16.gguf",
+                "sha256": prb_sha,
+            },
+        ),
+    )
+
+    requests_seen: list[str] = []
+    corrupt_prl = {"flag": False}
+
+    def _handler(request: httpx.Request) -> httpx.Response:
+        url = str(request.url)
+        requests_seen.append(url)
+        if url.endswith("comet-3.7-L-12B-f16.gguf"):
+            body = b"CORRUPTED-BYTES" if corrupt_prl["flag"] else prl_bytes
+            return httpx.Response(200, content=body, headers={"Content-Length": str(len(body))})
+        if url.endswith("comet-3.6-B-12B-f16.gguf"):
+            return httpx.Response(200, content=prb_bytes, headers={"Content-Length": str(len(prb_bytes))})
+        if url.endswith("gemma-4-12B-Q4_K_M.gguf"):
+            return httpx.Response(200, content=base_bytes, headers={"Content-Length": str(len(base_bytes))})
+        return httpx.Response(404)
+
+    transport = httpx.MockTransport(_handler)
+    progress_events: list[tuple[str, int, int | None]] = []
+
+    models_dir = tmp_path / "models"
+    rep1 = download_models(
+        models_dir,
+        quant="Q4_K_M",
+        progress_cb=lambda asset, written, total: progress_events.append((asset, written, total)),
+        transport=transport,
+    )
+    assert len(requests_seen) == 3
+    assert all(item.status == "downloaded" for item in rep1.items)
+    assert (models_dir / "loras" / "comet-3.7-L-12B-f16.gguf").read_bytes() == prl_bytes
+    assert (models_dir / "loras" / "comet-3.6-B-12B-f16.gguf").read_bytes() == prb_bytes
+    assert (models_dir / "base.gguf").read_bytes() == base_bytes
+    # No stray .part files left behind
+    assert list(models_dir.rglob("*.part")) == []
+    assert len(progress_events) >= 3
+
+    # Second run without --force skips all 3 with ZERO network calls
+    requests_seen.clear()
+    rep2 = download_models(models_dir, quant="Q4_K_M", transport=transport)
+    assert requests_seen == []
+    statuses = {item.asset: item.status for item in rep2.items}
+    assert statuses == {
+        "prl": "already_verified",
+        "prb_prx": "already_verified",
+        "base": "already_exists",
+    }
+
+    # --force re-downloads all 3
+    rep3 = download_models(models_dir, quant="Q4_K_M", force=True, transport=transport)
+    assert len(requests_seen) == 3
+    assert all(item.status == "downloaded" for item in rep3.items)
+
+    # SHA-256 mismatch raises ValueError and deletes .part without creating target
+    bad_dir = tmp_path / "models_bad"
+    corrupt_prl["flag"] = True
+    with pytest.raises(ValueError, match="SHA-256 mismatch"):
+        download_models(bad_dir, quant="Q4_K_M", include_base=False, transport=transport)
+    assert not (bad_dir / "loras" / "comet-3.7-L-12B-f16.gguf").exists()
+    assert list(bad_dir.rglob("*.part")) == []
+
+
+# ---------------------------------------------------------------------------
+# 3. Companion Onboarding Skill Installer (`asr.installer`)
+# ---------------------------------------------------------------------------
+
+
+def test_installer_installs_companion_setup_skill_and_respects_dry_run(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    setup_path = resolve_packaged_setup_skill_path()
+    assert setup_path is not None and setup_path.is_file()
+
+    # Wheel fallback when repo path is absent
+    fake_packaged = tmp_path / "site-packages" / "asr" / "_data" / "SKILL_SETUP.md"
+    fake_packaged.parent.mkdir(parents=True)
+    fake_packaged.write_text("---\nname: stylus-setup\n---\n# Setup\n", encoding="utf-8")
+
+    monkeypatch.setattr(asr_installer, "_REPO_SETUP_SKILL_PATH", tmp_path / "absent" / "SKILL.md")
+    monkeypatch.setattr(asr_installer, "_PACKAGED_SETUP_SKILL_PATH", fake_packaged)
+    assert resolve_packaged_setup_skill_path() == fake_packaged
+
+    home = tmp_path / "home"
+    ws = tmp_path / "ws"
+    home.mkdir()
+    ws.mkdir()
+
+    # Dry-run writes 0 files
+    rep_dry = install_agent_integrations(
+        agent="claude", scope="project", workspace=ws, home_dir=home, dry_run=True
+    )
+    assert list(ws.iterdir()) == []
+    assert rep_dry.actions[0].skill_path == str(ws / ".claude" / "skills" / "stylus" / "SKILL.md")
+    assert rep_dry.actions[0].extra_skill_paths == [
+        str(ws / ".claude" / "skills" / "stylus-setup" / "SKILL.md")
+    ]
+
+    # Real install writes both stylus/SKILL.md and stylus-setup/SKILL.md side by side
+    rep_real = install_agent_integrations(
+        agent="claude,antigravity", scope="user", workspace=ws, home_dir=home
+    )
+    assert (home / ".claude" / "skills" / "stylus" / "SKILL.md").is_file()
+    assert (home / ".claude" / "skills" / "stylus-setup" / "SKILL.md").is_file()
+    assert (home / ".gemini" / "config" / "skills" / "stylus" / "SKILL.md").is_file()
+    assert (home / ".gemini" / "config" / "skills" / "stylus-setup" / "SKILL.md").is_file()
+    assert all(len(a.extra_skill_paths) == 1 for a in rep_real.actions)
+
+    # Absent in both repo and wheel -> returns None gracefully
+    monkeypatch.setattr(asr_installer, "_PACKAGED_SETUP_SKILL_PATH", tmp_path / "also_missing.md")
+    assert resolve_packaged_setup_skill_path() is None
+
+
+# ---------------------------------------------------------------------------
+# 4. Interactive & Non-Interactive Setup Wizard (`asr.setup_wizard` & CLI)
+# ---------------------------------------------------------------------------
+
+
+def test_setup_wizard_interactive_local_gpu_with_mocked_download(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    home = tmp_path / "home"
+    ws = tmp_path / "paper_repo"
+    models_dir = tmp_path / "models"
+    (home / ".claude").mkdir(parents=True)
+    ws.mkdir()
+
+    prl_bytes = b"PRL-LORA-BYTES"
+    prb_bytes = b"PRB-LORA-BYTES"
+    base_bytes = b"BASE-GGUF-BYTES"
+    monkeypatch.setattr(
+        asr_models_dl,
+        "LORA_ASSETS",
+        (
+            {
+                "asset": "prl",
+                "filename": "comet-3.7-L-12B-f16.gguf",
+                "url": "https://example.test/prl.gguf",
+                "sha256": hashlib.sha256(prl_bytes).hexdigest(),
+            },
+            {
+                "asset": "prb_prx",
+                "filename": "comet-3.6-B-12B-f16.gguf",
+                "url": "https://example.test/prb.gguf",
+                "sha256": hashlib.sha256(prb_bytes).hexdigest(),
+            },
+        ),
+    )
+
+    def _dl_handler(request: httpx.Request) -> httpx.Response:
+        u = str(request.url)
+        if u.endswith("prl.gguf"):
+            return httpx.Response(200, content=prl_bytes)
+        if u.endswith("prb.gguf"):
+            return httpx.Response(200, content=prb_bytes)
+        return httpx.Response(200, content=base_bytes)
+
+    env_12gb = EnvReport(
+        mode="draft_only",
+        workspace_dir=str(ws),
+        physanchor_toml=None,
+        physanchor_cli_installed=False,
+        physanchor_cli_path=None,
+        physanchor_version=None,
+        server_url="http://127.0.0.1:8080",
+        server_reachable=False,
+        platform_os="Linux",
+        arch="x86_64",
+        llama_server_path=None,
+        llama_install_hint="Download prebuilt Linux tarball from ggml-org/llama.cpp/releases",
+        gpu_name="NVIDIA GeForce RTX 4070",
+        gpu_vram_gb=12.0,
+        system_ram_gb=32.0,
+        local_models={"base_gguf": False, "prl_lora": False, "prb_lora": False},
+        phase1_ready=True,
+        recommended_backend="local_gpu_12gb",
+        recommended_quant="Q4_K_M",
+        recommended_preset="12gb",
+    )
+
+    # Drive interactive prompts:
+    # 1. Agent selection: "1,2" (antigravity, claude)
+    # 2. Scope: "project"
+    # 3. MCP: "y"
+    # 4. Backend: "1" (local)
+    # 5. Download now: "y"
+    answers = iter(["1,2", "project", "y", "1", "y"])
+    echoed: list[str] = []
+
+    report = run_setup_wizard(
+        interactive=True,
+        workspace=ws,
+        models_dir=models_dir,
+        home_dir=home,
+        env_report=env_12gb,
+        prompt_fn=lambda _p: next(answers),
+        echo_fn=echoed.append,
+        transport=httpx.MockTransport(_dl_handler),
+    )
+
+    transcript = "\n".join(echoed)
+    assert "Phase 1 Whole-Manuscript Review works immediately with 0 GPU!" in transcript
+    assert "1. local" in transcript and "[Recommended]" in transcript
+    assert "agy plugin install https://github.com/Misaka16384/stylus" in transcript
+    assert "claude plugin marketplace add Misaka16384/stylus" in transcript
+    assert "Open your agent and run /stylus or /stylus-setup" in transcript
+
+    assert report.selected_agents == ["antigravity", "claude"]
+    assert report.scope == "project"
+    assert report.with_mcp is True
+    assert report.selected_backend == "local"
+    assert report.resolved_quant == "Q4_K_M"
+    assert report.recommended_preset == "12gb"
+    assert report.agent_install is not None
+    assert report.model_download is not None
+    assert (ws / ".claude" / "skills" / "stylus" / "SKILL.md").is_file()
+    assert (ws / ".claude" / "skills" / "stylus-setup" / "SKILL.md").is_file()
+    assert (ws / ".mcp.json").is_file()
+    assert (ws / "mcp_config.json").is_file()
+    assert (models_dir / "base.gguf").read_bytes() == base_bytes
+    assert (models_dir / "loras" / "comet-3.7-L-12B-f16.gguf").read_bytes() == prl_bytes
+    assert any("stylus serve-cmd --preset 12gb" in s for s in report.next_steps)
+
+
+def test_setup_wizard_interactive_colab_and_skip_phase1_only(tmp_path: Path) -> None:
+    home = tmp_path / "home"
+    ws = tmp_path / "ws"
+    home.mkdir()
+    ws.mkdir()
+
+    env_cpu = EnvReport(
+        mode="draft_only",
+        workspace_dir=str(ws),
+        physanchor_toml=None,
+        physanchor_cli_installed=False,
+        physanchor_cli_path=None,
+        physanchor_version=None,
+        server_url="http://127.0.0.1:8080",
+        server_reachable=False,
+        platform_os="Linux",
+        arch="x86_64",
+        llama_server_path=None,
+        colab_cli_path=None,
+        system_ram_gb=16.0,
+        local_models={"base_gguf": False, "prl_lora": False, "prb_lora": False},
+        phase1_ready=True,
+        recommended_backend="colab_or_hf_space",
+        recommended_quant="IQ4_XS",
+        recommended_preset="cpu",
+    )
+
+    # Scenario A: skip agents + choose colab (option 2)
+    ans_colab = iter(["skip", "2"])
+    out_colab: list[str] = []
+    rep_colab = run_setup_wizard(
+        interactive=True,
+        workspace=ws,
+        home_dir=home,
+        env_report=env_cpu,
+        prompt_fn=lambda _p: next(ans_colab),
+        echo_fn=out_colab.append,
+    )
+    assert rep_colab.selected_agents == []
+    assert rep_colab.agent_install is None
+    assert rep_colab.selected_backend == "colab"
+    assert any("google-colab-cli" in s for s in rep_colab.next_steps)
+    assert any("stylus colab-serve start --gpu T4" in s for s in rep_colab.next_steps)
+    assert any("stylus colab-serve stop" in s for s in rep_colab.next_steps)
+
+    # Scenario B: invalid input retries cleanly -> picks phase1_only (option 4)
+    ans_p1 = iter(["not_valid_agent", "skip", "99", "4"])
+    out_p1: list[str] = []
+    rep_p1 = run_setup_wizard(
+        interactive=True,
+        workspace=ws,
+        home_dir=home,
+        env_report=env_cpu,
+        prompt_fn=lambda _p: next(ans_p1),
+        echo_fn=out_p1.append,
+    )
+    assert rep_p1.selected_backend == "phase1_only"
+    assert any("stylus scan-paper" in s for s in rep_p1.next_steps)
+
+
+def test_cli_setup_and_download_models_non_interactive_json_human_and_errors(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    fake_home = tmp_path / "cli_home"
+    ws = tmp_path / "cli_ws"
+    fake_home.mkdir()
+    ws.mkdir()
+    monkeypatch.setattr(Path, "home", classmethod(lambda _cls: fake_home))
+
+    # 1. `stylus setup --non-interactive --dry-run --json` writes zero files
+    res_setup_json = runner.invoke(
+        app,
+        [
+            "setup",
+            "--non-interactive",
+            "--agent",
+            "cursor",
+            "--scope",
+            "project",
+            "--workspace",
+            str(ws),
+            "--backend",
+            "hf_space",
+            "--dry-run",
+            "--json",
+        ],
+    )
+    assert res_setup_json.exit_code == 0, res_setup_json.output
+    data = json.loads(res_setup_json.output)
+    assert data["interactive"] is False
+    assert data["dry_run"] is True
+    assert data["selected_agents"] == ["cursor"]
+    assert data["selected_backend"] == "hf_space"
+    assert data["with_mcp"] is True
+    assert list(ws.iterdir()) == []
+
+    # 2. Real non-interactive human run installs skill + setup skill + MCP config
+    res_setup_human = runner.invoke(
+        app,
+        [
+            "setup",
+            "--non-interactive",
+            "--agent",
+            "cursor",
+            "--scope",
+            "project",
+            "--workspace",
+            str(ws),
+            "--backend",
+            "phase1_only",
+            "--with-mcp",
+            "--no-json",
+        ],
+    )
+    assert res_setup_human.exit_code == 0, res_setup_human.output
+    assert "Phase 1 Whole-Manuscript Review: ready immediately (0 GPU)" in res_setup_human.output
+    assert "Open your agent and run /stylus or /stylus-setup" in res_setup_human.output
+    assert (ws / ".cursor" / "skills" / "stylus" / "SKILL.md").is_file()
+    assert (ws / ".cursor" / "skills" / "stylus-setup" / "SKILL.md").is_file()
+    assert (ws / ".cursor" / "mcp.json").is_file()
+
+    # 3. `stylus download-models --dry-run --json` & `--no-json`
+    dl_dir = tmp_path / "dl_dry"
+    res_dl_json = runner.invoke(
+        app,
+        ["download-models", "--models-dir", str(dl_dir), "--quant", "Q4_K_M", "--dry-run", "--json"],
+    )
+    assert res_dl_json.exit_code == 0, res_dl_json.output
+    dl_data = json.loads(res_dl_json.output)
+    assert dl_data["dry_run"] is True
+    assert dl_data["resolved_quant"] == "Q4_K_M"
+    assert len(dl_data["items"]) == 3
+    assert not dl_dir.exists()
+
+    res_dl_human = runner.invoke(
+        app,
+        ["download-models", "--models-dir", str(dl_dir), "--quant", "IQ4_XS", "--dry-run", "--no-json"],
+    )
+    assert res_dl_human.exit_code == 0, res_dl_human.output
+    assert "DRY RUN" in res_dl_human.output
+    assert "gemma-4-12B-IQ4_XS.gguf" in res_dl_human.output
+
+    # 4. Invalid CLI flags exit cleanly with code 2 (no traceback)
+    for bad_args in [
+        ["setup", "--backend", "quantum_tpu", "--non-interactive"],
+        ["setup", "--quant", "FP8", "--non-interactive"],
+        ["setup", "--scope", "global", "--non-interactive"],
+        ["setup", "--agent", "skip,claude", "--non-interactive"],
+        ["download-models", "--quant", "INT2", "--dry-run"],
+    ]:
+        res_bad = runner.invoke(app, bad_args)
+        assert res_bad.exit_code == 2, f"args={bad_args} output={res_bad.output}"
+        assert "Error:" in res_bad.output
+        assert "Traceback" not in res_bad.output

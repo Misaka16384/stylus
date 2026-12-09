@@ -45,10 +45,17 @@ Inspect:
    - `physanchor_full`: both `physanchor.toml` and `physanchor` CLI installed — use dynamic frontier grades (`physanchor frontier --json`) + closed-loop `physanchor lint`.
 2. **`project_rules_path`**: if `.asr-rules.yaml` is discovered upward, project/group conventions (e.g., banned phrases, preferred terminology, optional `$n+1$D` uppercase or chained-`=` caps) are active automatically; otherwise only universal readability defaults apply.
 3. **`pdf_renderer`**: `pdftoppm`, `mutool`, `pypdfium2`, or `fitz` for Phase-1 and post-build visual/typesetting inspection of compiled PDFs.
-4. **`server_reachable`, `serving_backend`, & `colab_cli_path`**: verify **`Comet-3.7-L-12B`** (`prl`, `lora_id: 0`) and **`Comet-3.6-B-12B`** (`prb_prx`, `lora_id: 1`) are ready (or `hf_space` endpoint is reachable). If unreachable, pick one of the 3 supported serving modes:
-   - **Local GPU / Apple Silicon / CPU:** `stylus serve-cmd --preset <default|8gb|12gb|apple-16gb|cpu> --shell <auto|posix|powershell>`.
-   - **Google Colab CLI (Gemini / Google AI Pro & Colab subscribers, zero local GPU):** `stylus colab-serve start --gpu T4` (or `--gpu L4`; automatically fetches `Comet-3.7-L-12B` & `Comet-3.6-B-12B` GGUFs from GitHub Releases `v4.1.2` if not present locally) → `stylus colab-serve tunnel` (forwards to `http://127.0.0.1:8080`) → always run `stylus colab-serve stop` when finished so `0.00 CU/hr` is billed!
-   - **Hugging Face Spaces ZeroGPU (zero local GPU):** `--backend hf_space --base-url https://<user>-<space>.hf.space` (local `stylus` masks all LaTeX to `<MATH_k>` before HTTP).
+4. **Hardware, Local Weights & Brush Server Readiness:** inspect `gpu_name`, `gpu_vram_gb`, `system_ram_gb`, `llama_server_path` *(plus `llama_install_hint`)*, `local_models` (`base_gguf`, `prl_lora`, `prb_lora`), `colab_cli_path`, `server_reachable`, `serving_backend`, `recommended_backend`, `recommended_quant`, and `recommended_preset`. Verify **`Comet-3.7-L-12B`** (`prl`, `lora_id: 0`) and **`Comet-3.6-B-12B`** (`prb_prx`, `lora_id: 1`) are ready (or `hf_space` endpoint is reachable).
+
+### First-Run / Unreachable-Server Triage (`server_reachable: false`)
+
+Whenever `server_reachable` is `false`, do **NOT** fail awkwardly and do **NOT** silently fall back to writing raw journal prose yourself without Comet:
+
+1. **Lead with Zero-GPU Immediate Value:** Tell the user immediately that **Phase 1 whole-manuscript review (`scan-paper`, `render-pages`, `check-build`) + deterministic audit/lint require ZERO GPU** and can run right away on their `.tex` project.
+2. **Present the Top-Recommended Phase-2 Compute Path** *(before running `stylus draft`)* based on `recommended_backend`, `recommended_quant`, and `recommended_preset` — or direct them to **`/stylus-setup`** (`skills/stylus-setup/SKILL.md`) for guided onboarding:
+   - **Local GPU (`>= 8 GB` VRAM) or Apple Silicon (`>= 16 GB` RAM):** run `stylus setup` *(interactive wizard)* or `stylus download-models --quant auto` + `stylus serve-cmd --preset <recommended_preset>` *(if `llama_server_path` is `null`, share `llama_install_hint`; `--shell <auto|posix|powershell>`)*.
+   - **Google Colab CLI (Gemini / Google AI Pro & Colab subscribers, zero local GPU):** `stylus colab-serve start --gpu T4` *(or `--gpu L4`; auto-fetches `Comet-3.7-L-12B` & `Comet-3.6-B-12B` GGUFs from GitHub Releases `v4.1.2` + Base GGUF)* → `stylus colab-serve tunnel` (`http://127.0.0.1:8080`) → always run `stylus colab-serve stop` when finished (`0.00 CU/hr`).
+   - **Hugging Face Spaces ZeroGPU (free hosted, zero local GPU):** `--backend hf_space --base-url https://<user>-<space>.hf.space` (local `stylus` masks all LaTeX to `<MATH_k>` before HTTP; see `deploy/hf_space/README.md`).
 
 ---
 
@@ -243,7 +250,9 @@ After finishing a section (on whole-manuscript edits) or before delivering the f
 
 | Phase / Step | CLI (`stylus`) | MCP Tool (`stylus-mcp`) |
 |---|---|---|
-| Step 0: Detect workspace, rules, PDF renderer & server | `stylus detect-env [WORKSPACE]` | `detect_environment(workspace_dir, check_server)` |
+| First-run onboarding wizard (agents + GPU/Colab + weights) | `stylus setup [--non-interactive] [--dry-run]` | *(CLI helper; or `/stylus-setup`)* |
+| Download & SHA-256-verify Comet LoRAs + Base GGUF | `stylus download-models --quant auto` | *(CLI helper)* |
+| Step 0: Detect workspace, hardware, rules, PDF renderer & server | `stylus detect-env [WORKSPACE]` | `detect_environment(workspace_dir, check_server)` |
 | Phase 1A / Post-Section: Whole-paper scan + context export | `stylus scan-paper main.tex [--sm ...] [--export-context ...]` | `scan_latex_paper(main_tex, sm_tex, rules_path, export_context)` |
 | Phase 1B / Visual Loop: Render PDF pages for visual review | `stylus render-pages main.pdf --out dir [--pages ...]` | `render_pdf_for_visual_review(pdf_path, out_dir, pages, dpi, max_pages)` |
 | Print local server launch command | `stylus serve-cmd [--preset ...] [--shell ...]` | *(CLI helper)* |

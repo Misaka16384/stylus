@@ -1,0 +1,588 @@
+"""Interactive and non-interactive first-time setup wizard for Stylus v4.1.2 (`stylus setup`).
+
+Guides users across Windows, macOS, and Linux to:
+1. Inspect detected hardware (GPU/VRAM or Apple Silicon RAM, `llama-server`, `colab` CLI,
+   local models) and confirm Phase 1 Whole-Manuscript Review works immediately with 0 GPU.
+2. Select target coding agent(s), scope (`user` | `project`), and MCP wiring (`--with-mcp`),
+   highlighting native 1-command plugin installs where available.
+3. Choose a Phase-2 compute backend (`local` | `colab` | `hf_space` | `phase1_only`) for
+   Comet-3.7-L-12B (PRL) and Comet-3.6-B-12B (PRB/PRX), optionally downloading & verifying
+   local GGUF weights.
+"""
+
+from __future__ import annotations
+
+import shutil
+import sys
+from collections.abc import Callable
+from dataclasses import asdict, dataclass, field
+from pathlib import Path
+from typing import Any
+
+import httpx
+
+from asr import __version__
+from asr.colab import COLAB_INSTALL_HINT, DEFAULT_BASE_GGUF_REPO
+from asr.env import EnvReport, detect_environment
+from asr.installer import (
+    NATIVE_PLUGIN_HINTS,
+    VALID_AGENTS,
+    VALID_SCOPES,
+    detect_installed_agents,
+    install_agent_integrations,
+    parse_agent_selection,
+)
+from asr.models_dl import (
+    VALID_QUANTS,
+    ProgressCallback,
+    download_models,
+    resolve_quant_choice,
+)
+
+WIZARD_AGENTS: tuple[str, ...] = (
+    "antigravity",
+    "claude",
+    "codex",
+    "cursor",
+    "copilot",
+    "windsurf",
+    "opencode",
+    "generic",
+)
+VALID_SETUP_AGENTS: tuple[str, ...] = ("skip", *VALID_AGENTS)
+CONCRETE_SETUP_BACKENDS: tuple[str, ...] = ("local", "colab", "hf_space", "phase1_only")
+VALID_SETUP_BACKENDS: tuple[str, ...] = ("auto", *CONCRETE_SETUP_BACKENDS)
+NATIVE_PLUGIN_CLIS: tuple[str, ...] = ("agy", "claude", "codex", "gemini")
+
+PromptFn = Callable[[str], str]
+EchoFn = Callable[[str], None]
+
+
+@dataclass
+class SetupReport:
+    interactive: bool
+    dry_run: bool
+    env: dict[str, Any]
+    detected_agents: list[str]
+    available_plugin_clis: dict[str, str | None]
+    selected_agents: list[str]
+    scope: str
+    workspace: str
+    with_mcp: bool
+    selected_backend: str  # "local" | "colab" | "hf_space" | "phase1_only"
+    resolved_quant: str
+    recommended_preset: str
+    agent_install: dict[str, Any] | None = None
+    model_download: dict[str, Any] | None = None
+    native_plugin_commands: dict[str, str] = field(default_factory=dict)
+    next_steps: list[str] = field(default_factory=list)
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+
+def detect_native_plugin_clis() -> dict[str, str | None]:
+    """Probe PATH for native plugin manager CLIs (`agy`, `claude`, `codex`, `gemini`)."""
+    return {cli: shutil.which(cli) for cli in NATIVE_PLUGIN_CLIS}
+
+
+def _default_backend_from_env(env_report: EnvReport) -> str:
+    rec = (env_report.recommended_backend or "").strip().lower()
+    if rec in ("local_gpu_12gb", "local_gpu_8gb", "apple_silicon_24gb", "apple_silicon_16gb"):
+        return "local"
+    if rec in ("colab", "colab_or_hf_space"):
+        return "colab"
+    return "colab"
+
+
+def _default_prompt(prompt_text: str) -> str:
+    sys.stdout.write(prompt_text)
+    sys.stdout.flush()
+    return input()
+
+
+def _safe_prompt(prompt_fn: PromptFn, prompt_text: str, default: str = "") -> str:
+    try:
+        answer = prompt_fn(prompt_text)
+    except EOFError:
+        return default
+    return answer.strip() if answer is not None else default
+
+
+def _parse_yes_no(raw: str, *, default: bool) -> bool:
+    val = raw.strip().lower()
+    if not val:
+        return default
+    if val in ("y", "yes", "true", "1"):
+        return True
+    if val in ("n", "no", "false", "0"):
+        return False
+    return default
+
+
+def _parse_wizard_agent_input(
+    raw: str,
+    *,
+    home_dir: Path,
+    workspace: Path,
+    scope: str,
+) -> list[str] | None:
+    """Parse numbered or named interactive agent selection. Returns `[]` for `skip`, `None` if invalid."""
+    text = raw.strip().lower()
+    if not text or text == "auto":
+        return detect_installed_agents(home_dir=home_dir, workspace=workspace, scope=scope)
+    if text == "skip":
+        return []
+    if text == "all":
+        return list(WIZARD_AGENTS)
+
+    tokens = [tok for tok in text.replace(",", " ").split() if tok]
+    if not tokens:
+        return detect_installed_agents(home_dir=home_dir, workspace=workspace, scope=scope)
+    if tokens == ["skip"]:
+        return []
+
+    resolved: list[str] = []
+    for tok in tokens:
+        if tok == "skip":
+            return []
+        if tok.isdigit():
+            idx = int(tok)
+            if 1 <= idx <= len(WIZARD_AGENTS):
+                name = WIZARD_AGENTS[idx - 1]
+                if name not in resolved:
+                    resolved.append(name)
+                continue
+            return None
+        if tok in VALID_AGENTS:
+            _, expanded = parse_agent_selection(tok, home_dir=home_dir, workspace=workspace, scope=scope)
+            for name in expanded:
+                if name not in resolved:
+                    resolved.append(name)
+            continue
+        return None
+    return resolved
+
+
+def _parse_wizard_backend_input(raw: str, *, default_backend: str) -> str | None:
+    text = raw.strip().lower()
+    if not text or text == "auto":
+        return default_backend
+    num_map = {
+        "1": "local",
+        "2": "colab",
+        "3": "hf_space",
+        "4": "phase1_only",
+    }
+    if text in num_map:
+        return num_map[text]
+    if text in CONCRETE_SETUP_BACKENDS:
+        return text
+    return None
+
+
+def _collect_native_plugin_commands(
+    selected_agents: list[str],
+    available_clis: dict[str, str | None],
+) -> dict[str, str]:
+    cmds: dict[str, str] = {}
+    if "antigravity" in selected_agents or available_clis.get("agy"):
+        cmds["antigravity"] = NATIVE_PLUGIN_HINTS["antigravity"]
+    if "claude" in selected_agents or available_clis.get("claude"):
+        cmds["claude"] = NATIVE_PLUGIN_HINTS["claude"]
+    if "codex" in selected_agents or available_clis.get("codex"):
+        cmds["codex"] = NATIVE_PLUGIN_HINTS["codex"]
+    if "antigravity" in selected_agents or available_clis.get("gemini"):
+        cmds["gemini"] = NATIVE_PLUGIN_HINTS["gemini"]
+    return cmds
+
+
+def _build_next_steps(
+    *,
+    selected_backend: str,
+    env_report: EnvReport,
+    resolved_quant: str,
+    recommended_preset: str,
+    models_downloaded_now: bool,
+) -> list[str]:
+    steps: list[str] = []
+    if selected_backend == "local":
+        if not env_report.llama_server_path and env_report.llama_install_hint:
+            steps.append(f"Install llama-server: {env_report.llama_install_hint}")
+        all_local_present = bool(env_report.local_models) and all(env_report.local_models.values())
+        if not models_downloaded_now and not all_local_present:
+            steps.append(f"Download & verify Comet-12B + Base GGUF: stylus download-models --quant {resolved_quant}")
+        steps.append(
+            f"Launch local multi-LoRA llama-server: stylus serve-cmd --preset {recommended_preset}"
+        )
+    elif selected_backend == "colab":
+        if not env_report.colab_cli_path:
+            steps.append(f"Install & authenticate Colab CLI: {COLAB_INSTALL_HINT}")
+        steps.append(
+            f"Boot Colab GPU server (auto-fetches v4.1.2 Comet GGUFs): stylus colab-serve start --gpu T4 --quant {resolved_quant}"
+        )
+        steps.append("Open private SSH tunnel: stylus colab-serve tunnel")
+        steps.append("Stop Colab GPU when done (0.00 CU/hr): stylus colab-serve stop")
+    elif selected_backend == "hf_space":
+        steps.append("Configure or deploy a Hugging Face ZeroGPU Space (see deploy/hf_space/README.md)")
+        steps.append(
+            "Draft remotely with local LaTeX masking: stylus draft --backend hf_space --base-url https://<your-space>.hf.space --style prl --input <skeleton.txt>"
+        )
+    else:  # phase1_only
+        steps.append("Run Phase 1 whole-manuscript review now (0 GPU): stylus scan-paper main.tex")
+        steps.append("Check LaTeX build log & page limit (0 GPU): stylus check-build main.tex --page-limit 4")
+
+    steps.append("Verify readiness anytime: stylus detect-env --no-json")
+    steps.append("Open your agent and run /stylus or /stylus-setup")
+    return steps
+
+
+def _format_hardware_banner(
+    env_report: EnvReport,
+    detected_agents: list[str],
+    available_clis: dict[str, str | None],
+) -> list[str]:
+    gpu_str = (
+        f"{env_report.gpu_name} ({env_report.gpu_vram_gb:.1f} GB VRAM)"
+        if env_report.gpu_name and env_report.gpu_vram_gb is not None
+        else (env_report.gpu_name or "none detected")
+    )
+    ram_str = f"{env_report.system_ram_gb:.1f} GB" if env_report.system_ram_gb is not None else "unknown"
+    llama_str = env_report.llama_server_path or "not found"
+    colab_str = env_report.colab_cli_path or "not installed"
+    models_parts = [
+        f"{k}={'OK' if v else 'missing'}" for k, v in env_report.local_models.items()
+    ]
+    models_str = ", ".join(models_parts) if models_parts else "not checked"
+    cli_hits = [name for name, path in available_clis.items() if path]
+    cli_str = ", ".join(cli_hits) if cli_hits else "none on PATH"
+
+    return [
+        f"=== Stylus v{__version__} First-Time Setup (Comet-3.7-L-12B / Comet-3.6-B-12B) ===",
+        f"Platform:     {env_report.platform_os} ({env_report.arch}) | GPU: {gpu_str} | RAM: {ram_str}",
+        f"Runtimes:     llama-server={llama_str} | colab CLI={colab_str}",
+        f"Local models: {models_str}",
+        f"Agents found: {', '.join(detected_agents)} | Plugin CLIs: {cli_str}",
+        "Phase 1 Whole-Manuscript Review works immediately with 0 GPU! (`scan-paper`, `render-pages`, `check-build`, `audit`, `lint`)",
+    ]
+
+
+def run_setup_wizard(
+    *,
+    interactive: bool = True,
+    agent: str = "auto",
+    scope: str = "user",
+    workspace: Path | str = ".",
+    backend: str = "auto",
+    quant: str = "auto",
+    with_mcp: bool = True,
+    download: bool = False,
+    dry_run: bool = False,
+    models_dir: Path | str = Path("models"),
+    base_repo: str = DEFAULT_BASE_GGUF_REPO,
+    config_path: Path | str | None = None,
+    home_dir: Path | None = None,
+    env_report: EnvReport | None = None,
+    prompt_fn: PromptFn | None = None,
+    echo_fn: EchoFn | None = None,
+    progress_cb: ProgressCallback | None = None,
+    transport: httpx.BaseTransport | None = None,
+) -> SetupReport:
+    """Run Stylus interactive or non-interactive first-time setup wizard."""
+    scope_norm = scope.strip().lower()
+    if scope_norm not in VALID_SCOPES:
+        raise ValueError(f"Invalid --scope '{scope}'. Expected one of: {', '.join(VALID_SCOPES)}.")
+
+    backend_norm = backend.strip().lower()
+    if backend_norm not in VALID_SETUP_BACKENDS:
+        raise ValueError(
+            f"Invalid --backend '{backend}'. Expected one of: {', '.join(VALID_SETUP_BACKENDS)}."
+        )
+
+    quant_raw = quant.strip()
+    if quant_raw.lower() != "auto" and quant_raw.upper() not in {q.upper() for q in VALID_QUANTS if q != "auto"}:
+        raise ValueError(f"Invalid --quant '{quant}'. Expected one of: {', '.join(VALID_QUANTS)}.")
+
+    home = (home_dir or Path.home()).expanduser()
+    ws = Path(workspace).resolve()
+    env = (
+        env_report
+        if env_report is not None
+        else detect_environment(ws, config_path=config_path, check_server=False)
+    )
+    detected_agents = detect_installed_agents(home_dir=home, workspace=ws, scope=scope_norm)
+    available_clis = detect_native_plugin_clis()
+
+    default_backend = _default_backend_from_env(env)
+    recommended_preset = env.recommended_preset or "default"
+    resolved_quant = resolve_quant_choice(quant_raw, env_report=env)
+
+    ask: PromptFn = prompt_fn or _default_prompt
+    say: EchoFn = echo_fn or (lambda msg: print(msg))
+
+    selected_agents: list[str]
+    chosen_scope = scope_norm
+    chosen_mcp = with_mcp
+    chosen_backend = default_backend if backend_norm == "auto" else backend_norm
+    should_download = download
+
+    if interactive:
+        for line in _format_hardware_banner(env, detected_agents, available_clis):
+            say(line)
+        say("")
+
+        # Step 1: Choose Agent(s)
+        say("Step 1 — Choose Agent(s) to install Stylus Skill + onboarding skill:")
+        for idx, ag in enumerate(WIZARD_AGENTS, 1):
+            marker = " [detected]" if ag in detected_agents else ""
+            say(f"  {idx}. {ag}{marker}")
+        say(f"  auto  -> detected agents ({', '.join(detected_agents)}) [default]")
+        say("  all   -> install for all 8 agents")
+        say("  skip  -> skip agent installation")
+
+        parsed_agents: list[str] | None = None
+        picked_auto = False
+        for _ in range(3):
+            raw_agents = _safe_prompt(
+                ask,
+                "Select agents (numbers/names, comma-separated, 'auto', 'all', or 'skip') [auto]: ",
+                default="auto",
+            )
+            picked_auto = raw_agents.strip().lower() in ("", "auto")
+            parsed_agents = _parse_wizard_agent_input(
+                raw_agents, home_dir=home, workspace=ws, scope=chosen_scope
+            )
+            if parsed_agents is not None:
+                break
+            say("  Unrecognized agent selection; enter numbers 1-8, agent names, 'auto', 'all', or 'skip'.")
+        selected_agents = (
+            parsed_agents
+            if parsed_agents is not None
+            else detect_installed_agents(home_dir=home, workspace=ws, scope=chosen_scope)
+        )
+
+        if selected_agents:
+            raw_scope = _safe_prompt(
+                ask,
+                f"Install scope ('user' or 'project') [{chosen_scope}]: ",
+                default=chosen_scope,
+            ).lower()
+            if raw_scope in VALID_SCOPES and raw_scope != chosen_scope:
+                chosen_scope = raw_scope
+                if picked_auto:
+                    selected_agents = detect_installed_agents(
+                        home_dir=home, workspace=ws, scope=chosen_scope
+                    )
+
+            mcp_hint = "Y/n" if chosen_mcp else "y/N"
+            raw_mcp = _safe_prompt(
+                ask,
+                f"Wire Stylus MCP server config (--with-mcp)? [{mcp_hint}]: ",
+                default="",
+            )
+            chosen_mcp = _parse_yes_no(raw_mcp, default=chosen_mcp)
+
+            native_cmds_preview = _collect_native_plugin_commands(selected_agents, available_clis)
+            if native_cmds_preview:
+                say("Native 1-command plugin installs for your selected/detected agents:")
+                for k, cmd in native_cmds_preview.items():
+                    say(f"  - {k}: {cmd}")
+        say("")
+
+        # Step 2: Choose Phase-2 Compute Backend
+        say("Step 2 — Choose Phase-2 Compute Backend (Comet-3.7-L-12B PRL / Comet-3.6-B-12B PRB/PRX):")
+        rec_local = " [Recommended]" if default_backend == "local" else ""
+        rec_colab = " [Recommended]" if default_backend == "colab" else ""
+        say(
+            f"  1. local       — Local GPU / Apple Silicon `llama-server` "
+            f"(quant={resolved_quant}, --preset {recommended_preset}){rec_local}"
+        )
+        say(
+            f"  2. colab       — Google Colab T4/L4 (0 local GPU; auto-fetches v4.1.2 Comet GGUFs){rec_colab}"
+        )
+        say("  3. hf_space    — Hugging Face Spaces ZeroGPU (0 local GPU; free hosted, local LaTeX masking)")
+        say("  4. phase1_only — Zero GPU right now (whole-manuscript review, audit & build-check immediately)")
+
+        default_num = str(CONCRETE_SETUP_BACKENDS.index(default_backend) + 1)
+        parsed_backend: str | None = None
+        for _ in range(3):
+            raw_be = _safe_prompt(
+                ask,
+                f"Select compute path (1-4 or name) [{default_num}={default_backend}]: ",
+                default=default_backend,
+            )
+            parsed_backend = _parse_wizard_backend_input(raw_be, default_backend=default_backend)
+            if parsed_backend is not None:
+                break
+            say("  Unrecognized backend; enter 1, 2, 3, 4 or local/colab/hf_space/phase1_only.")
+        chosen_backend = parsed_backend or default_backend
+
+        if chosen_backend == "local":
+            say(
+                f"  Local setup: recommended quant={resolved_quant}, preset=--preset {recommended_preset}."
+            )
+            if env.llama_server_path:
+                say(f"  llama-server found at: {env.llama_server_path}")
+            else:
+                say(f"  llama-server not found on PATH. Install hint: {env.llama_install_hint}")
+            dl_hint = "Y/n" if should_download else "y/N"
+            raw_dl = _safe_prompt(
+                ask,
+                f"Download & SHA-256-verify Comet LoRAs + google/gemma-4-12B ({resolved_quant}) Base GGUF now? [{dl_hint}]: ",
+                default="",
+            )
+            should_download = _parse_yes_no(raw_dl, default=should_download)
+            if not should_download:
+                say(f"  Skipped download for now. Run later: stylus download-models --quant {resolved_quant}")
+        elif chosen_backend == "colab":
+            if env.colab_cli_path:
+                say(f"  colab CLI found at: {env.colab_cli_path}")
+            else:
+                say(f"  colab CLI not installed. {COLAB_INSTALL_HINT}")
+            say(
+                f"  Start on Colab (auto-fetches v4.1.2 Comet GGUFs from GitHub Releases): "
+                f"stylus colab-serve start --gpu T4 --quant {resolved_quant}"
+            )
+        elif chosen_backend == "hf_space":
+            say("  See deploy/hf_space/README.md and run: stylus draft --backend hf_space --base-url https://<your-space>.hf.space")
+        else:
+            say("  Phase 1 Only selected — zero GPU needed! Run `stylus scan-paper main.tex` or `stylus check-build main.tex` right away.")
+        say("")
+    else:
+        agent_tokens = [tok.strip().lower() for tok in agent.split(",") if tok.strip()]
+        if not agent_tokens:
+            raise ValueError(
+                f"Empty --agent value. Expected one or more of: {', '.join(VALID_SETUP_AGENTS)}."
+            )
+        if "skip" in agent_tokens:
+            if len(agent_tokens) > 1:
+                raise ValueError("Cannot combine 'skip' with other agents in --agent.")
+            selected_agents = []
+        else:
+            _, selected_agents = parse_agent_selection(
+                agent, home_dir=home, workspace=ws, scope=chosen_scope
+            )
+
+    # Step 3: Execute & Recap
+    agent_install_dict: dict[str, Any] | None = None
+    if selected_agents:
+        install_rep = install_agent_integrations(
+            agent=",".join(selected_agents),
+            scope=chosen_scope,
+            workspace=ws,
+            with_mcp=chosen_mcp,
+            dry_run=dry_run,
+            home_dir=home,
+        )
+        agent_install_dict = install_rep.to_dict()
+
+    model_download_dict: dict[str, Any] | None = None
+    models_downloaded_now = False
+    if chosen_backend == "local" and should_download:
+        dl_rep = download_models(
+            models_dir=models_dir,
+            include_loras=True,
+            include_base=True,
+            quant=resolved_quant,
+            base_repo=base_repo,
+            dry_run=dry_run,
+            env_report=env,
+            progress_cb=progress_cb,
+            transport=transport,
+        )
+        model_download_dict = dl_rep.to_dict()
+        models_downloaded_now = not dry_run
+
+    native_plugin_commands = _collect_native_plugin_commands(selected_agents, available_clis)
+    next_steps = _build_next_steps(
+        selected_backend=chosen_backend,
+        env_report=env,
+        resolved_quant=resolved_quant,
+        recommended_preset=recommended_preset,
+        models_downloaded_now=models_downloaded_now,
+    )
+
+    report = SetupReport(
+        interactive=interactive,
+        dry_run=dry_run,
+        env=env.to_dict(),
+        detected_agents=detected_agents,
+        available_plugin_clis=available_clis,
+        selected_agents=selected_agents,
+        scope=chosen_scope,
+        workspace=str(ws),
+        with_mcp=chosen_mcp,
+        selected_backend=chosen_backend,
+        resolved_quant=resolved_quant,
+        recommended_preset=recommended_preset,
+        agent_install=agent_install_dict,
+        model_download=model_download_dict,
+        native_plugin_commands=native_plugin_commands,
+        next_steps=next_steps,
+    )
+
+    if interactive:
+        for line in _format_recap_box(report):
+            say(line)
+
+    return report
+
+
+def _format_recap_box(report: SetupReport) -> list[str]:
+    mode_tag = " (DRY RUN)" if report.dry_run else ""
+    lines = [f"--- Stylus Setup Complete{mode_tag} ---"]
+    if report.agent_install is not None:
+        actions = report.agent_install.get("actions", [])
+        lines.append(
+            f"Agents configured ({report.scope}, mcp={'on' if report.with_mcp else 'off'}): "
+            f"{', '.join(report.selected_agents)}"
+        )
+        for act in actions:
+            lines.append(f"  [{act['agent']}] skill ({act['skill_status']}): {act['skill_path']}")
+            for extra in act.get("extra_skill_paths", []):
+                lines.append(f"  [{act['agent']}] setup ({act['skill_status']}): {extra}")
+            if act.get("mcp_path"):
+                lines.append(f"  [{act['agent']}] mcp   ({act['mcp_status']}): {act['mcp_path']}")
+    else:
+        lines.append("Agents configured: skipped")
+
+    lines.append(
+        f"Phase 2 backend: {report.selected_backend} "
+        f"(quant={report.resolved_quant}, preset={report.recommended_preset})"
+    )
+    if report.model_download is not None:
+        dl_items = report.model_download.get("items", [])
+        summary = ", ".join(f"{it['asset']}={it['status']}" for it in dl_items)
+        lines.append(f"Models ({report.model_download.get('models_dir')}): {summary}")
+
+    lines.append("")
+    lines.append("Next Steps:")
+    for idx, step in enumerate(report.next_steps, 1):
+        lines.append(f"  {idx}. {step}")
+    return lines
+
+
+def format_setup_report_human(report: SetupReport) -> str:
+    """Format `SetupReport` cleanly for non-interactive `--no-json` CLI users."""
+    env_d = report.env
+    gpu_name = env_d.get("gpu_name")
+    gpu_vram = env_d.get("gpu_vram_gb")
+    sys_ram = env_d.get("system_ram_gb")
+    gpu_str = (
+        f"{gpu_name} ({gpu_vram:.1f} GB VRAM)"
+        if gpu_name and gpu_vram is not None
+        else (gpu_name or "none detected")
+    )
+    ram_str = f"{sys_ram:.1f} GB" if sys_ram is not None else "unknown"
+    prefix = "DRY RUN — " if report.dry_run else ""
+    lines = [
+        f"{prefix}Stylus v{__version__} Setup Summary",
+        f"Platform: {env_d.get('platform_os', '')} ({env_d.get('arch', '')}) | GPU: {gpu_str} | RAM: {ram_str}",
+        "Phase 1 Whole-Manuscript Review: ready immediately (0 GPU)",
+    ]
+    if report.native_plugin_commands:
+        lines.append("Native 1-command plugin installs:")
+        for key, cmd in report.native_plugin_commands.items():
+            lines.append(f"  - {key}: {cmd}")
+    lines.extend(_format_recap_box(report))
+    return "\n".join(lines)

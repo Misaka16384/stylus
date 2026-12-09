@@ -13,13 +13,50 @@
 > **Core Philosophy — Pure Scientific Readability ONLY:**
 > Every macro and micro recommendation aims strictly at scientific precision, logical clarity, notation transparency, and typesetting legibility for a working physicist — **zero color policing, zero anti-AI paranoia**. Works **Draft-First** out of the box on any `.tex` project or single paragraph; both `.asr-rules.yaml` (group conventions) and `PhysAnchor` (formal derivation ledger) are strictly optional and auto-detected when present.
 
-### Architecture: Brain — Guardrail — Brush
+---
 
-1. **Upstream Agent (Brain)** — Orchestrates the end-to-end review via [`skills/stylus/SKILL.md`](skills/stylus/SKILL.md):
-   - Runs `stylus detect-env`; on whole manuscripts executes **Phase 1 Macro Review** (`scan-paper` Layers A+B+C + multimodal typesetting/figure legibility review via `render-pages` with Two-Phase author confirmation or unattended `auto` mode).
+## 30-Second Quickstart (First-Time Setup)
+
+**Option 0 (Easiest — Interactive First-Time Setup Wizard on Windows / macOS / Linux):**
+
+```bash
+uvx --from "git+https://github.com/Misaka16384/stylus.git" stylus setup
+```
+
+Auto-detects your installed coding agents, probes your GPU/VRAM or Apple Silicon RAM & `llama-server` / Colab CLI, installs the **`/stylus`** & **`/stylus-setup`** skills + 11-tool MCP server, and optionally downloads & SHA-256-verifies **`Comet-3.7-L-12B`** + **`Comet-3.6-B-12B`** + **`google/gemma-4-12B` Base** GGUF.
+
+Or follow the **2-Step Decision Matrix**:
+
+### Step 1 — Pick your Agent
+
+| Coding Agent | 1-Command Setup (Skill + MCP) |
+|---|---|
+| **Google Antigravity** | `agy plugin install https://github.com/Misaka16384/stylus` |
+| **Claude Code** | `claude plugin marketplace add Misaka16384/stylus && claude plugin install stylus@stylus-plugins` |
+| **OpenAI Codex** | `codex plugin marketplace add Misaka16384/stylus` |
+| **Gemini CLI** | `gemini extensions install https://github.com/Misaka16384/stylus` |
+| **Cursor, GitHub Copilot, Windsurf, OpenCode & Any Agent** | `uvx --from "git+https://github.com/Misaka16384/stylus.git" stylus install-agent --agent auto --with-mcp` *(or `npx skills add Misaka16384/stylus`)* |
+
+*(Inside your agent, invoke **`/stylus-setup`** for guided first-run hardware & model triage, or **`/stylus`** to review or draft immediately.)*
+
+### Step 2 — Pick your Compute Path
+
+| Your Hardware / Setup | How to Run | What You Get |
+|---|---|---|
+| **No GPU right now (Phase 1 Only)** | Ready immediately — run `/stylus` or `stylus scan-paper main.tex` | Whole-manuscript scan, notation/acronym audit, figure legibility & `check-build` need **0 GPU**. |
+| **Local NVIDIA GPU (`>= 8 GB`) or Apple Silicon Mac (`>= 16 GB`)** | `stylus download-models --quant auto` + `stylus serve-cmd` | Downloads & SHA-256-verifies Comet LoRAs + matching `google/gemma-4-12B` Base GGUF for fast private local drafting. |
+| **No local GPU + Google AI Pro / Colab** | `stylus colab-serve start --gpu T4` → `stylus colab-serve tunnel` | Auto-fetches Comet GGUFs from `v4.1.2` on Colab (zero local downloads); stop with `stylus colab-serve stop` (`0.00 CU/hr`). |
+| **No local GPU + Free Hosted** | Hugging Face Spaces ZeroGPU ([`deploy/hf_space/README.md`](deploy/hf_space/README.md)) | Local masking keeps equations private as `<MATH_k>` (`stylus draft --backend hf_space --base-url ...`). |
+
+---
+
+## Architecture: Brain — Guardrail — Brush
+
+1. **Upstream Agent (Brain)** — Orchestrates first-run hardware triage via [`skills/stylus-setup/SKILL.md`](skills/stylus-setup/SKILL.md) (`/stylus-setup`) and end-to-end manuscript review via [`skills/stylus/SKILL.md`](skills/stylus/SKILL.md) (`/stylus`):
+   - Runs `stylus detect-env`; on whole manuscripts executes **Phase 1 Macro Review** (`scan-paper` Layers A+B+C + multimodal typesetting/figure legibility review via `render-pages` with Two-Phase author confirmation or unattended `auto` mode — **zero GPU required**).
    - Runs **Phase 2 Micro Prose** paragraph-by-paragraph: distills raw drafts into a lossless Paragraph Skeleton IR with transparent `[[...]]` term locks, selects the strongest authentic journal voice under **Style-First Best-of-4 + Minimal-Span Surgical Repair**, verifies 100% `ENTAILED` claim fidelity against the deterministic audit checklist, and closes the compile loop via `stylus check-build` → `stylus render-pages`.
 2. **Deterministic Guardrail Layer (`stylus` CLI + `stylus-mcp` server, 11 tools)** — Zero LLM guesswork on structure, math, or citations:
-   - **Auto-Environment Detection (`stylus detect-env`)**: detects workspace mode (`draft_only`, `physanchor_static`, `physanchor_full`), `.asr-rules.yaml`, PDF renderers (`pdftoppm` / `mutool` / `pypdfium2` / `fitz`), OS/architecture & hardware hint (Metal / CUDA / Vulkan / CPU), and local `llama-server`, Google Colab CLI, or Hugging Face Spaces endpoints.
+   - **Auto-Environment & Hardware Detection (`stylus detect-env`)**: detects workspace mode (`draft_only`, `physanchor_static`, `physanchor_full`), `.asr-rules.yaml`, PDF renderers (`pdftoppm` / `mutool` / `pypdfium2` / `fitz`), OS/architecture, GPU/VRAM or Apple Silicon RAM, `llama-server` & local model readiness, recommended backend/quant/preset, and live `llama-server`, Google Colab CLI, or Hugging Face Spaces endpoints.
    - **Multi-File Whole-Manuscript Scanner (`stylus scan-paper`)**: recursively resolves `\input`/`\include` + custom preamble macros across main text and optional Supplemental Material (`--sm`) for **Layer A** (symbol first-use definitions, main-text acronym reset independent of Abstract, vague metaphors vs. unpackable coined compounds, optional `.asr-rules.yaml`), **Layer B** (section/`\letterhead` tree, buried main results, formalism walls, SM bloat/dependence), and **Layer C** (figure captions, missing assets, subfigure label consistency, PDF readiness), exporting `paper_context.json`.
    - **PDF Page Renderer (`stylus render-pages`)**: renders compiled PDF pages to PNGs for multimodal equation-overflow, table-clipping, and figure-legibility inspection (zero color policing).
    - **Lossless LaTeX/Markdown Masker (`stylus mask` / `unmask`)**: brace-balanced placeholders (`<DMATH_k>`, `<MATH_k>`, `<CITE_k>`, `<REF_k>`, `<LABEL_k>`, `<MACRO_k>`, `<NUM_k>`, `<COMMENT_k>`) shared identically between training preprocessing and inference (UTF-8 and LF/CRLF safe).
@@ -34,19 +71,19 @@
 
 ## Installation & Agent Plugin Setup
 
-Works identically on **Windows, macOS (Apple Silicon / Intel), and Linux** with Python `>= 3.11` and [`uv`](https://docs.astral.sh/uv/). Stylus ships native plugin manifests, an Open Agent Skill ([`skills/stylus/SKILL.md`](skills/stylus/SKILL.md)), an 11-tool MCP server (`stylus-mcp`), a standalone CLI (`stylus`), and a built-in zero-Node cross-platform agent installer (`stylus install-agent`).
+Works identically on **Windows, macOS (Apple Silicon / Intel), and Linux** with Python `>= 3.11` and [`uv`](https://docs.astral.sh/uv/). Stylus ships native plugin manifests, two Open Agent Skills ([`skills/stylus/SKILL.md`](skills/stylus/SKILL.md) for review/drafting and [`skills/stylus-setup/SKILL.md`](skills/stylus-setup/SKILL.md) for guided first-run onboarding), an 11-tool MCP server (`stylus-mcp`), a standalone CLI (`stylus`), an interactive setup wizard (`stylus setup`), and a built-in zero-Node cross-platform agent installer (`stylus install-agent`).
 
-### 1. One-Command Native Agent Plugins (Skill + 11-Tool MCP Server)
+### 1. One-Command Native Agent Plugins (Skills + 11-Tool MCP Server)
 
-#### Google Antigravity *(App, CLI, IDE — native `.antigravity-plugin/plugin.json` + `mcp_config.json` + `skills/stylus/SKILL.md`)*
+#### Google Antigravity *(App, CLI, IDE — native `.antigravity-plugin/plugin.json` + `mcp_config.json` + `skills/`)*
 
 ```bash
 agy plugin install https://github.com/Misaka16384/stylus
 ```
 
-*(Bundles the `/stylus` skill and `stylus` MCP server automatically; also supports `/plugin install` or copying into `.agents/plugins/` / `~/.gemini/config/plugins/`.)*
+*(Bundles the `/stylus` and `/stylus-setup` skills plus the `stylus` MCP server automatically; also supports `/plugin install` or copying into `.agents/plugins/` / `~/.gemini/config/plugins/`.)*
 
-#### Claude Code *(CLI, VS Code, Desktop, Cowork — native `.claude-plugin/plugin.json` + `.claude-plugin/marketplace.json` + `.mcp.json` + `skills/stylus/SKILL.md`)*
+#### Claude Code *(CLI, VS Code, Desktop, Cowork — native `.claude-plugin/plugin.json` + `.claude-plugin/marketplace.json` + `.mcp.json` + `skills/`)*
 
 ```bash
 claude plugin marketplace add Misaka16384/stylus && claude plugin install stylus@stylus-plugins
@@ -54,7 +91,7 @@ claude plugin marketplace add Misaka16384/stylus && claude plugin install stylus
 
 *(Or inside Claude Code chat: `/plugin marketplace add Misaka16384/stylus` → `/plugin install stylus@stylus-plugins`.)*
 
-#### OpenAI Codex *(Codex CLI, IDE Extension, ChatGPT Desktop — native `plugin.json` + `mcp.json` + `.agents/plugins/marketplace.json` + `skills/stylus/SKILL.md`)*
+#### OpenAI Codex *(Codex CLI, IDE Extension, ChatGPT Desktop — native `plugin.json` with `onboardingSkill` + `mcp.json` + `.agents/plugins/marketplace.json` + `skills/`)*
 
 ```bash
 codex plugin marketplace add Misaka16384/stylus
@@ -62,7 +99,7 @@ codex plugin marketplace add Misaka16384/stylus
 
 *(Or Codex CLI skill + MCP one-liner: `npx skills add Misaka16384/stylus -a codex && codex mcp add stylus -- uvx --from "stylus-asr[mcp] @ git+https://github.com/Misaka16384/stylus.git" stylus-mcp`)*
 
-#### Gemini CLI *(native `gemini-extension.json` + `skills/stylus/SKILL.md`)*
+#### Gemini CLI *(native `gemini-extension.json` + `skills/`)*
 
 ```bash
 gemini extensions install https://github.com/Misaka16384/stylus
@@ -79,9 +116,13 @@ Choose either zero-clone one-command installer:
    npx skills add Misaka16384/stylus -a cursor  # target a specific agent
    ```
 
-2. **Via Built-In Python Installer (zero Node.js, cross-platform Windows / macOS / Linux):**
+2. **Via Built-In Python Setup Wizard or Agent Installer (zero Node.js, cross-platform Windows / macOS / Linux):**
 
    ```bash
+   # Guided first-time setup wizard (agents + GPU/Colab check + optional model download):
+   uvx --from "git+https://github.com/Misaka16384/stylus.git" stylus setup
+
+   # Direct Skill (`/stylus` + `/stylus-setup`) + MCP installation:
    uvx --from "git+https://github.com/Misaka16384/stylus.git" stylus install-agent --agent auto --with-mcp
    # Or target specific agents: --agent claude,antigravity,codex,cursor,copilot,windsurf,opencode,generic,all
    ```
@@ -157,6 +198,17 @@ eebea89aa842485e1545c19821960600bd6cfb6e582c742afb234d678daa43ea  comet-3.6-B-12
 
 ### Download & Verify Comet LoRA Weights
 
+**Option 0 (Recommended — Built-In Cross-Platform Downloader, Windows / macOS / Linux):**
+
+```bash
+# Auto-selects Base quant (IQ4_XS / Q4_K_M), downloads & SHA-256-verifies both Comet LoRAs + google/gemma-4-12B Base to models/base.gguf
+stylus download-models --quant auto
+# Preview planned downloads without touching disk:
+stylus download-models --quant auto --dry-run
+```
+
+*(Also available interactively inside `stylus setup`.)*
+
 **Option A — One-command via GitHub CLI (`gh`):**
 
 ```bash
@@ -191,7 +243,7 @@ Get-FileHash models\loras\comet-3.7-L-12B-f16.gguf, models\loras\comet-3.6-B-12B
 
 > **CRITICAL — Base Checkpoint ONLY:** Always use **`google/gemma-4-12B` Base** (Apache-2.0, ungated) — **NEVER** `gemma-4-12B-it`! Comet LoRAs are trained strictly on the Base model's completion distribution; loading an instruction-tuned (`-it`) checkpoint degrades prose fidelity and placeholder conservation.
 
-Download a quantized GGUF of **`google/gemma-4-12B` Base** (e.g., from `Xylolabs/gemma-4-12B-GGUF`) matching your VRAM/RAM tier and place or symlink it at `models/base.gguf` *(or pass `--model <path>` to `stylus serve-cmd`)*:
+`stylus download-models --quant auto` automatically fetches the right quantized **`google/gemma-4-12B` Base** GGUF directly to `models/base.gguf` (no symlinks required on Windows). To download manually (e.g., from `Xylolabs/gemma-4-12B-GGUF`), place or symlink it at `models/base.gguf` *(or pass `--model <path>` to `stylus serve-cmd`)*:
 
 ```bash
 mkdir -p models
@@ -248,7 +300,8 @@ Ollama `>= 0.34.1` removed Modelfile `ADAPTER` support. Run **`llama-server` (`l
 ### Install & Launch `llama-server`
 
 - **macOS (Apple Silicon / Metal):** `brew install llama.cpp` *(Metal enabled automatically)*.
-- **Windows / Linux:** Download the official prebuilt `llama.cpp` GitHub Release (`cuda` for NVIDIA, `vulkan` for AMD/Intel GPUs — no ROCm needed, or CPU) and add to `PATH`, or build with CMake (`-DGGML_CUDA=ON`, `-DGGML_VULKAN=ON`, or `-DGGML_HIP=ON`).
+- **Windows:** `winget install ggml.llamacpp` or download the official prebuilt `llama.cpp` CUDA/Vulkan GitHub Release `.zip` and add it to `PATH`.
+- **Linux:** Download the official prebuilt `llama.cpp` GitHub Release tarball (`cuda` for NVIDIA, `vulkan` for AMD/Intel GPUs — no ROCm needed, or CPU) and add to `PATH`, or build with CMake (`-DGGML_CUDA=ON`, `-DGGML_VULKAN=ON`, or `-DGGML_HIP=ON`).
 
 Generate the exact launch command for your hardware preset and shell (`--shell auto` selects PowerShell on Windows and POSIX on macOS/Linux):
 
@@ -356,7 +409,7 @@ export HF_TOKEN="hf_..."
 stylus draft --backend hf_space --base-url https://<user>-<space>.hf.space --style prl --n 4 --input skeleton.txt
 ```
 
-To use HF Spaces with `stylus-mcp` and `stylus detect-env`, set `serving.backend: hf_space` and `serving.base_url: "https://<user>-<space>.hf.space"` in a custom `styles.yaml` (passed via `stylus-mcp --config` or `ASR_CONFIG`).
+To use HF Spaces with `stylus-mcp` and `stylus detect-env`, set `serving.backend: hf_space` and `serving.base_url: "https://<user>-<space>.hf.space"` in a custom `styles.yaml` (passed via `stylus-mcp --config` or `STYLUS_CONFIG` / `ASR_CONFIG`).
 
 ---
 
@@ -365,9 +418,12 @@ To use HF Spaces with `stylus-mcp` and `stylus detect-env`, set `serving.backend
 All CLI commands normalize UTF-8 and LF/CRLF line endings automatically across Windows, macOS, and Linux. Every `stylus` command works identically under the backward-compatible `asr` alias.
 
 ```bash
-# Version, organized help panels, workspace/server check, configured styles & cross-platform agent skill/MCP installer
+# Version, organized help panels, first-time wizard, model downloader, workspace/hardware check & agent installer
 stylus --version
 stylus --help
+stylus setup [--non-interactive] [--agent auto|...] [--backend auto|local|colab|hf_space|phase1_only] \
+  [--quant auto|Q4_K_M|IQ4_XS|Q3_K_M] [--with-mcp | --no-mcp] [--download | --no-download] [--dry-run] [--json]
+stylus download-models [--quant auto|Q4_K_M|IQ4_XS|Q3_K_M] [--dry-run] [--json]
 stylus detect-env [WORKSPACE] [--no-check-server] [--json | --no-json]
 stylus styles [--json]
 stylus install-agent [--agent auto|claude|antigravity|codex|cursor|copilot|windsurf|opencode|generic|all] \

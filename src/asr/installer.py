@@ -20,6 +20,12 @@ _REPO_SKILL_PATH = (
     if len(Path(__file__).resolve().parents) >= 3
     else _PACKAGED_SKILL_PATH
 )
+_PACKAGED_SETUP_SKILL_PATH = _PACKAGE_DIR / "_data" / "SKILL_SETUP.md"
+_REPO_SETUP_SKILL_PATH = (
+    Path(__file__).resolve().parents[2] / "skills" / "stylus-setup" / "SKILL.md"
+    if len(Path(__file__).resolve().parents) >= 3
+    else _PACKAGED_SETUP_SKILL_PATH
+)
 
 CONCRETE_AGENTS: tuple[str, ...] = (
     "claude",
@@ -60,6 +66,7 @@ class AgentInstallAction:
     skill_status: str  # "installed" | "updated" | "unchanged" | "dry_run"
     mcp_path: str | None = None
     mcp_status: str | None = None  # "created" | "merged" | "unchanged" | "dry_run" | None
+    extra_skill_paths: list[str] = field(default_factory=list)
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -101,6 +108,15 @@ def resolve_packaged_skill_path() -> Path:
         "Stylus SKILL.md not found in repository or wheel data "
         f"({_REPO_SKILL_PATH}, {_PACKAGED_SKILL_PATH})."
     )
+
+
+def resolve_packaged_setup_skill_path() -> Path | None:
+    """Resolve companion `stylus-setup/SKILL.md` (git checkout first, then wheel `_data/SKILL_SETUP.md`), or `None` if absent."""
+    if _REPO_SETUP_SKILL_PATH.is_file():
+        return _REPO_SETUP_SKILL_PATH
+    if _PACKAGED_SETUP_SKILL_PATH.is_file():
+        return _PACKAGED_SETUP_SKILL_PATH
+    return None
 
 
 def skill_target_path(agent: str, scope: str, *, home_dir: Path, workspace: Path) -> Path:
@@ -315,8 +331,9 @@ def install_agent_integrations(
     dry_run: bool = False,
     home_dir: Path | None = None,
     skill_source: Path | None = None,
+    setup_skill_source: Path | None = None,
 ) -> AgentInstallReport:
-    """Install Stylus `SKILL.md` (and optionally MCP config) for one or more coding agents."""
+    """Install Stylus `SKILL.md` (plus companion `stylus-setup/SKILL.md` when available) and optional MCP config."""
     scope_norm = scope.strip().lower()
     if scope_norm not in VALID_SCOPES:
         raise ValueError(f"Invalid --scope '{scope}'. Expected one of: {', '.join(VALID_SCOPES)}.")
@@ -330,10 +347,27 @@ def install_agent_integrations(
         raise FileNotFoundError(f"Source SKILL.md not found: {src_skill}")
     skill_content = src_skill.read_text(encoding="utf-8")
 
+    src_setup_skill = (
+        setup_skill_source
+        if setup_skill_source is not None
+        else resolve_packaged_setup_skill_path()
+    )
+    setup_skill_content = (
+        src_setup_skill.read_text(encoding="utf-8")
+        if src_setup_skill is not None and src_setup_skill.is_file()
+        else None
+    )
+
     actions: list[AgentInstallAction] = []
     for agent_name in resolved:
         s_target = skill_target_path(agent_name, scope_norm, home_dir=home, workspace=ws)
         s_status = _install_skill_file(s_target, skill_content, dry_run=dry_run)
+
+        extra_skills: list[str] = []
+        if setup_skill_content is not None:
+            setup_target = s_target.parent.parent / "stylus-setup" / "SKILL.md"
+            _install_skill_file(setup_target, setup_skill_content, dry_run=dry_run)
+            extra_skills.append(str(setup_target))
 
         m_target: Path | None = None
         m_status: str | None = None
@@ -349,6 +383,7 @@ def install_agent_integrations(
                 skill_status=s_status,
                 mcp_path=str(m_target) if m_target is not None else None,
                 mcp_status=m_status,
+                extra_skill_paths=extra_skills,
             )
         )
 
@@ -375,6 +410,8 @@ def format_install_report_human(report: AgentInstallReport) -> str:
     lines.append(f"source skill: {report.source_skill}")
     for act in report.actions:
         lines.append(f"  [{act.agent}] skill ({act.skill_status}): {act.skill_path}")
+        for extra in act.extra_skill_paths:
+            lines.append(f"  [{act.agent}] setup ({act.skill_status}): {extra}")
         if act.mcp_path is not None:
             lines.append(f"  [{act.agent}] mcp   ({act.mcp_status}): {act.mcp_path}")
     lines.append("\nNative 1-command plugin installs:")

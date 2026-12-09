@@ -34,7 +34,7 @@ from asr.colab import (
 from asr.config import AppConfig, StyleProfile, load_config, resolve_default_config_path
 from asr.corpus.aiize_io import export_aiize_pack, gate_aiized_jsonl
 from asr.corpus.arxiv_harvester import harvest_corpus
-from asr.env import detect_environment
+from asr.env import detect_environment, format_environment_human
 from asr.installer import (
     VALID_AGENTS,
     VALID_SCOPES,
@@ -43,6 +43,11 @@ from asr.installer import (
 )
 from asr.masker import mask_text, unmask_text
 from asr.mentor_lint import lint_physics_prose
+from asr.models_dl import (
+    VALID_QUANTS,
+    download_models,
+    format_download_report_human,
+)
 from asr.pdf_render import render_pdf_pages
 from asr.physanchor import RefutedNodeError, export_physanchor_skeleton, list_physanchor_nodes
 from asr.pipeline import DraftResponse, draft_paragraph
@@ -56,6 +61,12 @@ from asr.rules import (
     save_paper_context,
 )
 from asr.scanner import scan_paper
+from asr.setup_wizard import (
+    VALID_SETUP_AGENTS,
+    VALID_SETUP_BACKENDS,
+    format_setup_report_human,
+    run_setup_wizard,
+)
 from asr.validator import validate_candidate
 
 PANEL_REVIEW = "Manuscript Review (Phase 1)"
@@ -490,50 +501,7 @@ def detect_env_cmd(
         typer.echo(json.dumps(report.to_dict(), indent=2, ensure_ascii=False))
         return
 
-    serving_backend = getattr(report, "serving_backend", "llama_server")
-    typer.echo(f"mode: {report.mode}")
-    typer.echo(f"workspace: {report.workspace_dir}")
-    if report.platform_os or report.arch:
-        typer.echo(f"platform: {' '.join(p for p in (report.platform_os, report.arch) if p)}")
-    if report.hardware_backend_hint:
-        typer.echo(f"backend hint: {report.hardware_backend_hint}")
-    if serving_backend != "hf_space":
-        typer.echo(f"llama-server: {report.llama_server_path or 'not found on PATH'}")
-    typer.echo(f"colab CLI: {report.colab_cli_path or 'not installed'}")
-    typer.echo(f"project rules: {report.project_rules_path or 'none'}")
-    typer.echo(f"pdf renderer: {report.pdf_renderer or 'not installed'}")
-    typer.echo(f"physanchor.toml: {report.physanchor_toml or 'none'}")
-    if report.physanchor_cli_installed:
-        ver = f" ({report.physanchor_version})" if report.physanchor_version else ""
-        typer.echo(f"physanchor CLI: {report.physanchor_cli_path or 'installed'}{ver}")
-    else:
-        typer.echo("physanchor CLI: not installed")
-    if check_server:
-        status = "reachable" if report.server_reachable else "unreachable"
-        if report.server_reachable and serving_backend == "hf_space":
-            extra = ", hf_space"
-        elif report.server_reachable and serving_backend == "openai_compat":
-            extra = ", openai_compat"
-        elif report.server_reachable:
-            extra = f", {len(report.server_lora_adapters)} LoRA(s)"
-        else:
-            extra = f", {serving_backend}" if serving_backend != "llama_server" else ""
-        typer.echo(f"server: {report.server_url} ({status}{extra})")
-    else:
-        backend_note = f", {serving_backend}" if serving_backend != "llama_server" else ""
-        typer.echo(f"server: {report.server_url} (not checked{backend_note})")
-    if report.recommended_workflow:
-        typer.echo("recommended workflow:")
-        for idx, step in enumerate(report.recommended_workflow, 1):
-            stripped = step.lstrip()
-            if stripped.startswith(f"{idx}."):
-                typer.echo(f"  {stripped}")
-            else:
-                typer.echo(f"  {idx}. {stripped}")
-    if report.notes:
-        typer.echo("notes:")
-        for note in report.notes:
-            typer.echo(f"  - {note}")
+    typer.echo(format_environment_human(report, check_server=check_server))
 
 
 @app.command("scan-paper", rich_help_panel=PANEL_REVIEW)
@@ -1400,6 +1368,284 @@ def install_agent_cmd(
         typer.echo(json.dumps(report.to_dict(), indent=2, ensure_ascii=False))
     else:
         typer.echo(format_install_report_human(report))
+
+
+@app.command("download-models", rich_help_panel=PANEL_SERVING)
+def download_models_cmd(
+    models_dir: Annotated[
+        Path,
+        typer.Option(
+            "--models-dir",
+            "-d",
+            help="Target directory for base.gguf and loras/*.gguf (default: 'models').",
+        ),
+    ] = Path("models"),
+    quant: Annotated[
+        str,
+        typer.Option(
+            "--quant",
+            "-q",
+            help="google/gemma-4-12B Base GGUF quant: auto | Q4_K_M | IQ4_XS | Q3_K_M.",
+        ),
+    ] = "auto",
+    base_repo: Annotated[
+        str,
+        typer.Option(
+            "--base-repo",
+            help="Hugging Face repo for google/gemma-4-12B Base GGUF (never -it!).",
+        ),
+    ] = DEFAULT_BASE_GGUF_REPO,
+    include_loras: Annotated[
+        bool,
+        typer.Option(
+            "--loras/--no-loras",
+            help="Download and SHA-256-verify Comet-3.7-L-12B (PRL) and Comet-3.6-B-12B (PRB/PRX) LoRAs.",
+        ),
+    ] = True,
+    include_base: Annotated[
+        bool,
+        typer.Option(
+            "--base/--no-base",
+            help="Download google/gemma-4-12B Base GGUF directly to <models-dir>/base.gguf.",
+        ),
+    ] = True,
+    force: Annotated[
+        bool,
+        typer.Option("--force", help="Re-download files even if already present and verified."),
+    ] = False,
+    dry_run: Annotated[
+        bool,
+        typer.Option("--dry-run", help="Preview planned download URLs, paths, and SHA-256 checks without writing files."),
+    ] = False,
+    as_json: Annotated[
+        bool,
+        typer.Option(
+            "--json/--no-json",
+            help="Emit structured JSON report, or concise human-readable summary (default: --no-json).",
+        ),
+    ] = False,
+) -> None:
+    """Download & SHA-256-verify Comet-3.7-L-12B / Comet-3.6-B-12B LoRAs and `google/gemma-4-12B` Base GGUF (pure Python)."""
+    valid_q_upper = {q.upper() for q in VALID_QUANTS}
+    if quant.strip().upper() not in valid_q_upper:
+        valid = ", ".join(VALID_QUANTS)
+        typer.echo(f"Error: invalid --quant '{quant}'. Expected one of: {valid}.", err=True)
+        raise typer.Exit(code=2)
+
+    last_reported: dict[str, int] = {}
+
+    def _progress(asset: str, written: int, total: int | None) -> None:
+        if as_json or dry_run:
+            return
+        step_bytes = 50 * 1024 * 1024
+        prev = last_reported.get(asset, -step_bytes)
+        if written - prev >= step_bytes or (total is not None and written >= total):
+            last_reported[asset] = written
+            mb = written / (1024 * 1024)
+            if total:
+                total_mb = total / (1024 * 1024)
+                pct = min(100.0, (written / total) * 100.0)
+                typer.echo(f"  [{asset}] {mb:.1f} / {total_mb:.1f} MiB ({pct:.0f}%)", err=True)
+            else:
+                typer.echo(f"  [{asset}] {mb:.1f} MiB downloaded...", err=True)
+
+    try:
+        report = download_models(
+            models_dir=models_dir,
+            include_loras=include_loras,
+            include_base=include_base,
+            quant=quant,
+            base_repo=base_repo,
+            force=force,
+            dry_run=dry_run,
+            progress_cb=_progress if (not as_json and not dry_run) else None,
+        )
+    except httpx.HTTPStatusError as exc:
+        typer.echo(
+            f"Error: model download failed with HTTP {exc.response.status_code} for {exc.request.url}.",
+            err=True,
+        )
+        raise typer.Exit(code=1)
+    except (httpx.HTTPError, ValueError, OSError) as exc:
+        typer.echo(f"Error: download-models failed: {exc}", err=True)
+        raise typer.Exit(code=1)
+
+    if as_json:
+        typer.echo(json.dumps(report.to_dict(), indent=2, ensure_ascii=False))
+    else:
+        typer.echo(format_download_report_human(report))
+
+
+@app.command("setup", rich_help_panel=PANEL_SERVING)
+def setup_cmd(
+    agent: Annotated[
+        str,
+        typer.Option(
+            "--agent",
+            "-a",
+            help=(
+                "Target agent(s): auto | claude | antigravity | codex | cursor | copilot | "
+                "windsurf | opencode | generic | all | skip (comma-separated supported)."
+            ),
+        ),
+    ] = "auto",
+    scope: Annotated[
+        str,
+        typer.Option(
+            "--scope",
+            "-s",
+            help="Agent install scope: user (default) | project (inside --workspace).",
+        ),
+    ] = "user",
+    workspace: Annotated[
+        Path,
+        typer.Option(
+            "--workspace",
+            "-w",
+            help="Project workspace directory when --scope project is used (default: '.').",
+        ),
+    ] = Path("."),
+    backend: Annotated[
+        str,
+        typer.Option(
+            "--backend",
+            "-b",
+            help="Phase-2 compute path: auto | local | colab | hf_space | phase1_only.",
+        ),
+    ] = "auto",
+    quant: Annotated[
+        str,
+        typer.Option(
+            "--quant",
+            "-q",
+            help="Base GGUF quantization for local/colab: auto | Q4_K_M | IQ4_XS | Q3_K_M.",
+        ),
+    ] = "auto",
+    models_dir: Annotated[
+        Path,
+        typer.Option(
+            "--models-dir",
+            "-d",
+            help="Directory for local GGUF weights when downloading (default: 'models').",
+        ),
+    ] = Path("models"),
+    base_repo: Annotated[
+        str,
+        typer.Option(
+            "--base-repo",
+            help="Hugging Face repo for google/gemma-4-12B Base GGUF.",
+        ),
+    ] = DEFAULT_BASE_GGUF_REPO,
+    with_mcp: Annotated[
+        bool,
+        typer.Option(
+            "--with-mcp/--no-mcp",
+            help="Non-destructively wire mcpServers.stylus into target agent MCP config (default: --with-mcp).",
+        ),
+    ] = True,
+    download: Annotated[
+        bool,
+        typer.Option(
+            "--download/--no-download",
+            help="Download Comet LoRAs + Base GGUF when backend is local (default: --no-download in non-interactive mode).",
+        ),
+    ] = False,
+    dry_run: Annotated[
+        bool,
+        typer.Option(
+            "--dry-run",
+            help="Preview planned agent installs and model downloads without writing any files.",
+        ),
+    ] = False,
+    non_interactive: Annotated[
+        bool,
+        typer.Option(
+            "--non-interactive",
+            help="Run with zero interactive prompts using CLI flags and hardware auto-detection.",
+        ),
+    ] = False,
+    config_path: Annotated[
+        Optional[Path],
+        typer.Option("--config", "-c", help="Optional path to styles.yaml config."),
+    ] = None,
+    as_json: Annotated[
+        bool,
+        typer.Option(
+            "--json/--no-json",
+            help="Emit structured JSON report (implies --non-interactive) or human-readable output.",
+        ),
+    ] = False,
+) -> None:
+    """Interactive or scripted first-time setup wizard for agents, MCP, GPU/Colab triage, and Comet-12B weights."""
+    scope_norm = scope.strip().lower()
+    if scope_norm not in VALID_SCOPES:
+        valid = ", ".join(VALID_SCOPES)
+        typer.echo(f"Error: invalid --scope '{scope}'. Expected one of: {valid}.", err=True)
+        raise typer.Exit(code=2)
+
+    backend_norm = backend.strip().lower()
+    if backend_norm not in VALID_SETUP_BACKENDS:
+        valid = ", ".join(VALID_SETUP_BACKENDS)
+        typer.echo(f"Error: invalid --backend '{backend}'. Expected one of: {valid}.", err=True)
+        raise typer.Exit(code=2)
+
+    if quant.strip().upper() not in {q.upper() for q in VALID_QUANTS}:
+        valid = ", ".join(VALID_QUANTS)
+        typer.echo(f"Error: invalid --quant '{quant}'. Expected one of: {valid}.", err=True)
+        raise typer.Exit(code=2)
+
+    tokens = [tok.strip().lower() for tok in agent.split(",") if tok.strip()]
+    invalid_agents = [tok for tok in tokens if tok not in VALID_SETUP_AGENTS]
+    if not tokens or invalid_agents or ("skip" in tokens and len(tokens) > 1):
+        valid = ", ".join(VALID_SETUP_AGENTS)
+        bad = ", ".join(invalid_agents) if invalid_agents else repr(agent)
+        typer.echo(f"Error: invalid --agent {bad}. Expected one or more of: {valid}.", err=True)
+        raise typer.Exit(code=2)
+
+    if scope_norm == "project" and workspace.exists() and not workspace.is_dir():
+        typer.echo(f"Error: expected a workspace directory but got a file: {workspace}", err=True)
+        raise typer.Exit(code=1)
+
+    if config_path is not None:
+        _load_cfg(config_path)
+
+    interactive = (not non_interactive) and (not as_json)
+
+    def _prompt(msg: str) -> str:
+        typer.echo(msg, nl=False)
+        return input()
+
+    try:
+        report = run_setup_wizard(
+            interactive=interactive,
+            agent=agent,
+            scope=scope_norm,
+            workspace=workspace,
+            backend=backend_norm,
+            quant=quant,
+            with_mcp=with_mcp,
+            download=download,
+            dry_run=dry_run,
+            models_dir=models_dir,
+            base_repo=base_repo,
+            config_path=config_path,
+            prompt_fn=_prompt if interactive else None,
+            echo_fn=typer.echo if interactive else None,
+        )
+    except httpx.HTTPStatusError as exc:
+        typer.echo(
+            f"Error: setup download failed with HTTP {exc.response.status_code} for {exc.request.url}.",
+            err=True,
+        )
+        raise typer.Exit(code=1)
+    except (FileNotFoundError, httpx.HTTPError, OSError, ValueError) as exc:
+        typer.echo(f"Error: setup failed: {exc}", err=True)
+        raise typer.Exit(code=1)
+
+    if as_json:
+        typer.echo(json.dumps(report.to_dict(), indent=2, ensure_ascii=False))
+    elif not interactive:
+        typer.echo(format_setup_report_human(report))
 
 
 colab_app = typer.Typer(

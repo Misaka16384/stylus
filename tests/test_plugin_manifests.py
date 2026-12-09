@@ -176,6 +176,7 @@ def test_antigravity_plugin_manifest_strict_schema() -> None:
     prompts = data["suggestedPrompts"]
     assert isinstance(prompts, list) and 1 <= len(prompts) <= 3
     assert all(isinstance(p, str) and p.strip() for p in prompts)
+    assert "Set up Stylus" in prompts[0]
 
     author = data["author"]
     assert isinstance(author, dict)
@@ -261,7 +262,14 @@ def test_codex_portable_plugin_manifest() -> None:
     assert data["repository"] == EXPECTED_REPO_URL
     assert data["license"] == EXPECTED_LICENSE
 
-    iface = data["extensions"]["com.openai"]["interface"]
+    openai_ext = data["extensions"]["com.openai"]
+    onboarding_skill = openai_ext.get("onboardingSkill")
+    assert onboarding_skill == "./skills/stylus-setup/SKILL.md"
+    assert _assert_safe_repo_asset(onboarding_skill) == (
+        REPO_ROOT / "skills" / "stylus-setup" / "SKILL.md"
+    ).resolve()
+
+    iface = openai_ext["interface"]
     assert iface["displayName"] == "Stylus"
     assert isinstance(iface["shortDescription"], str) and iface["shortDescription"].strip()
     assert isinstance(iface["longDescription"], str) and len(iface["longDescription"]) > len(
@@ -348,6 +356,11 @@ def test_all_referenced_relative_assets_exist_and_stay_inside_repo() -> None:
     resolved_paths = {_assert_safe_repo_asset(ref) for ref in asset_refs}
     assert resolved_paths == {(REPO_ROOT / "assets" / "logo.svg").resolve()}
 
+    onboarding_ref = portable["extensions"]["com.openai"]["onboardingSkill"]
+    assert _assert_safe_repo_asset(onboarding_ref) == (
+        REPO_ROOT / "skills" / "stylus-setup" / "SKILL.md"
+    ).resolve()
+
 
 def test_logo_svg_is_valid_1_to_1_square_vector() -> None:
     logo_path = REPO_ROOT / "assets" / "logo.svg"
@@ -372,18 +385,22 @@ def test_logo_svg_is_valid_1_to_1_square_vector() -> None:
                 )
 
 
-def test_skill_frontmatter_matches_directory_and_strict_spec() -> None:
-    skill_dir = REPO_ROOT / "skills" / "stylus"
+@pytest.mark.parametrize("skill_name", ["stylus", "stylus-setup"])
+def test_skill_frontmatter_matches_directory_and_strict_spec(skill_name: str) -> None:
+    skill_dir = REPO_ROOT / "skills" / skill_name
     skill_md = skill_dir / "SKILL.md"
-    assert skill_md.is_file(), "Canonical skill file skills/stylus/SKILL.md must exist"
+    assert skill_md.is_file(), f"Canonical skill file skills/{skill_name}/SKILL.md must exist"
     assert not (REPO_ROOT / "skills" / "academic-style-rewriter").exists(), (
         "Legacy skills/academic-style-rewriter directory should not exist"
     )
 
     frontmatter = _parse_skill_frontmatter(skill_md)
-    assert frontmatter.get("name") == skill_dir.name == "stylus"
+    assert frontmatter.get("name") == skill_dir.name == skill_name
     assert KEBAB_NAME_RE.fullmatch(frontmatter["name"])
 
     description = frontmatter.get("description")
     assert isinstance(description, str) and description.strip()
     assert len(description) <= 1024
+    assert frontmatter.get("license") == EXPECTED_LICENSE
+    compatibility = frontmatter.get("compatibility")
+    assert isinstance(compatibility, str) and compatibility.strip()

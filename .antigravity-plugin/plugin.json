@@ -6,9 +6,9 @@
   "version": "4.1.2",
   "logo": "assets/logo.svg",
   "suggestedPrompts": [
+    "Set up Stylus for my machine (check GPU/Colab and Comet-12B readiness)",
     "Review this LaTeX physics manuscript for notation consistency, narrative flow, and figure/PDF typesetting readability using Stylus.",
-    "Draft this theoretical physics paragraph in PRL style with Style-First selection and semantic conservation audit via Stylus.",
-    "Inspect the LaTeX build log for undefined citations, overfull hboxes, and typesetting regressions with Stylus."
+    "Draft this theoretical physics paragraph in PRL style with Style-First selection and semantic conservation audit via Stylus."
   ],
   "author": {
     "name": "Misaka16384",

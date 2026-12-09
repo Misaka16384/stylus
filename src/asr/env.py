@@ -12,6 +12,7 @@ configured local inference server (`/health` and `/lora-adapters`) without ever 
 
 from __future__ import annotations
 
+import ctypes
 import os
 import platform
 import shutil
@@ -43,6 +44,7 @@ class EnvReport:
     recommended_workflow: list[str] = field(default_factory=list)
     notes: list[str] = field(default_factory=list)
     platform_os: str = ""
+    os_name: str = ""
     arch: str = ""
     llama_server_path: str | None = None
     hardware_backend_hint: str = ""
@@ -50,9 +52,27 @@ class EnvReport:
     project_rules_path: str | None = None
     pdf_renderer: str | None = None
     colab_cli_path: str | None = None
+    gpu_name: str | None = None
+    gpu_vram_gb: float | None = None
+    system_ram_gb: float | None = None
+    llama_install_hint: str = ""
+    local_models: dict[str, bool] = field(default_factory=dict)
+    phase1_ready: bool = True
+    recommended_backend: str = ""
+    recommended_quant: str = "Q4_K_M"
+    recommended_preset: str = "default"
+
+    def __post_init__(self) -> None:
+        if not self.os_name and self.platform_os:
+            self.os_name = self.platform_os
+        elif not self.platform_os and self.os_name:
+            self.platform_os = self.os_name
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
+
+
+EnvironmentReport = EnvReport
 
 
 def _find_physanchor_toml(start_dir: Path) -> Path | None:
@@ -109,6 +129,206 @@ def _detect_hardware_backend_hint(platform_os: str, arch: str) -> str:
         )
 
     return f"{platform_os or 'Unknown OS'} ({arch or 'unknown arch'}) -> CUDA / Vulkan / CPU"
+
+
+def _probe_nvidia_gpu(timeout: float = 3.0) -> tuple[str | None, float | None]:
+    """Probe NVIDIA GPU name and max VRAM (GB) via `nvidia-smi` without ever raising."""
+    nvidia_smi = shutil.which("nvidia-smi")
+    if not nvidia_smi:
+        return None, None
+
+    try:
+        proc = subprocess.run(
+            [
+                nvidia_smi,
+                "--query-gpu=name,memory.total",
+                "--format=csv,noheader,nounits",
+            ],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=timeout,
+            check=False,
+        )
+    except (subprocess.TimeoutExpired, OSError, ValueError):
+        return None, None
+
+    if proc.returncode != 0 or not proc.stdout:
+        return None, None
+
+    best_name: str | None = None
+    best_vram_gb: float | None = None
+    for raw_line in proc.stdout.splitlines():
+        line = raw_line.strip()
+        if not line or "," not in line:
+            continue
+        name_part, mem_part = line.rsplit(",", 1)
+        gpu_name = name_part.strip()
+        mem_text = mem_part.strip()
+        try:
+            mem_mib = float(mem_text)
+        except ValueError:
+            continue
+        if mem_mib <= 0:
+            continue
+        vram_gb = round(mem_mib / 1024.0, 2)
+        if best_vram_gb is None or vram_gb > best_vram_gb:
+            best_name = gpu_name or None
+            best_vram_gb = vram_gb
+
+    return best_name, best_vram_gb
+
+
+def _probe_system_ram_gb(platform_os: str, timeout: float = 3.0) -> float | None:
+    """Probe total physical system RAM (GB) using stdlib-only OS interfaces without ever raising."""
+    os_low = platform_os.lower()
+    try:
+        if os_low == "linux":
+            meminfo = Path("/proc/meminfo")
+            if not meminfo.is_file():
+                return None
+            for line in meminfo.read_text(encoding="utf-8", errors="replace").splitlines():
+                if line.startswith("MemTotal:"):
+                    parts = line.split()
+                    if len(parts) >= 2:
+                        mem_kb = int(parts[1])
+                        if mem_kb > 0:
+                            return round(mem_kb / (1024.0 * 1024.0), 2)
+            return None
+
+        if os_low == "darwin":
+            proc = subprocess.run(
+                ["sysctl", "-n", "hw.memsize"],
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=timeout,
+                check=False,
+            )
+            if proc.returncode == 0 and proc.stdout.strip():
+                mem_bytes = int(proc.stdout.strip())
+                if mem_bytes > 0:
+                    return round(mem_bytes / (1024.0**3), 2)
+            return None
+
+        if os_low == "windows":
+            windll = getattr(ctypes, "windll", None)
+            if windll is None:
+                return None
+
+            class _MemoryStatusEx(ctypes.Structure):
+                _fields_ = [
+                    ("dwLength", ctypes.c_ulong),
+                    ("dwMemoryLoad", ctypes.c_ulong),
+                    ("ullTotalPhys", ctypes.c_ulonglong),
+                    ("ullAvailPhys", ctypes.c_ulonglong),
+                    ("ullTotalPageFile", ctypes.c_ulonglong),
+                    ("ullAvailPageFile", ctypes.c_ulonglong),
+                    ("ullTotalVirtual", ctypes.c_ulonglong),
+                    ("ullAvailVirtual", ctypes.c_ulonglong),
+                    ("ullAvailExtendedVirtual", ctypes.c_ulonglong),
+                ]
+
+            stat = _MemoryStatusEx()
+            stat.dwLength = ctypes.sizeof(_MemoryStatusEx)
+            if windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(stat)) and stat.ullTotalPhys > 0:
+                return round(stat.ullTotalPhys / (1024.0**3), 2)
+            return None
+    except (OSError, ValueError, AttributeError, subprocess.TimeoutExpired):
+        return None
+
+    return None
+
+
+def _build_llama_install_hint(platform_os: str) -> str:
+    """Return an OS-specific install hint for `llama-server` (`ggml-org/llama.cpp`)."""
+    os_low = platform_os.lower()
+    if os_low == "darwin":
+        return "brew install llama.cpp"
+    if os_low == "windows":
+        return (
+            "winget install ggml.llamacpp  (or download a prebuilt CUDA/Vulkan zip from "
+            "https://github.com/ggml-org/llama.cpp/releases)"
+        )
+    if os_low == "linux":
+        return (
+            "Download a prebuilt CUDA/Vulkan tarball from "
+            "https://github.com/ggml-org/llama.cpp/releases and add `llama-server` to PATH"
+        )
+    return "Download a prebuilt binary from https://github.com/ggml-org/llama.cpp/releases"
+
+
+def _check_local_models(cfg: AppConfig, workspace_dir: Path) -> dict[str, bool]:
+    """Check whether configured base GGUF and Comet LoRA GGUFs exist under workspace or cwd."""
+    cwd = Path.cwd()
+
+    def _exists(path_str: str | None) -> bool:
+        if not path_str or not path_str.strip():
+            return False
+        candidate = Path(path_str).expanduser()
+        if candidate.is_absolute():
+            return candidate.is_file()
+        return (workspace_dir / candidate).is_file() or (cwd / candidate).is_file()
+
+    prl_path = cfg.styles["prl"].lora_path if "prl" in cfg.styles else None
+    prb_path = cfg.styles["prb_prx"].lora_path if "prb_prx" in cfg.styles else None
+    return {
+        "base_gguf": _exists(cfg.serving.base_model_gguf),
+        "prl_lora": _exists(prl_path),
+        "prb_lora": _exists(prb_path),
+    }
+
+
+def _recommend_compute_profile(
+    platform_os: str,
+    arch: str,
+    *,
+    gpu_vram_gb: float | None,
+    system_ram_gb: float | None,
+    colab_cli_path: str | None,
+) -> tuple[str, str, str]:
+    """Return `(recommended_backend, recommended_quant, recommended_preset)` from probed hardware."""
+    os_low = platform_os.lower()
+    arch_low = arch.lower()
+
+    if gpu_vram_gb is not None and gpu_vram_gb >= 11.0:
+        recommended_backend = "local_gpu_12gb"
+    elif gpu_vram_gb is not None and gpu_vram_gb >= 7.0:
+        recommended_backend = "local_gpu_8gb"
+    elif (
+        os_low == "darwin"
+        and arch_low in ("arm64", "aarch64")
+        and system_ram_gb is not None
+        and system_ram_gb >= 23.0
+    ):
+        recommended_backend = "apple_silicon_24gb"
+    elif (
+        os_low == "darwin"
+        and arch_low in ("arm64", "aarch64")
+        and system_ram_gb is not None
+        and system_ram_gb >= 15.0
+    ):
+        recommended_backend = "apple_silicon_16gb"
+    elif colab_cli_path is not None:
+        recommended_backend = "colab"
+    else:
+        recommended_backend = "colab_or_hf_space"
+
+    if recommended_backend in ("local_gpu_12gb", "apple_silicon_24gb", "colab"):
+        recommended_quant = "Q4_K_M"
+    else:
+        recommended_quant = "IQ4_XS"
+
+    preset_map = {
+        "local_gpu_12gb": "12gb",
+        "local_gpu_8gb": "8gb",
+        "apple_silicon_24gb": "default",
+        "apple_silicon_16gb": "apple-16gb",
+    }
+    recommended_preset = preset_map.get(recommended_backend, "cpu")
+    return recommended_backend, recommended_quant, recommended_preset
 
 
 def _probe_physanchor_version(cli_path: str, timeout: float = 2.0) -> tuple[str | None, str | None]:
@@ -287,7 +507,10 @@ def detect_environment(
     platform_os = platform.system()
     arch = platform.machine()
     llama_server_path = shutil.which("llama-server")
+    llama_install_hint = _build_llama_install_hint(platform_os)
     hardware_backend_hint = _detect_hardware_backend_hint(platform_os, arch)
+    gpu_name, gpu_vram_gb = _probe_nvidia_gpu(timeout=3.0)
+    system_ram_gb = _probe_system_ram_gb(platform_os, timeout=3.0)
 
     found_toml = _find_physanchor_toml(search_start)
     toml_str = str(found_toml) if found_toml is not None else None
@@ -349,8 +572,20 @@ def detect_environment(
             cfg = AppConfig()
 
     colab_cli_path = detect_colab_cli()
+    local_models = _check_local_models(cfg, search_start)
+    recommended_backend, recommended_quant, recommended_preset = _recommend_compute_profile(
+        platform_os,
+        arch,
+        gpu_vram_gb=gpu_vram_gb,
+        system_ram_gb=system_ram_gb,
+        colab_cli_path=colab_cli_path,
+    )
     backend_type = cfg.serving.backend
     notes.append(f"Host: {platform_os} ({arch}); backend hint: {hardware_backend_hint}.")
+    if gpu_name and gpu_vram_gb is not None:
+        notes.append(f"Detected NVIDIA GPU: {gpu_name} ({gpu_vram_gb:.1f} GB VRAM).")
+    if system_ram_gb is not None:
+        notes.append(f"Detected system RAM: {system_ram_gb:.1f} GB.")
     if backend_type == "hf_space":
         notes.append(
             "Configured serving backend: hf_space (remote Hugging Face Space; local llama-server is optional)."
@@ -414,4 +649,97 @@ def detect_environment(
         project_rules_path=rules_str,
         pdf_renderer=pdf_renderer_name,
         colab_cli_path=colab_cli_path,
+        gpu_name=gpu_name,
+        gpu_vram_gb=gpu_vram_gb,
+        system_ram_gb=system_ram_gb,
+        llama_install_hint=llama_install_hint,
+        local_models=local_models,
+        phase1_ready=True,
+        recommended_backend=recommended_backend,
+        recommended_quant=recommended_quant,
+        recommended_preset=recommended_preset,
     )
+
+
+def format_environment_human(report: EnvReport, *, check_server: bool = True) -> str:
+    """Format `EnvReport` concisely for interactive CLI users (`stylus detect-env --no-json`)."""
+    lines: list[str] = []
+    serving_backend = getattr(report, "serving_backend", "llama_server")
+    lines.append(f"mode: {report.mode}")
+    lines.append(f"workspace: {report.workspace_dir}")
+    if report.platform_os or report.arch:
+        lines.append(f"platform: {' '.join(p for p in (report.platform_os, report.arch) if p)}")
+
+    gpu_str = (
+        f"{report.gpu_name} ({report.gpu_vram_gb:.1f} GB VRAM)"
+        if report.gpu_name and report.gpu_vram_gb is not None
+        else (report.gpu_name or "none detected")
+    )
+    ram_str = f"{report.system_ram_gb:.1f} GB" if report.system_ram_gb is not None else "unknown"
+    lines.append(f"hardware: GPU={gpu_str} | RAM={ram_str}")
+
+    if report.hardware_backend_hint:
+        lines.append(f"backend hint: {report.hardware_backend_hint}")
+    if serving_backend != "hf_space":
+        lines.append(f"llama-server: {report.llama_server_path or 'not found on PATH'}")
+        if not report.llama_server_path and report.llama_install_hint:
+            lines.append(f"llama install hint: {report.llama_install_hint}")
+    lines.append(f"colab CLI: {report.colab_cli_path or 'not installed'}")
+
+    if report.local_models:
+        model_parts = [
+            f"{key}={'present' if present else 'missing'}"
+            for key, present in report.local_models.items()
+        ]
+        lines.append(f"local models: {', '.join(model_parts)}")
+
+    phase1_label = "ready" if report.phase1_ready else "unavailable"
+    lines.append(f"Phase 1 (Zero-GPU Review): {phase1_label}")
+    if report.recommended_backend:
+        lines.append(
+            f"Recommended Phase 2 backend: {report.recommended_backend} "
+            f"(quant={report.recommended_quant}, preset={report.recommended_preset})"
+        )
+
+    lines.append(f"project rules: {report.project_rules_path or 'none'}")
+    lines.append(f"pdf renderer: {report.pdf_renderer or 'not installed'}")
+    lines.append(f"physanchor.toml: {report.physanchor_toml or 'none'}")
+    if report.physanchor_cli_installed:
+        ver = f" ({report.physanchor_version})" if report.physanchor_version else ""
+        lines.append(f"physanchor CLI: {report.physanchor_cli_path or 'installed'}{ver}")
+    else:
+        lines.append("physanchor CLI: not installed")
+
+    if check_server:
+        status = "reachable" if report.server_reachable else "unreachable"
+        if report.server_reachable and serving_backend == "hf_space":
+            extra = ", hf_space"
+        elif report.server_reachable and serving_backend == "openai_compat":
+            extra = ", openai_compat"
+        elif report.server_reachable:
+            extra = f", {len(report.server_lora_adapters)} LoRA(s)"
+        else:
+            extra = f", {serving_backend}" if serving_backend != "llama_server" else ""
+        lines.append(f"server: {report.server_url} ({status}{extra})")
+    else:
+        backend_note = f", {serving_backend}" if serving_backend != "llama_server" else ""
+        lines.append(f"server: {report.server_url} (not checked{backend_note})")
+
+    lines.append(
+        "next step: Run `stylus setup` for interactive agent & Phase 2 compute setup "
+        "(or `stylus download-models --quant auto` for local Comet-12B weights)."
+    )
+
+    if report.recommended_workflow:
+        lines.append("recommended workflow:")
+        for idx, step in enumerate(report.recommended_workflow, 1):
+            stripped = step.lstrip()
+            if stripped.startswith(f"{idx}."):
+                lines.append(f"  {stripped}")
+            else:
+                lines.append(f"  {idx}. {stripped}")
+    if report.notes:
+        lines.append("notes:")
+        for note in report.notes:
+            lines.append(f"  - {note}")
+    return "\n".join(lines)

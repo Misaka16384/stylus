@@ -21,6 +21,7 @@
   ],
   "extensions": {
     "com.openai": {
+      "onboardingSkill": "./skills/stylus-setup/SKILL.md",
       "interface": {
         "displayName": "Stylus",
         "shortDescription": "LaTeX readability reviewer & PRL/PRB drafting engine for physics manuscripts.",
