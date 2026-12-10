@@ -35,7 +35,7 @@ from asr.masker import extract_placeholders, mask_text
 from asr.mentor_lint import lint_physics_prose
 from asr.pdf_render import render_pdf_pages
 from asr.physanchor import RefutedNodeError, export_physanchor_skeleton
-from asr.pipeline import draft_paragraph
+from asr.pipeline import BatchDraftItem, draft_batch, draft_paragraph, redraft_paragraph
 from asr.rules import (
     PaperContext,
     ProjectRules,
@@ -54,6 +54,42 @@ def _normalize_text_input(text: str) -> str:
     return text.replace("\r\n", "\n").replace("\r", "\n")
 
 
+def _merge_forbidden_terms(
+    explicit: list[str] | None,
+    loaded_rules: ProjectRules | None,
+    loaded_ctx: PaperContext | None,
+) -> list[str] | None:
+    """Merge explicit `forbidden_terms` with `banned_phrases` and deprecated/rephrase keys from rules/context."""
+    merged: list[str] = []
+    seen: set[str] = set()
+
+    def _add(term: str) -> None:
+        cleaned = term.strip()
+        if not cleaned:
+            return
+        key = cleaned.lower()
+        if key not in seen:
+            seen.add(key)
+            merged.append(cleaned)
+
+    for item in explicit or ():
+        if isinstance(item, str):
+            _add(item)
+
+    if loaded_rules is not None or loaded_ctx is not None:
+        eff_rules, _, eff_approved = merge_rules_and_context(
+            rules=loaded_rules,
+            context=loaded_ctx,
+        )
+        if eff_rules is not None:
+            for phrase in eff_rules.banned_phrases:
+                _add(phrase)
+        for deprecated_key in eff_approved.keys():
+            _add(deprecated_key)
+
+    return merged or None
+
+
 def _resolve_tool_error_cls() -> type[Exception]:
     """Resolve `ToolError` on mcp 2.x / 1.x so MCP clients receive actionable messages."""
     for mod_name in ("mcp.server.mcpserver.exceptions", "mcp.server.fastmcp.exceptions"):
@@ -68,7 +104,10 @@ def _resolve_tool_error_cls() -> type[Exception]:
 
 
 def build_mcp_server(config_path: Path | None = None):
-    """Instantiate the Stylus MCP server exposing all 11 tools (supports mcp 2.x MCPServer and 1.x FastMCP)."""
+    """Instantiate the Stylus MCP server exposing all 13 tools (supports mcp 2.x MCPServer and 1.x FastMCP)."""
+    resolved_config_path = config_path or resolve_default_config_path()
+    cfg = load_config(resolved_config_path)
+
     try:
         from mcp.server.mcpserver import MCPServer as _ServerCls  # mcp >= 2.0
     except ImportError:
@@ -115,18 +154,20 @@ def build_mcp_server(config_path: Path | None = None):
                 _fail(f"Invalid project rules file ({rules_path}): {exc}")
         return loaded_rules, loaded_ctx
 
-    resolved_config_path = config_path or resolve_default_config_path()
-    cfg = load_config(resolved_config_path)
-
     server_kwargs: dict[str, str] = {}
     init_params = inspect.signature(_ServerCls.__init__).parameters
     if "instructions" in init_params:
         server_kwargs["instructions"] = (
-            "Stylus MCP server (11 deterministic tools) powered by Comet-3.7-L-12B (PRL) and "
-            "Comet-3.6-B-12B (PRB/PRX). Run Phase 1 whole-manuscript review "
-            "(detect_environment, scan_latex_paper, render_pdf_for_visual_review, check_latex_build) "
-            "before Phase 2 Style-First drafting (check_skeleton_draft, draft_latex_paragraph, "
-            "audit_latex_rewrite)."
+            "Stylus v4.3 MCP server (13 deterministic tools) powered by Comet-3.7-L-12B (PRL) and "
+            "Comet-3.6-B-12B (PRB/PRX). Run Phase 1 whole-manuscript review across Main+Appendix+SM "
+            "(detect_environment, list_styles, scan_latex_paper, render_pdf_for_visual_review, "
+            "check_latex_build) and Phase 1.5 physics causality/register cleanup before Phase 2 "
+            "Fidelity-Tiered Style-First drafting (physanchor_to_skeleton, check_skeleton_draft, "
+            "draft_latex_paragraph, redraft_latex_paragraph, draft_latex_batch, validate_latex_draft, "
+            "audit_latex_rewrite, mentor_lint_draft). Pick strictly from Tier-0 zero-drift candidates; "
+            "NEVER stuff dropped premises into manual (...) parentheses—call redraft_latex_paragraph "
+            "with missing_premises and forbidden_terms instead, or use draft_latex_batch with "
+            "adaptive_waves=True for multi-paragraph sections and Supplemental Material."
         )
     if "version" in init_params:
         server_kwargs["version"] = __version__
@@ -293,20 +334,33 @@ def build_mcp_server(config_path: Path | None = None):
         mix: str | None = None,
         locked_terms: list[str] | None = None,
         top_k: int | None = None,
+        original: str | None = None,
+        must_preserve: list[str] | None = None,
+        forbidden_terms: list[str] | None = None,
+        max_words: int | None = None,
+        adaptive_waves: bool = False,
+        auto_redraft: bool = True,
+        auto_lock_premises: bool = True,
     ) -> str:
         """Draft one journal-style LaTeX paragraph with Comet-3.7-L-12B (PRL) or Comet-3.6-B-12B (PRB/PRX) from Paragraph Skeleton IR.
 
-        Returns structured JSON with gated, losslessly unmasked candidates ranked by `style_penalty`,
-        repairability metadata, and epistemic warnings. Supports `selection_mode` (`style_first` |
-        `clean_first`), multi-adapter `mix` (e.g. `'prb_prx:2,prl:2'`), explicit `locked_terms`
-        (and inline `[[...]]` locking), and `top_k` truncation. Upstream agent MUST apply
-        Style-First / Minimal-Span Repair (never rewrite full sentences).
+        Returns structured JSON with fidelity-tiered (`fidelity_tier` 0/1/2), losslessly unmasked
+        candidates ranked by `(fidelity_tier, style_penalty, ...)`, drift alerts, repairability
+        metadata, and epistemic warnings. Automatically forwards `banned_phrases` and
+        `approved_rephrases` keys from `context_path`/`rules_path` into `forbidden_terms`, locks
+        mandatory premises (`auto_lock_premises=True`), and triggers 1 guided premise-inlining
+        redraft (`auto_redraft=True`) if round 1 yields zero Tier-0 candidates. Pick strictly from
+        Tier-0 candidates and NEVER stuff dropped premises into manual `(...)` parentheses.
         """
         _get_style(style)
         if top_k is not None and top_k < 1:
             _fail(f"top_k must be >= 1, got {top_k}.")
+        if max_words is not None and max_words < 1:
+            _fail(f"max_words must be >= 1, got {max_words}.")
         loaded_rules, loaded_ctx = _load_rules_ctx(rules_path, context_path)
         norm_skel = _normalize_text_input(skeleton)
+        norm_orig = _normalize_text_input(original) if original is not None else None
+        eff_forbidden = _merge_forbidden_terms(forbidden_terms, loaded_rules, loaded_ctx)
         try:
             resp = await draft_paragraph(
                 norm_skel,
@@ -316,6 +370,91 @@ def build_mcp_server(config_path: Path | None = None):
                 base_seed=seed,
                 locked_terms=locked_terms,
                 selection_mode=selection_mode,
+                mix=mix,
+                top_k=top_k,
+                original=norm_orig,
+                must_preserve=must_preserve,
+                auto_lock_premises=auto_lock_premises,
+                forbidden_terms=eff_forbidden,
+                max_words=max_words,
+                adaptive_waves=adaptive_waves,
+                auto_redraft=auto_redraft,
+            )
+        except httpx.ConnectError:
+            _fail(
+                f"Could not connect to inference server at {cfg.serving.base_url}. "
+                "Start llama-server (`stylus serve-cmd` / `asr serve-cmd`) or check serving.base_url in styles.yaml."
+            )
+        except httpx.TimeoutException:
+            _fail(
+                f"Inference server at {cfg.serving.base_url} timed out after "
+                f"{cfg.serving.timeout_seconds:g}s."
+            )
+        except httpx.HTTPStatusError as exc:
+            detail = exc.response.text.strip()[:240]
+            _fail(
+                f"Inference server at {cfg.serving.base_url} returned HTTP "
+                f"{exc.response.status_code}" + (f": {detail}" if detail else ".")
+            )
+        except KeyError as exc:
+            msg = exc.args[0] if exc.args else str(exc)
+            _fail(msg)
+        except (RuntimeError, ValueError) as exc:
+            _fail(str(exc))
+        payload = resp.to_dict()
+        if (loaded_rules is not None or loaded_ctx is not None) and resp.best_text:
+            eff_rules, eff_acronyms, _ = merge_rules_and_context(rules=loaded_rules, context=loaded_ctx)
+            payload["context_lint"] = lint_physics_prose(
+                resp.best_text,
+                is_raw_latex=True,
+                known_acronyms=eff_acronyms or None,
+                rules=eff_rules,
+            ).to_dict()
+        return json.dumps(payload, indent=2, ensure_ascii=False)
+
+    @mcp.tool()
+    async def redraft_latex_paragraph(
+        skeleton: str,
+        missing_premises: list[str],
+        style: str = "prl",
+        original: str | None = None,
+        forbidden_terms: list[str] | None = None,
+        locked_terms: list[str] | None = None,
+        max_words: int | None = None,
+        n: int = 4,
+        seed: int = 1042,
+        mix: str | None = None,
+        top_k: int | None = None,
+        context_path: str | None = None,
+        rules_path: str | None = None,
+    ) -> str:
+        """Guided premise-preserving redraft (回炉重排) — re-flows a paragraph natively through Comet with missing premises inlined into `[POINTS]` instead of stuffing manual `(...)` parenthetical patches."""
+        _get_style(style)
+        if n < 1:
+            _fail(f"n must be >= 1, got {n}.")
+        if top_k is not None and top_k < 1:
+            _fail(f"top_k must be >= 1, got {top_k}.")
+        if max_words is not None and max_words < 1:
+            _fail(f"max_words must be >= 1, got {max_words}.")
+        clean_missing = [p.strip() for p in (missing_premises or []) if isinstance(p, str) and p.strip()]
+        if not clean_missing:
+            _fail("missing_premises must contain at least one non-empty premise.")
+        loaded_rules, loaded_ctx = _load_rules_ctx(rules_path, context_path)
+        norm_skel = _normalize_text_input(skeleton)
+        norm_orig = _normalize_text_input(original) if original is not None else None
+        eff_forbidden = _merge_forbidden_terms(forbidden_terms, loaded_rules, loaded_ctx)
+        try:
+            resp = await redraft_paragraph(
+                norm_skel,
+                style,
+                cfg,
+                missing_premises=clean_missing,
+                original=norm_orig,
+                forbidden_terms=eff_forbidden,
+                locked_terms=locked_terms,
+                max_words=max_words,
+                n=n,
+                base_seed=seed,
                 mix=mix,
                 top_k=top_k,
             )
@@ -350,6 +489,112 @@ def build_mcp_server(config_path: Path | None = None):
                 rules=eff_rules,
             ).to_dict()
         return json.dumps(payload, indent=2, ensure_ascii=False)
+
+    @mcp.tool()
+    async def draft_latex_batch(
+        items: list[dict],
+        style: str = "prb_prx",
+        n: int = 4,
+        seed: int = 42,
+        concurrency: int | None = None,
+        adaptive_waves: bool = True,
+        wave_size: int = 2,
+        auto_redraft: bool = True,
+        context_path: str | None = None,
+        rules_path: str | None = None,
+    ) -> str:
+        """Bounded-concurrency batch drafting for multi-paragraph sections / SM on 8 GB single GPUs with adaptive wave early-stop and dynamic `n_predict`."""
+        _get_style(style)
+        if n < 1:
+            _fail(f"n must be >= 1, got {n}.")
+        if wave_size < 1:
+            _fail(f"wave_size must be >= 1, got {wave_size}.")
+        if concurrency is not None and concurrency < 1:
+            _fail(f"concurrency must be >= 1, got {concurrency}.")
+        if not isinstance(items, list) or not items:
+            _fail("items must be a non-empty list of batch item objects.")
+
+        loaded_rules, loaded_ctx = _load_rules_ctx(rules_path, context_path)
+        eff_forbidden = _merge_forbidden_terms(None, loaded_rules, loaded_ctx)
+
+        batch_items: list[BatchDraftItem] = []
+        for idx, raw in enumerate(items):
+            if not isinstance(raw, dict):
+                _fail(f"items[{idx}] must be a JSON object with a 'skeleton' field.")
+            raw_skel = raw.get("skeleton")
+            if not isinstance(raw_skel, str) or not raw_skel.strip():
+                _fail(f"items[{idx}] is missing a non-empty 'skeleton' string.")
+            item_id = str(raw.get("item_id") or f"item_{idx + 1}")
+            item_style = raw.get("style")
+            if item_style is not None:
+                if not isinstance(item_style, str) or not item_style.strip():
+                    _fail(f"items[{idx}].style must be a non-empty string if provided.")
+                _get_style(item_style)
+            item_orig = raw.get("original")
+            if item_orig is not None and not isinstance(item_orig, str):
+                _fail(f"items[{idx}].original must be a string if provided.")
+            item_max_words = raw.get("max_words")
+            if item_max_words is not None:
+                if isinstance(item_max_words, bool) or not isinstance(item_max_words, int) or item_max_words < 1:
+                    _fail(f"items[{idx}].max_words must be a positive integer if provided.")
+
+            def _opt_str_list(field_name: str) -> list[str] | None:
+                val = raw.get(field_name)
+                if val is None:
+                    return None
+                if not isinstance(val, list) or not all(isinstance(x, str) for x in val):
+                    _fail(f"items[{idx}].{field_name} must be a list of strings if provided.")
+                return [x for x in val if x.strip()] or None
+
+            batch_items.append(
+                BatchDraftItem(
+                    item_id=item_id,
+                    skeleton=_normalize_text_input(raw_skel),
+                    original=_normalize_text_input(item_orig) if item_orig is not None else None,
+                    style=item_style,
+                    locked_terms=_opt_str_list("locked_terms"),
+                    must_preserve=_opt_str_list("must_preserve"),
+                    forbidden_terms=_opt_str_list("forbidden_terms"),
+                    max_words=item_max_words,
+                )
+            )
+
+        try:
+            resp = await draft_batch(
+                batch_items,
+                style,
+                cfg,
+                n=n,
+                base_seed=seed,
+                concurrency=concurrency,
+                adaptive_waves=adaptive_waves,
+                wave_size=wave_size,
+                auto_redraft=auto_redraft,
+                forbidden_terms=eff_forbidden,
+            )
+        except httpx.ConnectError:
+            _fail(
+                f"Could not connect to inference server at {cfg.serving.base_url}. "
+                "Start llama-server (`stylus serve-cmd` / `asr serve-cmd`) or check serving.base_url in styles.yaml."
+            )
+        except httpx.TimeoutException:
+            _fail(
+                f"Inference server at {cfg.serving.base_url} timed out after "
+                f"{cfg.serving.timeout_seconds:g}s."
+            )
+        except httpx.HTTPStatusError as exc:
+            detail = exc.response.text.strip()[:240]
+            _fail(
+                f"Inference server at {cfg.serving.base_url} returned HTTP "
+                f"{exc.response.status_code}" + (f": {detail}" if detail else ".")
+            )
+        except KeyError as exc:
+            msg = exc.args[0] if exc.args else str(exc)
+            _fail(msg)
+        except (RuntimeError, ValueError) as exc:
+            _fail(str(exc))
+
+        return json.dumps(resp.to_dict(), indent=2, ensure_ascii=False)
 
     @mcp.tool()
     async def validate_latex_draft(
@@ -405,8 +650,9 @@ def build_mcp_server(config_path: Path | None = None):
         context_path: str | None = None,
         rules_path: str | None = None,
         locked_terms: list[str] | None = None,
+        strict_alerts: bool = True,
     ) -> str:
-        """Run deterministic cross-step audit (Original Draft <-> Final Candidate) with entity conservation, locked-term checks, drift alerts, mentor lint, context rephrases, and claim checklist."""
+        """Run deterministic cross-step audit (Original Draft <-> Final Candidate) with entity conservation, locked-term checks, 12 drift alert classes (9 high-risk hard-blockers under default `strict_alerts=True`), `fidelity_passed` / `missing_premises`, mentor lint, context rephrases, and claim checklist."""
         profile = _get_style(style)
         p_toml = Path(physanchor_toml) if physanchor_toml else None
         if p_toml is not None and not p_toml.exists():
@@ -424,6 +670,7 @@ def build_mcp_server(config_path: Path | None = None):
                 rules=loaded_rules,
                 context=loaded_ctx,
                 locked_terms=locked_terms,
+                strict_alerts=strict_alerts,
             )
         except (FileNotFoundError, OSError, ValueError, RuntimeError) as exc:
             _fail(f"Audit failed: {exc}")
@@ -496,7 +743,7 @@ def build_mcp_server(config_path: Path | None = None):
 def main() -> None:
     parser = argparse.ArgumentParser(
         description=(
-            "Stylus MCP server (stdio, 11 tools) — powered by Comet-3.7-L-12B / Comet-3.6-B-12B"
+            "Stylus MCP server (stdio, 13 tools) — powered by Comet-3.7-L-12B / Comet-3.6-B-12B"
         )
     )
     parser.add_argument(

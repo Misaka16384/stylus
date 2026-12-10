@@ -43,6 +43,7 @@ class ProjectRules:
     known_acronyms: list[str] = field(default_factory=list)
     known_symbols: list[str] = field(default_factory=list)
     allowed_compounds: list[str] = field(default_factory=list)  # exempt from coined-jargon warnings
+    allowed_jargon: list[str] = field(default_factory=list)  # exempt from R12/R13 non-academic jargon & shorthand warnings
     notation_rules: NotationRules = field(default_factory=NotationRules)
 
     def to_dict(self) -> dict[str, Any]:
@@ -90,6 +91,7 @@ class ProjectRules:
             known_acronyms=_str_list("known_acronyms"),
             known_symbols=_str_list("known_symbols"),
             allowed_compounds=_str_list("allowed_compounds"),
+            allowed_jargon=_str_list("allowed_jargon"),
             notation_rules=notation,
         )
 
@@ -105,6 +107,9 @@ class PaperContext:
     banned_phrases: list[str] = field(default_factory=list)
     preferred_terms: dict[str, str] = field(default_factory=dict)
     allowed_compounds: list[str] = field(default_factory=list)
+    allowed_jargon: list[str] = field(default_factory=list)
+    sm_divergent_symbols: list[str] = field(default_factory=list)
+    detected_non_academic_terms: list[str] = field(default_factory=list)
     notation_rules: NotationRules = field(default_factory=NotationRules)
     rules_path: str | None = None
 
@@ -121,6 +126,7 @@ class PaperContext:
             known_acronyms=list(self.known_acronyms),
             known_symbols=list(self.defined_symbols),
             allowed_compounds=list(self.allowed_compounds),
+            allowed_jargon=list(self.allowed_jargon),
             notation_rules=self.notation_rules,
         )
 
@@ -154,6 +160,13 @@ class PaperContext:
                 if str(k).strip() and str(v).strip()
             },
             allowed_compounds=[str(x).strip() for x in (raw.get("allowed_compounds") or []) if str(x).strip()],
+            allowed_jargon=[str(x).strip() for x in (raw.get("allowed_jargon") or []) if str(x).strip()],
+            sm_divergent_symbols=[
+                str(x).strip() for x in (raw.get("sm_divergent_symbols") or []) if str(x).strip()
+            ],
+            detected_non_academic_terms=[
+                str(x).strip() for x in (raw.get("detected_non_academic_terms") or []) if str(x).strip()
+            ],
             notation_rules=notation,
             rules_path=str(raw["rules_path"]) if raw.get("rules_path") else None,
         )
@@ -213,6 +226,7 @@ def merge_rules_and_context(
     acronyms: set[str] = set(extra_known_acronyms or ())
     symbols: list[str] = []
     compounds: list[str] = []
+    allowed_jargon: list[str] = []
     approved: dict[str, str] = {}
     upper_d = False
     max_eq: int | None = None
@@ -226,6 +240,7 @@ def merge_rules_and_context(
         acronyms.update(context.known_acronyms)
         symbols.extend(context.defined_symbols)
         compounds.extend(context.allowed_compounds)
+        allowed_jargon.extend(context.allowed_jargon)
         upper_d = upper_d or context.notation_rules.uppercase_dimension_d
         max_eq = context.notation_rules.max_chained_equalities
         src_path = context.rules_path
@@ -237,6 +252,7 @@ def merge_rules_and_context(
         acronyms.update(rules.known_acronyms)
         symbols.extend(rules.known_symbols)
         compounds.extend(rules.allowed_compounds)
+        allowed_jargon.extend(rules.allowed_jargon)
         upper_d = upper_d or rules.notation_rules.uppercase_dimension_d
         if rules.notation_rules.max_chained_equalities is not None:
             max_eq = rules.notation_rules.max_chained_equalities
@@ -250,6 +266,7 @@ def merge_rules_and_context(
         known_acronyms=sorted(acronyms),
         known_symbols=list(dict.fromkeys(symbols)),
         allowed_compounds=list(dict.fromkeys(compounds)),
+        allowed_jargon=list(dict.fromkeys(allowed_jargon)),
         notation_rules=NotationRules(
             uppercase_dimension_d=upper_d,
             max_chained_equalities=max_eq,

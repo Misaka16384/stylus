@@ -13,13 +13,18 @@ from typing import Any
 import pytest
 
 from asr.audit import (
+    HIGH_RISK_ALERT_CODES,
     AuditReport,
     SkeletonCheckReport,
     audit_draft,
     check_skeleton_drift,
+    evaluate_candidate_drift,
+    extract_mandatory_premises,
 )
 from asr.config import ValidationConfig
 from asr.env import EnvReport, _detect_hardware_backend_hint, detect_environment
+from asr.masker import mask_text
+from asr.validator import is_negated_in_clause, validate_candidate
 
 
 # ---------------------------------------------------------------------------
@@ -1072,5 +1077,515 @@ def test_audit_draft_locked_terms_pass_and_fail_missing_locked_term() -> None:
     data = json.loads(json.dumps(rep_fail.to_dict()))
     assert data["locked_terms"] == ["Kramers-Wannier", "chiral anomaly", "spin chain"]
     assert data["missing_locked_terms"] == ["Kramers-Wannier", "spin chain"]
+
+
+# ---------------------------------------------------------------------------
+# Stylus v4.3 Deterministic Anti-Drift & Fidelity Hard-Gate Tests
+# ---------------------------------------------------------------------------
+
+
+def test_v43_is_negated_in_clause_and_negated_certainty_zero_fp() -> None:
+    # 1. Direct unit checks on is_negated_in_clause across clause-local negation markers
+    negated_cases = [
+        ("Our scaling suggests---but does not prove---that a gap opens.", "prove"),
+        ("Our scaling suggests--but does not prove--that a gap opens.", "prove"),
+        ("Our scaling suggests, but does not prove, that a gap opens.", "prove"),
+        ("The calculation does not, however, rigorously prove the conjecture.", "prove"),
+        ("These numerics never prove a bulk gap.", "prove"),
+        ("Finite-size data cannot establish the thermodynamic limit.", "establish"),
+        ("Finite-size data can not rigorously confirm the bound.", "confirm"),
+        ("The study did not prove criticality.", "prove"),
+        ("The method will not guarantee uniqueness.", "guarantee"),
+        ("This ansatz would not rigorously establish the claim.", "establish"),
+        ("Without proving the theorem, we bound the spectrum.", "proving"),
+        ("This argument fails to conclusively prove the claim.", "prove"),
+        ("The scaling falls short of rigorously proving the gap.", "proving"),
+        ("The data neither proves nor confirms the transition.", "proves"),
+        ("The data neither proves nor confirms the transition.", "confirms"),
+        ("There is no exact solution in this sector.", "exact"),
+        ("The evidence hardly proves a continuous transition.", "proves"),
+        ("The scaling scarcely establishes a universal exponent.", "establishes"),
+        ("We rely on numerics rather than proving the bound.", "proving"),
+        ("Instead of rigorously confirming the claim, we test it.", "confirming"),
+        ("We employ a non-exact approximation.", "exact"),
+    ]
+    for sentence, target in negated_cases:
+        idx = sentence.index(target)
+        assert is_negated_in_clause(sentence, idx) is True, f"Expected negated for {target!r} in {sentence!r}"
+
+    # Positive (unnegated) cases including clause resets, no-go compounds, and additive `not only`
+    unnegated_cases = [
+        ("We do not assume PBC, but we prove the bound.", "prove"),
+        ("We do not assume PBC, and we conclusively prove the bound.", "prove"),
+        ("The numerics do not prove X; our theorem proves Y.", "proves"),
+        ("For no-go theorems we prove a spectral obstruction.", "prove"),
+        ("This work not only proves X, but also confirms Y.", "proves"),
+        ("This work not only proves X, but also confirms Y.", "confirms"),
+        ("Our numerical results rigorously prove a transition.", "prove"),
+    ]
+    for sentence, target in unnegated_cases:
+        idx = sentence.index(target)
+        assert is_negated_in_clause(sentence, idx) is False, f"Expected unnegated for {target!r} in {sentence!r}"
+
+    # 2. Verbatim "suggests---but does not prove---that" with [rigor: numerical] & [CAVEATS] -> ZERO alerts!
+    orig = (
+        "Our finite-size DMRG scaling suggests---but does not prove---that the bulk gap "
+        "remains nonzero for $L \\ge 16$."
+    )
+    skel = (
+        "[ROLE] result\n"
+        "[POINTS]\n"
+        "- [rigor: numerical] Finite-size DMRG scaling suggests---but does not prove---that "
+        "the bulk gap stays nonzero for $L \\ge 16$.\n"
+        "[CAVEATS]\n"
+        "- Numerical observation does not prove the thermodynamic limit.\n"
+    )
+    rep_audit = audit_draft(orig, orig, skeleton_text=skel)
+    assert rep_audit.hard_passed is True
+    assert rep_audit.fidelity_passed is True
+    assert rep_audit.high_alert_count == 0
+    assert not any(a.code == "CERTAINTY_INFLATION" for a in rep_audit.drift_alerts)
+
+    # Same zero-FP guarantee in validator.validate_candidate
+    vrep_clean = validate_candidate(mask_text(skel).masked, mask_text(orig).masked)
+    assert vrep_clean.passed is True
+    assert vrep_clean.certainty_inflation_flags == []
+
+    # Negated escalation verb (`does not demonstrate`) must also produce ZERO CERTAINTY_INFLATION
+    orig_esc = "Our numerical scaling suggests, yet does not demonstrate, a finite gap."
+    rep_esc_clean = audit_draft(orig_esc, orig_esc, skeleton_text=skel)
+    assert not any(a.code == "CERTAINTY_INFLATION" for a in rep_esc_clean.drift_alerts)
+
+    # 3. Second unnegated occurrence in the same paragraph MUST STILL BE CAUGHT (finditer, not first search!)
+    cand_second_unneg = (
+        "Our finite-size DMRG scaling suggests---but does not prove---that the bulk gap "
+        "remains nonzero for $L \\ge 16$, and our analysis proves it conclusively."
+    )
+    rep_second = audit_draft(orig, cand_second_unneg, skeleton_text=skel)
+    assert any(a.code == "CERTAINTY_INFLATION" and a.severity == "high" for a in rep_second.drift_alerts)
+    vrep_second = validate_candidate(mask_text(skel).masked, mask_text(cand_second_unneg).masked)
+    assert "proves" in vrep_second.certainty_inflation_flags
+    assert "conclusively" in vrep_second.certainty_inflation_flags
+
+    # 4. Dropping negation (`does not prove` -> `proves`) MUST fire BOTH CERTAINTY_INFLATION & NEGATION_SHIFT
+    cand_drop_neg = "Our finite-size DMRG scaling proves that the bulk gap remains nonzero for $L \\ge 16$."
+    rep_drop_neg = audit_draft(orig, cand_drop_neg, skeleton_text=skel)
+    codes_drop = {a.code for a in rep_drop_neg.drift_alerts}
+    assert "CERTAINTY_INFLATION" in codes_drop
+    assert "NEGATION_SHIFT" in codes_drop
+
+    # 5. Skeleton claiming [rigor: proof] on negated-prove source MUST still flag CERTAINTY_INFLATION
+    skel_bad_rigor = (
+        "[ROLE] result\n"
+        "[POINTS]\n"
+        "- [rigor: proof] Finite-size DMRG scaling suggests---but does not prove---that "
+        "the bulk gap stays nonzero for $L \\ge 16$.\n"
+        "- Scaling holds for $L \\ge 16$.\n"
+    )
+    skel_rep = check_skeleton_drift(orig, skel_bad_rigor)
+    assert any(a.code == "CERTAINTY_INFLATION" for a in skel_rep.drift_alerts)
+
+
+def test_v43_count_aware_quantifiers_and_new_condition_groups() -> None:
+    # 1. Count drops across all quantifier groups
+    count_drop_pairs = [
+        (
+            "The sum rule holds for all momenta $k$ and every band $n$.",
+            "The sum rule holds for all momenta $k$ and bands $n$.",
+        ),
+        (
+            "There exists a zero mode in some sectors and some defects host bound states.",
+            "There exists a zero mode in sectors and defects host bound states.",
+        ),
+        (
+            "The model has a unique ground state and a unique gap.",
+            "The model has a unique ground state and a gap.",
+        ),
+        (
+            "This condition is sufficient for stability and sufficient for gapping.",
+            "This condition is sufficient for stability and for gapping.",
+        ),
+        (
+            "Symmetry is necessary for the degeneracy and necessary for quantization.",
+            "Symmetry is necessary for the degeneracy and for quantization.",
+        ),
+        (
+            "There are at least two zero modes and at least one edge channel.",
+            "There are at least two zero modes and one edge channel.",
+        ),
+        (
+            "There are at most two zero modes and at most one edge channel.",
+            "There are at most two zero modes and one edge channel.",
+        ),
+    ]
+    for orig, cand in count_drop_pairs:
+        rep = audit_draft(orig, cand)
+        assert any(
+            a.code == "QUANTIFIER_SHIFT" and a.severity == "high" for a in rep.drift_alerts
+        ), f"Expected count-aware QUANTIFIER_SHIFT for {orig!r} -> {cand!r}"
+
+    # Exact-count mismatch (1 -> 2) on exclusivity/uniqueness/sufficiency/necessity
+    rep_inc_unique = audit_draft(
+        "The model has a unique ground state and a finite gap.",
+        "The model has a unique ground state and a unique finite gap.",
+    )
+    assert any(a.code == "QUANTIFIER_SHIFT" for a in rep_inc_unique.drift_alerts)
+
+    # Clean negated quantifiers & iff equivalence -> ZERO false alarms
+    clean_pairs = [
+        (
+            "This anomaly does not necessarily imply a unique ground state and does not always close the gap.",
+            "This anomaly does not necessarily imply a unique ground state and does not always close the gap.",
+        ),
+        (
+            "The ground state is gapped if and only if $d \\mid N$.",
+            "The ground state is gapped iff $d \\mid N$.",
+        ),
+        (
+            "All bulk modes are not always gapped.",
+            "Every bulk mode is not always gapped.",
+        ),
+    ]
+    for orig, cand in clean_pairs:
+        rep = audit_draft(orig, cand)
+        assert not any(
+            a.code == "QUANTIFIER_SHIFT" for a in rep.drift_alerts
+        ), f"Unexpected QUANTIFIER_SHIFT for {orig!r} -> {cand!r}"
+
+    # 2. All 4 new high-severity _CONDITION_GROUPS
+    dropped_cond_pairs = [
+        (
+            "The degeneracy arises whenever $d \\mid N$ unless perturbations are added.",
+            "The degeneracy arises for $d \\mid N$ with perturbations.",
+        ),
+        (
+            "The boundary anomaly vanishes when $p$ divides $q$ at commensurate filling.",
+            "The boundary anomaly vanishes for $p$ and $q$ at the filling.",
+        ),
+        (
+            "We obtain a variational upper bound for the single-quasiparticle excitation.",
+            "We obtain a variational estimate for the excitation.",
+        ),
+        (
+            "The upper bound holds for $L \\ge 4$.",
+            "The lower bound holds for $L \\ge 4$.",
+        ),
+        (
+            "Consider a translation-invariant, multiplicity-free, frustration-free, self-dual spectrum.",
+            "Consider a translation-invariant spectrum.",
+        ),
+        (
+            "For any square-free integer $N$ and reflection-invariant chain, the state is gapped.",
+            "For any integer $N$ and chain, the state is gapped.",
+        ),
+    ]
+    for orig, cand in dropped_cond_pairs:
+        rep = audit_draft(orig, cand)
+        assert any(
+            a.code == "DROPPED_CONDITION" and a.severity == "high" for a in rep.drift_alerts
+        ), f"Expected HIGH DROPPED_CONDITION for {orig!r} -> {cand!r}"
+
+    # Nominalized equivalence (`translation-invariant` -> `translation invariance`) -> ZERO DROPPED_CONDITION
+    rep_nom = audit_draft(
+        "Consider a translation-invariant and self-dual spin chain.",
+        "Consider a spin chain with translation invariance and self-duality.",
+    )
+    assert not any(a.code == "DROPPED_CONDITION" for a in rep_nom.drift_alerts)
+
+
+def test_v43_missing_math_qualifier_and_unpacked_controls() -> None:
+    orig = (
+        "We construct a $\\tau$-invariant, $G$-symmetric, $\\mathbb{Z}_{2}$-odd "
+        "$\\ell$-spin chain on a $1$-d ring at $n$-th order."
+    )
+
+    # 1. Clean natural unpacking within ~4-5 words + brace normalization -> ZERO MISSING_MATH_QUALIFIER
+    cand_unpacked = (
+        "On a $1$-d ring at $n$-th order, we construct a chain of $\\ell$ spins that is "
+        "invariant under $\\tau$, symmetric under $G$, and odd under $\\mathbb{Z}_2$."
+    )
+    rep_clean = audit_draft(orig, cand_unpacked)
+    assert rep_clean.hard_passed is True
+    assert not any(a.code == "MISSING_MATH_QUALIFIER" for a in rep_clean.drift_alerts)
+
+    # Nominalized unpacking (`$\tau$ invariance`, `spin-$\ell$`) -> ZERO MISSING_MATH_QUALIFIER
+    cand_nom = (
+        "On a $1$-d ring at $n$-th order, we construct a spin-$\\ell$ chain with $\\tau$ invariance, "
+        "$G$ symmetry, and odd $\\mathbb{Z}_2$ charge."
+    )
+    rep_nom = audit_draft(orig, cand_nom)
+    assert not any(a.code == "MISSING_MATH_QUALIFIER" for a in rep_nom.drift_alerts)
+
+    # 2. Dropping qualifiers while keeping bare math symbols -> HIGH MISSING_MATH_QUALIFIER
+    cand_dropped = (
+        "We construct a $\\tau$, $G$, $\\mathbb{Z}_2$, $\\ell$ chain on a $1$-d ring at $n$-th order."
+    )
+    rep_drop = audit_draft(orig, cand_dropped)
+    alert = next(a for a in rep_drop.drift_alerts if a.code == "MISSING_MATH_QUALIFIER")
+    assert alert.severity == "high"
+    assert "$\\tau$-invariant" in alert.original_matches
+    assert "$G$-symmetric" in alert.original_matches
+    assert "$\\mathbb{Z}_{2}$-odd" in alert.original_matches
+    assert "$\\ell$-spin" in alert.original_matches
+    assert "$1$-d" not in alert.original_matches
+    assert "$n$-th" not in alert.original_matches
+    assert "$\\tau$-invariant" in rep_drop.missing_premises
+    assert "MISSING_MATH_QUALIFIER" in rep_drop.claim_checklist[0].related_alerts
+
+    # 3. Detached across sentence boundary MUST STILL BE CAUGHT
+    rep_detached = audit_draft(
+        "We study a $\\tau$-invariant Hamiltonian.",
+        "We study an invariant Hamiltonian. Here $\\tau$ acts antiunitarily.",
+    )
+    assert any(a.code == "MISSING_MATH_QUALIFIER" and a.severity == "high" for a in rep_detached.drift_alerts)
+
+
+def test_v43_concept_substitution_and_clean_controls() -> None:
+    bad_pairs = [
+        (
+            "Our ansatz gives a variational upper bound on the single-quasiparticle excitation.",
+            "Our ansatz gives the exact bulk gap of the system.",
+        ),
+        (
+            "The ground-state multiplet forms a degenerate manifold.",
+            "The Hamiltonian exhibits a unique ground state at its minimum.",
+        ),
+        (
+            "The anomaly forbids a unique gapped symmetric phase.",
+            "The anomaly guarantees a unique gapped symmetric phase.",
+        ),
+        (
+            "The Lieb-Schultz-Mattis theorem rules out a unique gapped ground state.",
+            "The Lieb-Schultz-Mattis theorem admits a unique gapped ground state.",
+        ),
+        (
+            "This condition is sufficient for gaplessness.",
+            "This condition is necessary for gaplessness.",
+        ),
+        (
+            "This condition is necessary for gaplessness.",
+            "This condition is sufficient for gaplessness.",
+        ),
+    ]
+    for orig, cand in bad_pairs:
+        rep = audit_draft(orig, cand)
+        assert any(
+            a.code == "CONCEPT_SUBSTITUTION" and a.severity == "high" for a in rep.drift_alerts
+        ), f"Expected HIGH CONCEPT_SUBSTITUTION for {orig!r} -> {cand!r}"
+        assert rep.fidelity_passed is False
+
+    # Clean controls (must NOT trigger CONCEPT_SUBSTITUTION)
+    clean_pairs = [
+        (
+            "Our variational ansatz estimates the bulk gap.",
+            "Our variational ansatz approximates the bulk gap.",
+        ),
+        (
+            "The ground state is non-degenerate and sits at the energy minimum.",
+            "The ground state is nondegenerate and sits at the energy minimum.",
+        ),
+        (
+            "The anomaly rules out a unique gapped phase.",
+            "The anomaly does not guarantee a unique gapped phase.",
+        ),
+        (
+            "Condition A is both necessary and sufficient for stability.",
+            "Condition A is necessary and sufficient for stability.",
+        ),
+    ]
+    for orig, cand in clean_pairs:
+        rep = audit_draft(orig, cand)
+        assert not any(
+            a.code == "CONCEPT_SUBSTITUTION" for a in rep.drift_alerts
+        ), f"Unexpected CONCEPT_SUBSTITUTION for {orig!r} -> {cand!r}"
+
+
+def test_v43_entity_binding_shift_crosswire_vs_clean_restructuring() -> None:
+    orig = (
+        "At bond dimension $\\chi = 128$, the ground-state energy is $E_1 = -1.42$. "
+        "At bond dimension $\\chi = 256$, the ground-state energy is $E_2 = -1.45$."
+    )
+
+    # 1. Cross-wired math bindings -> HIGH ENTITY_BINDING_SHIFT
+    cand_swapped = (
+        "At bond dimension $\\chi = 128$, the ground-state energy is $E_2 = -1.45$. "
+        "At bond dimension $\\chi = 256$, the ground-state energy is $E_1 = -1.42$."
+    )
+    rep_swap = audit_draft(orig, cand_swapped)
+    assert rep_swap.hard_passed is True  # backward-compatible default strict_alerts=False
+    assert rep_swap.fidelity_passed is False
+    assert rep_swap.high_alert_count >= 1
+    assert any(a.code == "ENTITY_BINDING_SHIFT" and a.severity == "high" for a in rep_swap.drift_alerts)
+
+    rep_swap_strict = audit_draft(orig, cand_swapped, strict_alerts=True)
+    assert rep_swap_strict.hard_passed is False
+    assert rep_swap_strict.fidelity_passed is False
+    assert "high_drift_alert:ENTITY_BINDING_SHIFT" in rep_swap_strict.hard_errors
+
+    # 2. Cross-wired prose numbers -> HIGH ENTITY_BINDING_SHIFT
+    orig_num = "At 10 K, the excitation gap is 1.5 meV. At 20 K, the excitation gap is 0.8 meV."
+    cand_num_swap = "At 10 K, the excitation gap is 0.8 meV. At 20 K, the excitation gap is 1.5 meV."
+    rep_num_swap = audit_draft(orig_num, cand_num_swap)
+    assert any(a.code == "ENTITY_BINDING_SHIFT" and a.severity == "high" for a in rep_num_swap.drift_alerts)
+
+    # 3. Clean verbatim merge into one sentence -> ZERO ENTITY_BINDING_SHIFT
+    cand_merged = (
+        "At bond dimension $\\chi = 128$ the ground-state energy is $E_1 = -1.42$, "
+        "whereas at $\\chi = 256$ it reaches $E_2 = -1.45$."
+    )
+    rep_merged = audit_draft(orig, cand_merged)
+    assert not any(a.code == "ENTITY_BINDING_SHIFT" for a in rep_merged.drift_alerts)
+
+    # 4. Clean merge of S1+S2 intact alongside S3 -> ZERO ENTITY_BINDING_SHIFT
+    orig_3 = f"{orig} On an $L = 20$ ring, the bulk gap is $\\Delta = 0.5$."
+    cand_3_merge = f"{cand_merged} On an $L = 20$ ring, the bulk gap is $\\Delta = 0.5$."
+    rep_3_merge = audit_draft(orig_3, cand_3_merge)
+    assert not any(a.code == "ENTITY_BINDING_SHIFT" for a in rep_3_merge.drift_alerts)
+
+    # 5. Clean split of S1 without mixing with S2 -> ZERO ENTITY_BINDING_SHIFT
+    cand_split = (
+        "We first set bond dimension $\\chi = 128$. This yields ground-state energy $E_1 = -1.42$. "
+        "At bond dimension $\\chi = 256$, the ground-state energy is $E_2 = -1.45$."
+    )
+    rep_split = audit_draft(orig, cand_split)
+    assert not any(a.code == "ENTITY_BINDING_SHIFT" for a in rep_split.drift_alerts)
+
+    # 6. Clean sentence reorder keeping original pairings -> ZERO ENTITY_BINDING_SHIFT
+    cand_reorder = (
+        "At bond dimension $\\chi = 256$, the ground-state energy is $E_2 = -1.45$. "
+        "At bond dimension $\\chi = 128$, the ground-state energy is $E_1 = -1.42$."
+    )
+    rep_reorder = audit_draft(orig, cand_reorder)
+    assert not any(a.code == "ENTITY_BINDING_SHIFT" for a in rep_reorder.drift_alerts)
+
+
+def test_v43_paren_patch_regression_and_clean_controls() -> None:
+    # 1. Extra >=6-word parenthetical patch -> PAREN_PATCH_REGRESSION (medium)
+    orig_long = "Assuming periodic boundary conditions in the thermodynamic limit, the bulk gap stays open."
+    cand_long = "The bulk gap stays open (assuming periodic boundary conditions in the thermodynamic limit)."
+    rep_long = audit_draft(orig_long, cand_long)
+    alert_long = next(a for a in rep_long.drift_alerts if a.code == "PAREN_PATCH_REGRESSION")
+    assert alert_long.severity == "medium"
+
+    # 2. Extra math-relation parenthetical ($d \mid N$) -> PAREN_PATCH_REGRESSION
+    orig_math = "The degeneracy holds whenever $d \\mid N$."
+    cand_math = "The degeneracy holds whenever ($d \\mid N$)."
+    rep_math = audit_draft(orig_math, cand_math)
+    assert any(a.code == "PAREN_PATCH_REGRESSION" and a.severity == "medium" for a in rep_math.drift_alerts)
+
+    # 3. Extra condition-cue parenthetical -> PAREN_PATCH_REGRESSION
+    orig_cue = "Provided $L$ is even, the edge mode survives."
+    cand_cue = "The edge mode survives (provided $L$ is even)."
+    rep_cue = audit_draft(orig_cue, cand_cue)
+    assert any(a.code == "PAREN_PATCH_REGRESSION" and a.severity == "medium" for a in rep_cue.drift_alerts)
+
+    # 4. Clean citation/ref parens and acronym expansion -> ZERO PAREN_PATCH_REGRESSION
+    orig_cite = "Using DMRG, the gap stays nonzero in Ref.~\\cite{wen1990} and Eq.~\\eqref{eq:1}."
+    cand_cite = (
+        "Using density matrix renormalization group (DMRG), the gap stays nonzero "
+        "(see Ref.~\\cite{wen1990} and Eq.~\\eqref{eq:1})."
+    )
+    rep_cite = audit_draft(orig_cite, cand_cite)
+    assert not any(a.code == "PAREN_PATCH_REGRESSION" for a in rep_cite.drift_alerts)
+
+
+def test_v43_mandatory_premises_evaluate_drift_and_audit_report_fields() -> None:
+    # 1. Verify HIGH_RISK_ALERT_CODES exact membership
+    expected_high_codes = {
+        "NEGATION_SHIFT",
+        "QUANTIFIER_SHIFT",
+        "DROPPED_CONDITION",
+        "CERTAINTY_INFLATION",
+        "SIGN_OR_BOUND_SHIFT",
+        "MISSING_LOCKED_TERM",
+        "MISSING_MATH_QUALIFIER",
+        "CONCEPT_SUBSTITUTION",
+        "ENTITY_BINDING_SHIFT",
+    }
+    assert HIGH_RISK_ALERT_CODES == expected_high_codes
+
+    # 2. Verify extract_mandatory_premises
+    src = (
+        "For $H = H_0 + V$ at $T = 0$, the $\\tau$-invariant, $G$-symmetric chain has a "
+        "multiplicity-free spectrum and a single-quasiparticle variational upper bound "
+        "for the ground-state multiplet whenever $d \\mid N$, $L \\ge 4$, $k \\in \\mathbb{Z}$, "
+        "and $n \\equiv 1$ in the thermodynamic limit under periodic boundary conditions with odd-body terms."
+    )
+    premises = extract_mandatory_premises(src)
+    assert set(premises.keys()) == {"math_conditions", "math_qualifiers", "prose_qualifiers"}
+    assert "$d \\mid N$" in premises["math_conditions"]
+    assert "$L \\ge 4$" in premises["math_conditions"]
+    assert "$k \\in \\mathbb{Z}$" in premises["math_conditions"]
+    assert "$n \\equiv 1$" in premises["math_conditions"]
+    # Trivial assignments (`H = H_0 + V`, `T = 0`) must NOT be classified as math_conditions
+    assert "$H = H_0 + V$" not in premises["math_conditions"]
+    assert "$T = 0$" not in premises["math_conditions"]
+
+    assert premises["math_qualifiers"] == ["$\\tau$-invariant", "$G$-symmetric"]
+    for pq in (
+        "multiplicity-free",
+        "single-quasiparticle",
+        "variational",
+        "upper bound",
+        "multiplet",
+        "whenever",
+        "thermodynamic limit",
+        "periodic boundary",
+        "odd-body",
+    ):
+        assert pq in premises["prose_qualifiers"]
+
+    # 3. Verify evaluate_candidate_drift (lightweight evaluator + locked terms + paren patch + skeleton source)
+    cand_bad = (
+        "For $H = H_0 + V$ at $T = 0$, the $\\tau$ and $G$ chain has an exact bulk gap "
+        "for $L \\ge 4$, $k \\in \\mathbb{Z}$, and $n \\equiv 1$ "
+        "(assuming standard boundary conditions for large chains)."
+    )
+    alerts = evaluate_candidate_drift(
+        src,
+        cand_bad,
+        locked_terms=["multiplicity-free"],
+    )
+    alert_codes = {a.code for a in alerts}
+    assert "MISSING_MATH_QUALIFIER" in alert_codes
+    assert "DROPPED_CONDITION" in alert_codes
+    assert "CONCEPT_SUBSTITUTION" in alert_codes
+    assert "MISSING_LOCKED_TERM" in alert_codes
+    assert "PAREN_PATCH_REGRESSION" in alert_codes
+
+    # Clean candidate via evaluate_candidate_drift produces ZERO alerts
+    assert evaluate_candidate_drift(src, src, locked_terms=["multiplicity-free"]) == []
+
+    # 4. Verify AuditReport v4.3 fields, strict_alerts flag, JSON round-trip, and protocol updates
+    rep_default = audit_draft(src, cand_bad, locked_terms=["multiplicity-free"])
+    assert rep_default.high_alert_count >= 4
+    assert rep_default.fidelity_passed is False
+    assert "$d \\mid N$" in rep_default.missing_premises
+    assert "$\\tau$-invariant" in rep_default.missing_premises
+    assert "multiplicity-free" in rep_default.missing_premises
+    assert "upper bound" in rep_default.missing_premises
+    assert "redraft_latex_paragraph" in rep_default.agent_audit_protocol
+    assert "stylus redraft" in rep_default.agent_audit_protocol
+    assert "PAREN_PATCH_REGRESSION" in rep_default.agent_audit_protocol
+
+    rep_strict = audit_draft(src, cand_bad, locked_terms=["multiplicity-free"], strict_alerts=True)
+    assert rep_strict.hard_passed is False
+    assert rep_strict.fidelity_passed is False
+    assert "high_drift_alert:MISSING_MATH_QUALIFIER" in rep_strict.hard_errors
+    assert "high_drift_alert:CONCEPT_SUBSTITUTION" in rep_strict.hard_errors
+
+    # JSON round-trip preserves all new fields cleanly
+    payload = json.loads(json.dumps(rep_strict.to_dict()))
+    assert payload["high_alert_count"] == rep_strict.high_alert_count
+    assert payload["fidelity_passed"] is False
+    assert payload["missing_premises"] == rep_strict.missing_premises
+
+    # Clean audit sets fidelity_passed=True, high_alert_count=0, missing_premises=[]
+    rep_ok = audit_draft(src, src, locked_terms=["multiplicity-free"], strict_alerts=True)
+    assert rep_ok.hard_passed is True
+    assert rep_ok.fidelity_passed is True
+    assert rep_ok.high_alert_count == 0
+    assert rep_ok.missing_premises == []
+
 
 

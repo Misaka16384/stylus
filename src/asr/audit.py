@@ -44,22 +44,46 @@ from asr.validator import (
     SKELETON_TENTATIVE_TAG_RE,
     STRONG_CERTAINTY_WORDS,
     _has_malformed_placeholders,
+    is_negated_in_clause,
     prose_word_count,
     validate_skeleton,
 )
 
 
+HIGH_RISK_ALERT_CODES: frozenset[str] = frozenset(
+    {
+        "NEGATION_SHIFT",
+        "QUANTIFIER_SHIFT",
+        "DROPPED_CONDITION",
+        "CERTAINTY_INFLATION",
+        "SIGN_OR_BOUND_SHIFT",
+        "MISSING_LOCKED_TERM",
+        "MISSING_MATH_QUALIFIER",
+        "CONCEPT_SUBSTITUTION",
+        "ENTITY_BINDING_SHIFT",
+    }
+)
+
+
 AGENT_AUDIT_PROTOCOL = (
     "AGENT AUDIT PROTOCOL (Mandatory before accepting any drafted paragraph):\n"
-    "1. Hard Gate: If `hard_passed` is False, reject immediately and resolve every item in `hard_errors`.\n"
+    "1. Hard & Fidelity Gate: If `hard_passed` is False OR `fidelity_passed` is False "
+    "(`high_alert_count > 0`), reject immediately and resolve every item in `hard_errors` "
+    "and `missing_premises`.\n"
     "2. Drift Alerts: Inspect every item in `drift_alerts` (NEGATION_SHIFT, QUANTIFIER_SHIFT, "
-    "DROPPED_CONDITION, CERTAINTY_INFLATION, MISSING_TERMS, MISSING_LOCKED_TERM, "
-    "SIGN_OR_BOUND_SHIFT, DEPRECATED_TERM_RETAINED) against the original text.\n"
+    "DROPPED_CONDITION, CERTAINTY_INFLATION, SIGN_OR_BOUND_SHIFT, MISSING_LOCKED_TERM, "
+    "MISSING_MATH_QUALIFIER, CONCEPT_SUBSTITUTION, ENTITY_BINDING_SHIFT, PAREN_PATCH_REGRESSION, "
+    "MISSING_TERMS, DEPRECATED_TERM_RETAINED) against the original text.\n"
     "3. Claim-by-Claim Checklist: For every item in `claim_checklist` (S1..Sk and any P1..Pm), compare "
     "against the candidate and classify as ENTAILED | STRENGTHENED | INVERTED | DROPPED | INVENTED. "
     "Accept ONLY when 100% of items are ENTAILED (zero STRENGTHENED, INVERTED, DROPPED, or INVENTED).\n"
-    "4. Iron Law: Prefer selecting a clean Best-of-N candidate without rewriting. If a 1-2 word surgical "
-    "patch is applied, re-run `asr audit` to confirm zero regressions.\n"
+    "4. Iron Law (No Parenthetical Premise-Patching): Prefer selecting a Tier-0 zero-drift Best-of-N "
+    "candidate without rewriting. NEVER stuff dropped premises, conditions, or math relations into "
+    "`(...)` parentheses (triggers PAREN_PATCH_REGRESSION). Whenever `fidelity_passed` is False or "
+    "`missing_premises` is non-empty, call guided redraft (`redraft_latex_paragraph` / `stylus redraft`) "
+    "with `missing_premises` so Comet natively weaves them into prose. Reserve surgical edits strictly "
+    "for 1-2 word typo/ref/punctuation fixes with zero new parentheticals, and re-run `stylus audit` "
+    "(or `asr audit`) to confirm zero regressions.\n"
     "5. Advisory Hygiene: Review `mentor_lint` (universal readability + optional `.asr-rules.yaml`) and "
     "optional `physanchor_lint` without breaking fidelity."
 )
@@ -67,7 +91,7 @@ AGENT_AUDIT_PROTOCOL = (
 
 @dataclass
 class DriftAlert:
-    code: str  # NEGATION_SHIFT | QUANTIFIER_SHIFT | DROPPED_CONDITION | CERTAINTY_INFLATION | MISSING_TERMS | MISSING_LOCKED_TERM | SIGN_OR_BOUND_SHIFT | DEPRECATED_TERM_RETAINED
+    code: str  # NEGATION_SHIFT | QUANTIFIER_SHIFT | DROPPED_CONDITION | CERTAINTY_INFLATION | MISSING_TERMS | MISSING_LOCKED_TERM | SIGN_OR_BOUND_SHIFT | DEPRECATED_TERM_RETAINED | MISSING_MATH_QUALIFIER | CONCEPT_SUBSTITUTION | ENTITY_BINDING_SHIFT | PAREN_PATCH_REGRESSION
     severity: str  # "high" | "medium"
     detail: str
     original_matches: list[str] = field(default_factory=list)
@@ -113,6 +137,9 @@ class AuditReport:
     word_ratio: float
     locked_terms: list[str] = field(default_factory=list)
     missing_locked_terms: list[str] = field(default_factory=list)
+    high_alert_count: int = 0
+    fidelity_passed: bool = True
+    missing_premises: list[str] = field(default_factory=list)
 
     @property
     def passed(self) -> bool:
@@ -639,11 +666,14 @@ _QUANTIFIER_GROUPS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ),
     ("existential", re.compile(r"\b(?:there\s+exists?|some)\b", re.IGNORECASE)),
     ("uniqueness", re.compile(r"\bunique(?:ly)?\b", re.IGNORECASE)),
-    ("exclusivity", re.compile(r"\bonly\b", re.IGNORECASE)),
+    ("exclusivity", re.compile(r"\b(?:only|iff)\b", re.IGNORECASE)),
     ("sufficiency", re.compile(r"\bsufficient\b", re.IGNORECASE)),
     ("necessity", re.compile(r"\bnecessar(?:y|ily)\b", re.IGNORECASE)),
     ("lower_bound", re.compile(r"\bat\s+least\b", re.IGNORECASE)),
     ("upper_bound", re.compile(r"\bat\s+most\b", re.IGNORECASE)),
+)
+_EXACT_COUNT_QUANTIFIERS: frozenset[str] = frozenset(
+    {"exclusivity", "uniqueness", "sufficiency", "necessity"}
 )
 _STRICT_UNIVERSAL_RE = re.compile(r"\b(?:always|arbitrary)\b", re.IGNORECASE)
 
@@ -682,15 +712,26 @@ def _check_quantifier_shift(orig_prose: str, cand_prose: str) -> DriftAlert | No
             )
             orig_matches.extend(o_hits_list)
             cand_matches.extend(c_hits_list)
-        elif name == "exclusivity" and len(o_hits_list) != len(c_hits_list):
-            # Dropping a second `only` relaxes a distinct physical restriction
+        elif name in _EXACT_COUNT_QUANTIFIERS and len(o_hits_list) != len(c_hits_list):
+            changed_groups.append(f"{name}:{len(o_hits_list)}->{len(c_hits_list)}")
+            orig_matches.extend(o_hits_list)
+            cand_matches.extend(c_hits_list)
+        elif len(c_hits_list) < len(o_hits_list):
             changed_groups.append(f"{name}:{len(o_hits_list)}->{len(c_hits_list)}")
             orig_matches.extend(o_hits_list)
             cand_matches.extend(c_hits_list)
 
-    # Also catch newly introduced strong absolutes (`always`, `arbitrary`) even if `all` existed
-    o_strict = {m.group(0).lower() for m in _STRICT_UNIVERSAL_RE.finditer(o_work)}
-    c_strict = {m.group(0).lower() for m in _STRICT_UNIVERSAL_RE.finditer(c_work)}
+    # Also catch newly introduced unnegated strong absolutes (`always`, `arbitrary`) even if `all` existed
+    o_strict = {
+        m.group(0).lower()
+        for m in _STRICT_UNIVERSAL_RE.finditer(o_work)
+        if not is_negated_in_clause(o_work, m.start())
+    }
+    c_strict = {
+        m.group(0).lower()
+        for m in _STRICT_UNIVERSAL_RE.finditer(c_work)
+        if not is_negated_in_clause(c_work, m.start())
+    }
     added_strict = sorted(c_strict - o_strict)
     if added_strict and "universal" not in " ".join(changed_groups):
         changed_groups.append(f"added_strong_universal:{','.join(added_strict)}")
@@ -717,6 +758,37 @@ _CONDITION_GROUPS: tuple[tuple[str, str, re.Pattern[str]], ...] = (
             r"\b(?:assuming|provided\s+that|under\s+the\s+assumption|subject\s+to)\b|"
             r"(?:^|[,;(—–]\s*)provided\b(?!\s+(?:by|in|on|at|for|with|to|from|as|into)\b)|"
             r"\bprovided\s+(?:PH|[A-Za-z0-9]+)\s+(?:is|are|was|were|remains?|satisf(?:y|ies)|obey(?:s)?|exceed(?:s)?|vanish(?:es)?)\b",
+            re.IGNORECASE,
+        ),
+    ),
+    (
+        "conditional_whenever",
+        "high",
+        re.compile(
+            r"\b(?:whenever|if\s+and\s+only\s+if|iff|only\s+if|unless|"
+            r"except\s+(?:when|for|where)|restricted\s+to|conditioned\s+on)\b",
+            re.IGNORECASE,
+        ),
+    ),
+    (
+        "divisibility_modulo",
+        "high",
+        re.compile(r"\b(?:divides|divisible\s+by|modulo|commensurate)\b", re.IGNORECASE),
+    ),
+    (
+        "variational_bound",
+        "high",
+        re.compile(
+            r"\b(?:variational(?:ly)?|upper\s+bounds?|lower\s+bounds?|single[\s-]+quasiparticle)\b",
+            re.IGNORECASE,
+        ),
+    ),
+    (
+        "spectral_qualifier",
+        "high",
+        re.compile(
+            r"\b(?:multiplicity[\s-]+free|square[\s-]*free|frustration[\s-]+free|"
+            r"translation[\s-]+invariant|reflection[\s-]+invariant|self[\s-]+dual)\b",
             re.IGNORECASE,
         ),
     ),
@@ -808,6 +880,56 @@ _CONDITION_GROUPS: tuple[tuple[str, str, re.Pattern[str]], ...] = (
     ),
 )
 
+# Sub-patterns within compound condition groups whose members are physically distinct
+# (keeping one must NOT mask dropping another, e.g. keeping `variational` while dropping `upper bound`
+# or keeping `translation-invariant` while dropping `multiplicity-free`).
+_INDEPENDENT_CONDITION_SUBGROUPS: dict[str, tuple[tuple[re.Pattern[str], re.Pattern[str]], ...]] = {
+    "variational_bound": (
+        (
+            re.compile(r"\bvariational(?:ly)?\b", re.IGNORECASE),
+            re.compile(r"\bvariational(?:ly)?\b", re.IGNORECASE),
+        ),
+        (
+            re.compile(r"\bupper\s+bounds?\b", re.IGNORECASE),
+            re.compile(r"\bupper\s+bounds?\b", re.IGNORECASE),
+        ),
+        (
+            re.compile(r"\blower\s+bounds?\b", re.IGNORECASE),
+            re.compile(r"\blower\s+bounds?\b", re.IGNORECASE),
+        ),
+        (
+            re.compile(r"\bsingle[\s-]+quasiparticle\b", re.IGNORECASE),
+            re.compile(r"\bsingle[\s-]+quasiparticles?\b", re.IGNORECASE),
+        ),
+    ),
+    "spectral_qualifier": (
+        (
+            re.compile(r"\bmultiplicity[\s-]+free\b", re.IGNORECASE),
+            re.compile(r"\bmultiplicity[\s-]+free\b", re.IGNORECASE),
+        ),
+        (
+            re.compile(r"\bsquare[\s-]*free\b", re.IGNORECASE),
+            re.compile(r"\bsquare[\s-]*free\b", re.IGNORECASE),
+        ),
+        (
+            re.compile(r"\bfrustration[\s-]+free\b", re.IGNORECASE),
+            re.compile(r"\bfrustration[\s-]+free\b", re.IGNORECASE),
+        ),
+        (
+            re.compile(r"\btranslation[\s-]+invariant\b", re.IGNORECASE),
+            re.compile(r"\btranslation(?:al)?[\s-]+invarian(?:t|ce)\b", re.IGNORECASE),
+        ),
+        (
+            re.compile(r"\breflection[\s-]+invariant\b", re.IGNORECASE),
+            re.compile(r"\breflection[\s-]+invarian(?:t|ce)\b", re.IGNORECASE),
+        ),
+        (
+            re.compile(r"\bself[\s-]+dual\b", re.IGNORECASE),
+            re.compile(r"\bself[\s-]+dual(?:ity)?\b", re.IGNORECASE),
+        ),
+    ),
+}
+
 
 def _check_dropped_condition(orig_prose: str, cand_prose: str) -> DriftAlert | None:
     dropped_labels: list[str] = []
@@ -815,6 +937,20 @@ def _check_dropped_condition(orig_prose: str, cand_prose: str) -> DriftAlert | N
     max_sev = "medium"
 
     for name, sev, pat in _CONDITION_GROUPS:
+        sub_pats = _INDEPENDENT_CONDITION_SUBGROUPS.get(name)
+        if sub_pats is not None:
+            grp_dropped = False
+            for orig_sub_pat, cand_sub_pat in sub_pats:
+                sub_hits = [m.group(0).strip(" ,;(—–").lower() for m in orig_sub_pat.finditer(orig_prose)]
+                if sub_hits and not cand_sub_pat.search(cand_prose):
+                    grp_dropped = True
+                    orig_matches.extend(sub_hits)
+            if grp_dropped:
+                dropped_labels.append(name)
+                if sev == "high":
+                    max_sev = "high"
+            continue
+
         o_hits = [m.group(0).strip(" ,;(—–").lower() for m in pat.finditer(orig_prose)]
         if o_hits and not pat.search(cand_prose):
             dropped_labels.append(name)
@@ -846,6 +982,10 @@ _ESCALATION_VERBS_RE = re.compile(
     re.IGNORECASE,
 )
 _EXACT_METHOD_NOUN_RE = re.compile(r"\bexact[\s-]+diagonalization\b", re.IGNORECASE)
+_ORIG_PROOF_TERM_RE = re.compile(
+    r"\b(?:prov(?:e|es|ed|ing|en)|proof|theorem|lemma|rigorous(?:ly)?)\b",
+    re.IGNORECASE,
+)
 
 
 def _check_certainty_inflation(
@@ -864,25 +1004,41 @@ def _check_certainty_inflation(
     has_tentative_tag = bool(skeleton_text and SKELETON_TENTATIVE_TAG_RE.search(skeleton_text))
 
     for pat in STRONG_CERTAINTY_WORDS:
-        m = pat.search(cand_scan)
-        if not m:
+        cand_hits = [
+            m.group(0).lower()
+            for m in pat.finditer(cand_scan)
+            if not is_negated_in_clause(cand_scan, m.start())
+        ]
+        if not cand_hits:
             continue
-        word = m.group(0).lower()
-        if not pat.search(orig_scan):
-            inflated.append(word)
-        elif has_tentative_tag and not has_proof_tag and word.startswith(("prov", "rigor")):
-            inflated.append(word)
+        orig_has_unnegated = any(
+            not is_negated_in_clause(orig_scan, m.start())
+            for m in pat.finditer(orig_scan)
+        )
+        if not orig_has_unnegated:
+            inflated.extend(cand_hits)
+        elif has_tentative_tag and not has_proof_tag:
+            for word in cand_hits:
+                if word.startswith(("prov", "rigor")):
+                    inflated.append(word)
 
-    # Also catch escalating tentative hedges (`suggests`/`indicates`/`conjectures`) to `demonstrates`/`establishes`/`confirms`
+    # Also catch escalating tentative hedges (`suggests`/`indicates`/`conjectures`) to unnegated
+    # `demonstrates`/`establishes`/`confirms`
     if orig_hedges:
-        for m in _ESCALATION_VERBS_RE.finditer(cand_scan):
-            if not _ESCALATION_VERBS_RE.search(orig_scan):
-                inflated.append(m.group(0).lower())
+        orig_has_escalation = any(
+            not is_negated_in_clause(orig_scan, m.start())
+            for m in _ESCALATION_VERBS_RE.finditer(orig_scan)
+        )
+        if not orig_has_escalation:
+            for m in _ESCALATION_VERBS_RE.finditer(cand_scan):
+                if not is_negated_in_clause(cand_scan, m.start()):
+                    inflated.append(m.group(0).lower())
 
-    # If checking a skeleton itself, flag `[rigor: proof]` when original is explicitly hedged and lacks proof language
+    # If checking a skeleton itself, flag `[rigor: proof]` when original is explicitly hedged and lacks unnegated proof language
     if cand_raw_for_rigor and SKELETON_PROOF_TAG_RE.search(cand_raw_for_rigor) and orig_hedges:
-        orig_has_proof = bool(
-            re.search(r"\b(?:prov(?:e|es|ed|ing|en)|proof|theorem|lemma|rigorous(?:ly)?)\b", orig_scan, re.IGNORECASE)
+        orig_has_proof = any(
+            not is_negated_in_clause(orig_scan, m.start())
+            for m in _ORIG_PROOF_TERM_RE.finditer(orig_scan)
         )
         if not orig_has_proof:
             inflated.append("[rigor: proof]")
@@ -1248,6 +1404,542 @@ def _check_sign_or_bound_shift(
     )
 
 
+# 7) MISSING_MATH_QUALIFIER
+_MATH_HYPHEN_QUALIFIER_RE = re.compile(r"(<MATH_[1-9]\d*>)-(?!-)([A-Za-z]+(?:-[A-Za-z]+)*)")
+_MATH_QUAL_STOPWORDS: frozenset[str] = frozenset(
+    {
+        "and",
+        "the",
+        "for",
+        "but",
+        "not",
+        "with",
+        "from",
+        "into",
+        "that",
+        "this",
+        "which",
+        "when",
+        "where",
+        "while",
+        "are",
+        "was",
+        "were",
+        "has",
+        "have",
+    }
+)
+
+
+def _extract_math_qualifiers_from_mask(mask_res: MaskResult) -> list[tuple[str, str, str]]:
+    """Return deduplicated `(norm_math, raw_surface, suffix)` tuples from `<MATH_k>-<suffix>` compounds."""
+    results: list[tuple[str, str, str]] = []
+    seen: set[tuple[str, str]] = set()
+    for m in _MATH_HYPHEN_QUALIFIER_RE.finditer(mask_res.masked):
+        tok = m.group(1)
+        suffix = m.group(2)
+        low_suf = suffix.lower()
+        if len(suffix) < 3 or low_suf in _MATH_QUAL_STOPWORDS:
+            continue
+        raw_math = mask_res.mapping.get(tok, tok)
+        norm_math = _normalize_math(raw_math) if tok in mask_res.mapping else tok
+        key = (norm_math, low_suf)
+        if key in seen:
+            continue
+        seen.add(key)
+        results.append((norm_math, f"{raw_math}-{suffix}", suffix))
+    return results
+
+
+def _qualifier_stem(word: str) -> str:
+    w = word.lower()
+    if len(w) <= 4:
+        return w
+    for suf in (
+        "ically",
+        "ance",
+        "ence",
+        "ity",
+        "ies",
+        "ing",
+        "ied",
+        "ion",
+        "ant",
+        "ent",
+        "tic",
+        "ic",
+        "al",
+        "ed",
+        "es",
+        "ly",
+    ):
+        if w.endswith(suf) and len(w) - len(suf) >= 4:
+            return w[: -len(suf)]
+    for suf in ("y", "e", "s"):
+        if w.endswith(suf) and len(w) - 1 >= 5:
+            return w[:-1]
+    return w[:5] if len(w) >= 6 else w
+
+
+def _word_matches_qualifier(cand_word: str, target: str) -> bool:
+    cw = cand_word.lower()
+    tw = target.lower()
+    if cw == tw:
+        return True
+    if tw == "body":
+        return cw in ("body", "bodies")
+    if tw == "breaking":
+        return cw in ("breaking", "break", "breaks", "broken")
+    if len(tw) <= 4:
+        return cw == tw or cw == f"{tw}s"
+    stem = _qualifier_stem(tw)
+    return cw.startswith(stem)
+
+
+def _sentence_slice_around(masked_text: str, start: int, end: int) -> tuple[str, str]:
+    """Return `(left_clause, right_clause)` bounded by sentence punctuation without breaking abbreviations."""
+    protected = _SENT_ABBR_RE.sub(lambda m: m.group(0).replace(".", "_"), masked_text)
+    protected = ABBR_DOT_RE.sub(lambda m: m.group(0).replace(".", "_"), protected)
+
+    left_bound = 0
+    for ch in (".", "!", "?", ";", "\n"):
+        idx = protected.rfind(ch, 0, start)
+        if idx != -1 and idx + 1 > left_bound:
+            left_bound = idx + 1
+
+    right_bound = len(masked_text)
+    for ch in (".", "!", "?", ";", "\n"):
+        idx = protected.find(ch, end)
+        if idx != -1 and idx < right_bound:
+            right_bound = idx
+
+    return masked_text[left_bound:start], masked_text[end:right_bound]
+
+
+def _check_missing_math_qualifier(orig_res: MaskResult, cand_res: MaskResult) -> DriftAlert | None:
+    orig_quals = _extract_math_qualifiers_from_mask(orig_res)
+    if not orig_quals:
+        return None
+
+    cand_masked = cand_res.masked
+    cand_math_positions: dict[str, list[tuple[int, int]]] = {}
+    for m in PLACEHOLDER_RE.finditer(cand_masked):
+        tok = m.group(0)
+        if not tok.startswith("<MATH_"):
+            continue
+        raw_math = cand_res.mapping.get(tok)
+        norm_math = _normalize_math(raw_math) if raw_math is not None else tok
+        cand_math_positions.setdefault(norm_math, []).append((m.start(), m.end()))
+
+    missing_surfaces: list[str] = []
+    for norm_math, raw_surface, suffix in orig_quals:
+        positions = cand_math_positions.get(norm_math, [])
+        if not positions:
+            missing_surfaces.append(raw_surface)
+            continue
+
+        target_parts = [p for p in suffix.split("-") if len(p) >= 3] or [suffix]
+        survived = False
+        for m_start, m_end in positions:
+            left_raw, right_raw = _sentence_slice_around(cand_masked, m_start, m_end)
+            left_clean = _clean_prose_for_drift(left_raw, strip_ir_tags=True)
+            right_clean = _clean_prose_for_drift(right_raw, strip_ir_tags=True)
+            left_words = [w for w in re.findall(r"[A-Za-z]+", left_clean) if w.lower() != "ph"][-5:]
+            right_words = [w for w in re.findall(r"[A-Za-z]+", right_clean) if w.lower() != "ph"][:5]
+            window_words = left_words + right_words
+            if all(any(_word_matches_qualifier(w, tp) for w in window_words) for tp in target_parts):
+                survived = True
+                break
+
+        if not survived:
+            missing_surfaces.append(raw_surface)
+
+    if not missing_surfaces:
+        return None
+
+    return DriftAlert(
+        code="MISSING_MATH_QUALIFIER",
+        severity="high",
+        detail=(
+            f"Math-prefixed qualifier compound(s) from original missing or detached in candidate "
+            f"({', '.join(missing_surfaces[:8])})."
+        ),
+        original_matches=missing_surfaces,
+        candidate_matches=[],
+    )
+
+
+# 8) CONCEPT_SUBSTITUTION
+_CONCEPT_SUBSTITUTION_RULES: tuple[tuple[str, re.Pattern[str], re.Pattern[str], bool], ...] = (
+    (
+        "bound_to_exact_gap",
+        re.compile(r"\b(?:variational(?:ly)?|upper\s+bounds?|lower\s+bounds?|quasiparticles?)\b", re.IGNORECASE),
+        re.compile(r"\b(?:bulk\s+gaps?|spectral\s+gaps?|exact\s+gaps?|energy\s+gaps?)\b", re.IGNORECASE),
+        False,
+    ),
+    (
+        "multiplet_to_minima",
+        re.compile(r"\b(?:multiplets?|manifolds?)\b|(?<!non-)(?<!non)\bdegenerate\b", re.IGNORECASE),
+        re.compile(r"\b(?:minima|minimum|unique\s+ground\s+states?)\b", re.IGNORECASE),
+        False,
+    ),
+    (
+        "obstruction_to_existence",
+        re.compile(
+            r"\b(?:forbid(?:s|ding|den)?|rules?\s+out|preclud(?:e|es|ed|ing)|"
+            r"obstruct(?:s|ed|ing|ion)?|no\s+unique\s+gapped)\b",
+            re.IGNORECASE,
+        ),
+        re.compile(
+            r"\b(?:guarantees?|ensures?|admits?\s+a\s+unique\s+gapped|exists?\s+a\s+unique\s+gapped)\b",
+            re.IGNORECASE,
+        ),
+        True,
+    ),
+    (
+        "sufficiency_to_necessity",
+        re.compile(r"\bsufficient\b", re.IGNORECASE),
+        re.compile(r"\bnecessar(?:y|ily)\b", re.IGNORECASE),
+        False,
+    ),
+    (
+        "necessity_to_sufficiency",
+        re.compile(r"\bnecessar(?:y|ily)\b", re.IGNORECASE),
+        re.compile(r"\bsufficient\b", re.IGNORECASE),
+        False,
+    ),
+)
+
+
+def _check_concept_substitution(orig_prose: str, cand_prose: str) -> DriftAlert | None:
+    triggered: list[str] = []
+    orig_matches: list[str] = []
+    cand_matches: list[str] = []
+
+    for rule_name, orig_pat, cand_pat, require_unnegated_cand in _CONCEPT_SUBSTITUTION_RULES:
+        o_hits = [m.group(0).lower() for m in orig_pat.finditer(orig_prose)]
+        if not o_hits or orig_pat.search(cand_prose):
+            continue
+
+        if require_unnegated_cand:
+            orig_already_has_cand = any(
+                not is_negated_in_clause(orig_prose, m.start())
+                for m in cand_pat.finditer(orig_prose)
+            )
+            if orig_already_has_cand:
+                continue
+            c_hits = [
+                m.group(0).lower()
+                for m in cand_pat.finditer(cand_prose)
+                if not is_negated_in_clause(cand_prose, m.start())
+            ]
+        else:
+            if cand_pat.search(orig_prose):
+                continue
+            c_hits = [m.group(0).lower() for m in cand_pat.finditer(cand_prose)]
+
+        if c_hits:
+            triggered.append(rule_name)
+            orig_matches.extend(o_hits)
+            cand_matches.extend(c_hits)
+
+    if not triggered:
+        return None
+
+    return DriftAlert(
+        code="CONCEPT_SUBSTITUTION",
+        severity="high",
+        detail=(
+            f"High-precision physical concept replaced with conflicting substitute "
+            f"({', '.join(triggered)})."
+        ),
+        original_matches=sorted(set(orig_matches)),
+        candidate_matches=sorted(set(cand_matches)),
+    )
+
+
+# 9) ENTITY_BINDING_SHIFT
+def _extract_sentence_math_num_anchors(
+    sent: str,
+    *,
+    mask_numbers: bool = True,
+) -> dict[str, str]:
+    """Return `{canonical_anchor_key: raw_surface}` for math and number entities in `sent`."""
+    m_res = mask_text(sent, mask_numbers=mask_numbers, preserve_comments=False)
+    anchors: dict[str, str] = {}
+    if m_res.total_placeholders > 0:
+        for tok, raw in m_res.mapping.items():
+            if tok.startswith(("<MATH_", "<DMATH_")):
+                key = f"math:{_normalize_math(raw)}"
+                anchors.setdefault(key, raw.strip())
+            elif tok.startswith("<NUM_"):
+                key = f"num:{_normalize_number(raw)}"
+                anchors.setdefault(key, raw.strip())
+    else:
+        for tok in extract_placeholders(sent):
+            if tok.startswith(("<MATH_", "<DMATH_", "<NUM_")):
+                anchors.setdefault(tok, tok)
+    return anchors
+
+
+def _check_entity_binding_shift(
+    orig_raw: str,
+    cand_raw: str,
+    *,
+    mask_numbers: bool = True,
+) -> DriftAlert | None:
+    orig_sents = _split_raw_sentences(orig_raw, mask_numbers=mask_numbers)
+    cand_sents = _split_raw_sentences(cand_raw, mask_numbers=mask_numbers)
+    if len(orig_sents) < 2 or len(cand_sents) < 2:
+        return None
+
+    anchor_surface: dict[str, str] = {}
+    orig_sent_anchors: list[set[str]] = []
+    for sent in orig_sents:
+        amap = _extract_sentence_math_num_anchors(sent, mask_numbers=mask_numbers)
+        for k, surf in amap.items():
+            anchor_surface.setdefault(k, surf)
+        orig_sent_anchors.append(set(amap.keys()))
+
+    anchor_owners: dict[str, set[int]] = {}
+    for s_idx, ancs in enumerate(orig_sent_anchors):
+        for anc in ancs:
+            anchor_owners.setdefault(anc, set()).add(s_idx)
+
+    exclusive_owner: dict[str, int] = {
+        anc: next(iter(owners))
+        for anc, owners in anchor_owners.items()
+        if len(owners) == 1
+    }
+    orig_exclusives: dict[int, set[str]] = {}
+    for anc, owner_idx in exclusive_owner.items():
+        orig_exclusives.setdefault(owner_idx, set()).add(anc)
+
+    qualified_orig_sents = {i for i, ancs in orig_exclusives.items() if len(ancs) >= 2}
+    if len(qualified_orig_sents) < 2:
+        return None
+
+    cand_sent_anchors: list[set[str]] = []
+    cand_anchor_sents: dict[str, set[int]] = {}
+    for c_idx, sent in enumerate(cand_sents):
+        amap = _extract_sentence_math_num_anchors(sent, mask_numbers=mask_numbers)
+        aset = set(amap.keys())
+        cand_sent_anchors.append(aset)
+        for anc in aset:
+            cand_anchor_sents.setdefault(anc, set()).add(c_idx)
+
+    swapped_pairs: list[str] = []
+    orig_matches: list[str] = []
+    cand_matches: list[str] = []
+
+    for c_idx, c_ancs in enumerate(cand_sent_anchors):
+        by_owner: dict[int, set[str]] = {}
+        for anc in c_ancs:
+            owner = exclusive_owner.get(anc)
+            if owner is not None:
+                by_owner.setdefault(owner, set()).add(anc)
+        if len(by_owner) < 2:
+            continue
+
+        for owner_i, present_i in by_owner.items():
+            if owner_i not in qualified_orig_sents:
+                continue
+            full_i = orig_exclusives[owner_i]
+            if len(present_i) >= len(full_i):
+                continue
+            separated_i = [
+                rem
+                for rem in sorted(full_i - present_i)
+                if bool(cand_anchor_sents.get(rem, set()) - {c_idx})
+            ]
+            if not separated_i:
+                continue
+
+            other_owners = sorted(o for o in by_owner if o != owner_i)
+            other_ancs = [
+                anchor_surface[a]
+                for o in other_owners
+                for a in sorted(by_owner[o])
+            ]
+            present_i_surf = [anchor_surface[a] for a in sorted(present_i)]
+            separated_i_surf = [anchor_surface[a] for a in separated_i]
+
+            swapped_pairs.append(
+                f"C{c_idx + 1} mixes S{owner_i + 1}({', '.join(present_i_surf)}) "
+                f"with {', '.join(f'S{o + 1}' for o in other_owners)}({', '.join(other_ancs)}) "
+                f"while separating {', '.join(separated_i_surf)}"
+            )
+            orig_matches.extend(present_i_surf)
+            orig_matches.extend(separated_i_surf)
+            cand_matches.extend(present_i_surf)
+            cand_matches.extend(other_ancs)
+
+    if not swapped_pairs:
+        return None
+
+    return DriftAlert(
+        code="ENTITY_BINDING_SHIFT",
+        severity="high",
+        detail=(
+            f"Cross-sentence parameter/value entity binding shifted "
+            f"({'; '.join(swapped_pairs[:4])})."
+        ),
+        original_matches=sorted(set(orig_matches)),
+        candidate_matches=sorted(set(cand_matches)),
+    )
+
+
+# 10) PAREN_PATCH_REGRESSION
+_CITE_REF_PAREN_BOILERPLATE_RE = re.compile(
+    r"(?:<(?:CITE|REF)_[1-9]\d*>|"
+    r"\b(?:see|cf|e\.g|i\.e|also|and|or|in|of|from|Eqs?|Figs?|Refs?|Secs?|Apps?|Tabs?|"
+    r"Tables?|Section|Sections|Appendix|Appendices|Figure|Figures|Equation|Equations|"
+    r"Reference|References)\b\.?|"
+    r"[\s,;:.~/-]+)",
+    re.IGNORECASE,
+)
+_PAREN_MATH_COND_RE = re.compile(
+    r"\\(?:mid|le|leq|leqslant|ge|geq|geqslant|neq|ne|equiv|in)(?![A-Za-z])|"
+    r"<=|>=|!=|[≤≥≠∈≡]|"
+    r"(?<!\\left)(?<!<)<(?![<=-])|"
+    r"(?<!\\right)(?<![>-])>(?!>)|"
+    r"="
+)
+_PAREN_COND_CUE_RE = re.compile(
+    r"\b(?:assuming|whenever|unless|provided\s+that)\b|"
+    r"\bprovided\b(?!\s+(?:by|in|on|at|for|with|to|from|as|into)\b)",
+    re.IGNORECASE,
+)
+
+
+def _is_cite_or_ref_paren(inner_masked: str) -> bool:
+    if not re.search(r"<(?:CITE|REF)_[1-9]\d*>", inner_masked):
+        return False
+    return _CITE_REF_PAREN_BOILERPLATE_RE.sub("", inner_masked) == ""
+
+
+def _extract_premise_patch_parens(mask_res: MaskResult) -> list[str]:
+    """Return unmasked non-citation/non-ref parentheticals containing >=6 prose words, a math condition, or a condition cue."""
+    masked = mask_res.masked
+    patches: list[str] = []
+    i = 0
+    n = len(masked)
+    while i < n:
+        if masked[i] == "(":
+            end = _scan_balanced(masked, i, "(", ")")
+            if end is not None:
+                inner = masked[i + 1 : end - 1]
+                if not _is_cite_or_ref_paren(inner):
+                    is_patch = False
+                    if prose_word_count(inner) >= 6:
+                        is_patch = True
+                    else:
+                        for pm in PLACEHOLDER_RE.finditer(inner):
+                            tok = pm.group(0)
+                            if tok.startswith(("<MATH_", "<DMATH_")) and tok in mask_res.mapping:
+                                raw_inner = _extract_math_interior(mask_res.mapping[tok])
+                                clean_inner = _LABEL_IN_MATH_RE.sub(" ", _TEXT_IN_MATH_RE.sub(" ", raw_inner))
+                                if _PAREN_MATH_COND_RE.search(clean_inner):
+                                    is_patch = True
+                                    break
+                        if not is_patch:
+                            inner_prose = _clean_prose_for_drift(inner, strip_ir_tags=True)
+                            if _PAREN_COND_CUE_RE.search(inner_prose):
+                                is_patch = True
+                    if is_patch:
+                        unmasked = unmask_text(inner, mask_res.mapping, strict=False).strip()
+                        patches.append(f"({unmasked})")
+                i = end
+                continue
+        i += 1
+    return patches
+
+
+def _check_paren_patch_regression(orig_res: MaskResult, cand_res: MaskResult) -> DriftAlert | None:
+    orig_patches = _extract_premise_patch_parens(orig_res)
+    cand_patches = _extract_premise_patch_parens(cand_res)
+    if len(cand_patches) <= len(orig_patches):
+        return None
+    return DriftAlert(
+        code="PAREN_PATCH_REGRESSION",
+        severity="medium",
+        detail=(
+            f"Candidate introduces extra parenthetical premise/condition patch(es) "
+            f"({len(orig_patches)}->{len(cand_patches)}); weave premises into prose or redraft instead."
+        ),
+        original_matches=orig_patches[:5],
+        candidate_matches=cand_patches[:5],
+    )
+
+
+# ---------------------------------------------------------------------------
+# Mandatory Premise Auto-Extractor & Lightweight Drift Evaluator (v4.3 Public API)
+# ---------------------------------------------------------------------------
+
+_MATH_CONDITION_OP_RE = re.compile(
+    r"\\(?:mid|le|leq|leqslant|ge|geq|geqslant|neq|ne|in|equiv)(?![A-Za-z])|"
+    r"<=|>=|!=|[≤≥≠∈≡]|"
+    r"(?<!\\left)(?<!<)<(?![<=-])|"
+    r"(?<!\\right)(?<![>-])>(?!>)"
+)
+_MANDATORY_PROSE_QUALIFIER_RE = re.compile(
+    r"\b(?:"
+    r"multiplicity[\s-]+free|square[\s-]*free|frustration[\s-]+free|"
+    r"translation[\s-]+invariant|reflection[\s-]+invariant|"
+    r"single[\s-]+quasiparticle|upper\s+bounds?|lower\s+bounds?|"
+    r"variational(?:ly)?|multiplets?|whenever|if\s+and\s+only\s+if|"
+    r"thermodynamic\s+limit|periodic[\s-]+boundary|open[\s-]+boundary|"
+    r"odd[\s-]+body|even[\s-]+body"
+    r")\b",
+    re.IGNORECASE,
+)
+
+
+def extract_mandatory_premises(text: str) -> dict[str, list[str]]:
+    """Extract mandatory mathematical conditions, math-prefixed qualifiers, and prose qualifiers from `text`."""
+    norm_text = _normalize_newlines(text).strip()
+    if not norm_text:
+        return {"math_conditions": [], "math_qualifiers": [], "prose_qualifiers": []}
+
+    m_res = mask_text(norm_text, mask_numbers=False, preserve_comments=False)
+
+    # 1. Inline math spans carrying relational/divisibility/membership conditions
+    math_conditions: list[str] = []
+    seen_mc: set[str] = set()
+    for pm in PLACEHOLDER_RE.finditer(m_res.masked):
+        tok = pm.group(0)
+        if not tok.startswith("<MATH_") or tok not in m_res.mapping:
+            continue
+        raw = m_res.mapping[tok].strip()
+        inner = _extract_math_interior(raw)
+        clean_inner = _LABEL_IN_MATH_RE.sub(" ", _TEXT_IN_MATH_RE.sub(" ", inner))
+        if _MATH_CONDITION_OP_RE.search(clean_inner):
+            norm_key = _normalize_math(raw)
+            if norm_key not in seen_mc:
+                seen_mc.add(norm_key)
+                math_conditions.append(raw)
+
+    # 2. Math-prefixed hyphen compounds (`$\tau$-invariant`, `$G$-symmetric`, ...)
+    math_qualifiers = [surf for _, surf, _ in _extract_math_qualifiers_from_mask(m_res)]
+
+    # 3. Exact surface hits of high-precision prose qualifiers
+    prose_clean = _clean_prose_for_drift(m_res.masked, strip_ir_tags=True)
+    prose_qualifiers: list[str] = []
+    seen_pq: set[str] = set()
+    for m in _MANDATORY_PROSE_QUALIFIER_RE.finditer(prose_clean):
+        hit = re.sub(r"\s+", " ", m.group(0).strip())
+        key = hit.lower()
+        if key not in seen_pq:
+            seen_pq.add(key)
+            prose_qualifiers.append(hit)
+
+    return {
+        "math_conditions": math_conditions,
+        "math_qualifiers": math_qualifiers,
+        "prose_qualifiers": prose_qualifiers,
+    }
+
+
 def _run_drift_alerts(
     orig_res: MaskResult,
     cand_res: MaskResult,
@@ -1255,9 +1947,13 @@ def _run_drift_alerts(
     orig_prose: str,
     cand_prose: str,
     cand_raw: str,
+    orig_raw: str | None = None,
     skeleton_text: str | None = None,
     cand_raw_for_rigor: str | None = None,
     include_missing_terms: bool = True,
+    include_entity_binding: bool = False,
+    include_paren_patch: bool = False,
+    mask_numbers: bool = True,
     approved_rephrases: dict[str, str] | None = None,
 ) -> list[DriftAlert]:
     alerts: list[DriftAlert] = []
@@ -1283,6 +1979,19 @@ def _run_drift_alerts(
     if cert:
         alerts.append(cert)
 
+    math_qual = _check_missing_math_qualifier(orig_res, cand_res)
+    if math_qual:
+        alerts.append(math_qual)
+
+    concept_sub = _check_concept_substitution(orig_prose, cand_prose)
+    if concept_sub:
+        alerts.append(concept_sub)
+
+    if include_entity_binding and orig_raw is not None:
+        binding = _check_entity_binding_shift(orig_raw, cand_raw, mask_numbers=mask_numbers)
+        if binding:
+            alerts.append(binding)
+
     if include_missing_terms:
         terms = _check_missing_terms(
             orig_prose,
@@ -1300,6 +2009,93 @@ def _run_drift_alerts(
     sign = _check_sign_or_bound_shift(orig_res, cand_res, orig_prose, cand_prose)
     if sign:
         alerts.append(sign)
+
+    if include_paren_patch:
+        paren = _check_paren_patch_regression(orig_res, cand_res)
+        if paren:
+            alerts.append(paren)
+
+    return alerts
+
+
+def evaluate_candidate_drift(
+    source_text: str,
+    candidate_text: str,
+    *,
+    skeleton_text: str | None = None,
+    locked_terms: list[str] | None = None,
+    approved_rephrases: dict[str, str] | None = None,
+    mask_numbers: bool = True,
+) -> list[DriftAlert]:
+    """Run lightweight deterministic drift checks (including locked terms and parenthetical patch check).
+
+    Designed for per-candidate Best-of-N scoring without full `mentor_lint`, `physanchor`,
+    or `claim_checklist` overhead.
+    """
+    orig_strip = _normalize_newlines(source_text).strip()
+    cand_strip = _normalize_newlines(candidate_text).strip()
+
+    skel_locked: list[str] = []
+    if skeleton_text is not None:
+        skel_norm, skel_locked = extract_locked_terms(_normalize_newlines(skeleton_text))
+    else:
+        skel_norm = None
+
+    merged_locked_terms: list[str] = []
+    seen_locked: set[str] = set()
+    for raw_term in [*skel_locked, *(locked_terms or [])]:
+        term = raw_term.strip()
+        if term and term not in seen_locked:
+            seen_locked.add(term)
+            merged_locked_terms.append(term)
+
+    if not cand_strip:
+        if merged_locked_terms:
+            return [
+                DriftAlert(
+                    code="MISSING_LOCKED_TERM",
+                    severity="high",
+                    detail=f"Locked term(s) missing in candidate ({', '.join(merged_locked_terms)}).",
+                    original_matches=list(merged_locked_terms),
+                    candidate_matches=[],
+                )
+            ]
+        return []
+
+    source_is_skeleton = bool(IR_TAG_RE.search(orig_strip) or LIST_OR_HEADING_RE.search(orig_strip))
+    orig_m = mask_text(orig_strip, mask_numbers=mask_numbers, preserve_comments=False)
+    cand_m = mask_text(cand_strip, mask_numbers=mask_numbers, preserve_comments=False)
+
+    orig_prose = _clean_prose_for_drift(orig_m.masked, strip_ir_tags=True)
+    cand_prose = _clean_prose_for_drift(cand_m.masked, strip_ir_tags=False)
+
+    alerts = _run_drift_alerts(
+        orig_m,
+        cand_m,
+        orig_prose=orig_prose,
+        cand_prose=cand_prose,
+        cand_raw=cand_strip,
+        orig_raw=orig_strip,
+        skeleton_text=skel_norm,
+        include_missing_terms=True,
+        include_entity_binding=not source_is_skeleton,
+        include_paren_patch=True,
+        mask_numbers=mask_numbers,
+        approved_rephrases=approved_rephrases,
+    )
+
+    if merged_locked_terms:
+        _, missing_locked, _ = check_and_restore_locked_terms(cand_strip, merged_locked_terms)
+        if missing_locked:
+            alerts.append(
+                DriftAlert(
+                    code="MISSING_LOCKED_TERM",
+                    severity="high",
+                    detail=f"Locked term(s) missing in candidate ({', '.join(missing_locked)}).",
+                    original_matches=list(missing_locked),
+                    candidate_matches=[],
+                )
+            )
 
     return alerts
 
@@ -1612,8 +2408,12 @@ def _find_related_alerts(
                 if any(v in item_text for v in variants):
                     matched = True
                     break
-            elif t in ("<", ">", "+1", "-1"):
-                if t in item_text:
+            elif t in ("<", ">", "+1", "-1") or "$" in t or "\\(" in t or "\\[" in t or t.startswith("<"):
+                if t in item_text or t.lower() in low:
+                    matched = True
+                    break
+            elif not (t[0].isalnum() or t[0] == "_") or not (t[-1].isalnum() or t[-1] == "_"):
+                if t.lower() in low:
                     matched = True
                     break
             else:
@@ -1780,6 +2580,87 @@ def _summarize_premasked_placeholders(
     return summary
 
 
+def _collect_missing_premises(
+    orig_strip: str,
+    cand_strip: str,
+    cand_m: MaskResult,
+    cand_prose: str,
+    drift_alerts: list[DriftAlert],
+    missing_locked_terms: list[str],
+) -> list[str]:
+    """Build an actionable, deduplicated list of dropped premises ready for guided redraft."""
+    missing: list[str] = []
+    seen_lower: set[str] = set()
+
+    def _add(item: str) -> None:
+        cleaned = re.sub(r"\s+", " ", item.strip())
+        if not cleaned:
+            return
+        key = cleaned.lower()
+        if key not in seen_lower:
+            seen_lower.add(key)
+            missing.append(cleaned)
+
+    for term in missing_locked_terms:
+        _add(term)
+
+    orig_premises = extract_mandatory_premises(orig_strip)
+    if orig_premises["math_conditions"]:
+        cand_math_norms = {
+            _normalize_math(raw)
+            for tok, raw in cand_m.mapping.items()
+            if tok.startswith(("<MATH_", "<DMATH_"))
+        }
+        for mc in orig_premises["math_conditions"]:
+            if _normalize_math(mc) not in cand_math_norms and mc not in cand_strip:
+                _add(mc)
+
+    for alert in drift_alerts:
+        if alert.code == "MISSING_MATH_QUALIFIER":
+            for match in alert.original_matches:
+                _add(match)
+
+    for pq in orig_premises["prose_qualifiers"]:
+        low_pq = pq.lower()
+        if "periodic" in low_pq and "boundary" in low_pq and re.search(r"\bPBC\b", cand_prose):
+            continue
+        if "open" in low_pq and "boundary" in low_pq and re.search(r"\bOBC\b", cand_prose):
+            continue
+        if low_pq == "if and only if" and re.search(r"\biff\b", cand_prose, re.IGNORECASE):
+            continue
+        if "translation" in low_pq and "invariant" in low_pq and re.search(
+            r"\btranslation(?:al)?[\s-]+invarian(?:t|ce)\b", cand_prose, re.IGNORECASE
+        ):
+            continue
+        if "reflection" in low_pq and "invariant" in low_pq and re.search(
+            r"\breflection[\s-]+invarian(?:t|ce)\b", cand_prose, re.IGNORECASE
+        ):
+            continue
+        if low_pq in ("variational", "variationally") and re.search(
+            r"\bvariational(?:ly)?\b", cand_prose, re.IGNORECASE
+        ):
+            continue
+        if low_pq in ("square-free", "square free", "squarefree"):
+            if re.search(r"\bsquare[\s-]*free\b", cand_prose, re.IGNORECASE):
+                continue
+            _add(pq)
+            continue
+        parts = [re.escape(p) for p in re.split(r"[\s-]+", pq) if p]
+        if not parts:
+            continue
+        tail_s = "" if parts[-1].lower().endswith("s") else "s?"
+        pat = re.compile(rf"\b{r'[\s-]+'.join(parts)}{tail_s}\b", re.IGNORECASE)
+        if not pat.search(cand_prose):
+            _add(pq)
+
+    for alert in drift_alerts:
+        if alert.code in ("DROPPED_CONDITION", "CONCEPT_SUBSTITUTION"):
+            for match in alert.original_matches:
+                _add(match)
+
+    return missing
+
+
 # ---------------------------------------------------------------------------
 # Public API 2: audit_draft (Cross-Step Original <-> Candidate Audit)
 # ---------------------------------------------------------------------------
@@ -1798,6 +2679,7 @@ def audit_draft(
     context: PaperContext | None = None,
     approved_rephrases: dict[str, str] | None = None,
     locked_terms: list[str] | None = None,
+    strict_alerts: bool = False,
 ) -> AuditReport:
     """Run deterministic cross-step fidelity audit between original draft and candidate prose."""
     cfg = validation_config or ValidationConfig()
@@ -1861,6 +2743,15 @@ def audit_draft(
                     candidate_matches=[],
                 )
             )
+        high_alert_count_empty = sum(1 for a in empty_alerts if a.severity == "high")
+        missing_premises_empty = _collect_missing_premises(
+            orig_strip,
+            "",
+            cand_m,
+            "",
+            empty_alerts,
+            missing_locked_empty,
+        )
         mentor = lint_physics_prose(
             "",
             is_raw_latex=True,
@@ -1881,6 +2772,9 @@ def audit_draft(
             word_ratio=0.0,
             locked_terms=merged_locked_terms,
             missing_locked_terms=missing_locked_empty,
+            high_alert_count=high_alert_count_empty,
+            fidelity_passed=False,
+            missing_premises=missing_premises_empty,
         )
 
     hard_errors.extend(entity_errors)
@@ -1940,8 +2834,12 @@ def audit_draft(
         orig_prose=orig_prose,
         cand_prose=cand_prose,
         cand_raw=cand_strip,
+        orig_raw=orig_strip,
         skeleton_text=skel_norm,
         include_missing_terms=True,
+        include_entity_binding=True,
+        include_paren_patch=True,
+        mask_numbers=mask_numbers,
         approved_rephrases=merged_rephrases or None,
     )
 
@@ -1967,6 +2865,23 @@ def audit_draft(
                 )
             )
 
+    high_alerts = [a for a in drift_alerts if a.severity == "high"]
+    high_alert_count = len(high_alerts)
+    if strict_alerts and high_alerts:
+        for alert in high_alerts:
+            err_tag = f"high_drift_alert:{alert.code}"
+            if err_tag not in hard_errors:
+                hard_errors.append(err_tag)
+
+    missing_premises = _collect_missing_premises(
+        orig_strip,
+        cand_strip,
+        cand_m,
+        cand_prose,
+        drift_alerts,
+        missing_locked_terms,
+    )
+
     # Advisory mentor lint (universal readability + optional `.asr-rules.yaml`)
     mentor = lint_physics_prose(
         cand_strip,
@@ -1986,8 +2901,11 @@ def audit_draft(
         mask_numbers=mask_numbers,
     )
 
+    hard_passed = len(hard_errors) == 0 and len(missing_locked_terms) == 0
+    fidelity_passed = hard_passed and high_alert_count == 0
+
     return AuditReport(
-        hard_passed=(len(hard_errors) == 0 and len(missing_locked_terms) == 0),
+        hard_passed=hard_passed,
         hard_errors=hard_errors,
         drift_alerts=drift_alerts,
         entity_summary=entity_summary,
@@ -1998,4 +2916,7 @@ def audit_draft(
         word_ratio=word_ratio,
         locked_terms=merged_locked_terms,
         missing_locked_terms=missing_locked_terms,
+        high_alert_count=high_alert_count,
+        fidelity_passed=fidelity_passed,
+        missing_premises=missing_premises,
     )

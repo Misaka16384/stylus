@@ -120,6 +120,58 @@ MENTOR_GRAMMAR_PATTERNS: tuple[tuple[str, str, re.Pattern[str]], ...] = (
     ),
 )
 
+# R12: CS/ML/audit-harness/engineering jargon leaking into physics journal prose
+NON_ACADEMIC_JARGON_PATTERNS: tuple[tuple[str, str, str, re.Pattern[str]], ...] = (
+    (
+        "R12_engineering_jargon",
+        "non_academic_jargon",
+        "Engineering/CS jargon ('benchmark') — in physics journals prefer 'numerical check', 'calibration', 'test case', or 'comparison'.",
+        re.compile(r"\bbenchmark(?:s|ed|ing)?\b", re.IGNORECASE),
+    ),
+    (
+        "R12_engineering_jargon",
+        "non_academic_jargon",
+        "Engineering/CS jargon ('pipeline') — prefer 'numerical procedure', 'calculation', 'scheme', or 'sequence of steps'.",
+        re.compile(r"\bpipeline(?:s)?\b", re.IGNORECASE),
+    ),
+    (
+        "R12_engineering_jargon",
+        "non_academic_jargon",
+        "Engineering/audit jargon ('protocol') — unless referring to an established quantum/experimental protocol (whitelist via 'allowed_jargon'), prefer 'procedure', 'criterion', 'prescription', or 'scheme'.",
+        re.compile(r"\bprotocol(?:s)?\b", re.IGNORECASE),
+    ),
+    (
+        "R12_engineering_jargon",
+        "non_academic_jargon",
+        "Audit/CS jargon ('certify'/'certification') — prefer 'verify', 'confirm', 'establish', 'bound', or 'prove' (matching the actual rigor level).",
+        re.compile(r"\bcertif(?:y|ies|ied|ying|icate|icates|ication)\b", re.IGNORECASE),
+    ),
+    (
+        "R12_engineering_jargon",
+        "non_academic_jargon",
+        "Informal engineering jargon ('sanity check') — prefer 'consistency check', 'cross-check', or 'test'.",
+        re.compile(r"\bsanity[\s-]+check(?:s)?\b", re.IGNORECASE),
+    ),
+    (
+        "R12_engineering_jargon",
+        "non_academic_jargon",
+        "Software engineering jargon ('harness') — prefer 'numerical test', 'code', or 'simulation setup'.",
+        re.compile(r"\b(?:test[\s-]+)?harness(?:es)?\b", re.IGNORECASE),
+    ),
+    (
+        "R12_engineering_jargon",
+        "non_academic_jargon",
+        "Software/ops jargon ('runbook'/'guardrail'/'telemetry'/'workflow') — prefer concrete physics phrasing ('procedure', 'criterion', 'diagnostics', 'calculation').",
+        re.compile(r"\b(?:runbook(?:s)?|guardrail(?:s)?|telemetry|workflow(?:s)?)\b", re.IGNORECASE),
+    ),
+    (
+        "R12_engineering_jargon",
+        "non_academic_jargon",
+        "ML/audit jargon ('ground truth'/'end-to-end'/'ablation'/'ledger') — prefer physics terminology ('exact reference', 'direct'/'full', 'control test'/'parameter sweep', 'summary'/'table').",
+        re.compile(r"\b(?:ground[\s-]+truth|end[\s-]+to[\s-]+end|ablation(?:s)?|ledger(?:s)?)\b", re.IGNORECASE),
+    ),
+)
+
 # Standard physics hyphenated terms exempt from R4 coined-compound counting
 STANDARD_HYPHEN_TERMS: frozenset[str] = frozenset(
     {
@@ -307,6 +359,8 @@ COMMON_PHYSICS_ACRONYMS: frozenset[str] = frozenset(
         "UCP",
         "ED",
         "QMC",
+        "CPU",
+        "GPU",
         "II",
         "III",
         "IV",
@@ -325,7 +379,7 @@ class MentorLintIssue:
     severity: str  # "info" | "warn"
     message: str
     span: str = ""
-    category: str = "readability"  # "vague_metaphor" | "unpackable_compound" | "readability" | "project_rule"
+    category: str = "readability"  # "vague_metaphor" | "unpackable_compound" | "non_academic_jargon" | "internal_shorthand" | "readability" | "project_rule"
 
 
 @dataclass
@@ -345,6 +399,41 @@ def _phrase_pattern(phrase: str) -> re.Pattern[str]:
     prefix = r"\b" if phrase and phrase[0].isalnum() else ""
     suffix = r"\b" if phrase and phrase[-1].isalnum() else ""
     return re.compile(f"{prefix}{escaped}{suffix}", re.IGNORECASE)
+
+
+def _is_jargon_exempt(matched: str, allowed_jargon: set[str]) -> bool:
+    """Return True if a matched R12/R13 token is whitelisted by `allowed_jargon` (case-insensitive)."""
+    if not allowed_jargon:
+        return False
+    m_low = re.sub(r"[\s-]+", " ", matched.strip().lower())
+    for raw_allow in allowed_jargon:
+        a_low = re.sub(r"[\s-]+", " ", raw_allow.strip().lower())
+        if not a_low:
+            continue
+        if a_low.endswith("*"):
+            if m_low.startswith(a_low[:-1]):
+                return True
+        elif m_low == a_low:
+            return True
+        elif m_low in (a_low + "s", a_low + "es", a_low + "ed", a_low + "ing"):
+            return True
+        elif a_low.endswith("y") and len(a_low) >= 4 and m_low.startswith(a_low[:-1]):
+            return True
+        elif len(a_low) >= 5 and m_low.startswith(a_low) and m_low[len(a_low) :] in {
+            "s",
+            "es",
+            "ed",
+            "ing",
+            "y",
+            "ies",
+            "ied",
+            "ying",
+            "icate",
+            "icates",
+            "ication",
+        }:
+            return True
+    return False
 
 
 _STANDARD_COUNT_COMPOUND_RE = re.compile(
@@ -428,6 +517,137 @@ def find_coined_compounds(
     return found
 
 
+# R13: Code/table/script internal shorthand identifiers leaking into physics prose
+_CODE_SHORTHAND_RE = re.compile(
+    r"\b(?:top\d+|v\d+(?:\.\d+)?|q\d+[a-z]?|run\d+|case\d+|exp\d+|cfg\d+|step\d+|batch\d+|test\d+|model\d+)\b",
+    re.IGNORECASE,
+)
+_MATH_TEXT_WRAPPER_RE = re.compile(r"\\(?:mathrm|text|textrm|mathsf|mathtt|operatorname)\{([^{}]+)\}")
+_CAMEL_SHORTHAND_RE = re.compile(r"(?<![A-Za-z0-9-])([A-Z][a-z])(?![A-Za-z0-9-])")
+_CAP_DIGIT_SHORTHAND_RE = re.compile(r"\b([A-Z]\d{1,2})\b")
+_LOCAL_SHORTHAND_DEF_RE = re.compile(r"\b[a-z][a-z-]{2,}\s+\(([A-Z](?:[a-z]|\d{1,2}))\)")
+
+_REF_CUE_BEFORE_RE = re.compile(
+    r"\b(?:Secs?\.?|Sections?|Lemmas?|Theorems?|Thms?\.?|Propositions?|Props?\.?|"
+    r"Corollar(?:y|ies)|Cors?\.?|Tables?|Tabs?\.?|Figs?\.?|Figures?|Eqs?\.?|Equations?|"
+    r"App(?:endix|endices|\.)?|Remarks?|Rems?\.?|Definitions?|Defs?\.?|Examples?|Exs?\.?|"
+    r"SM|Refs?\.?|Parts?|Steps?|Items?|Cond(?:ition)?s?\.?)\s*(?:[~()]|\s)*$",
+    re.IGNORECASE,
+)
+_S_RANGE_BEFORE_RE = re.compile(
+    r"\bS\d+(?:\.\d+)?\s*(?:--|–|-|,|\band\b|\bto\b)\s*$",
+    re.IGNORECASE,
+)
+
+# Common English 2-letter words, standard abbreviations, units/chemical elements, and common 2-letter surnames
+_SAFE_TWO_LETTER_PROSE: frozenset[str] = frozenset(
+    {
+        # Common English 2-letter words
+        "In", "It", "Is", "If", "Of", "On", "Or", "To", "At", "By", "As", "An",
+        "No", "So", "We", "Do", "Be", "He", "Me", "My", "Up", "Us", "Go", "Am",
+        "Oh", "Ok", "Ax", "Ox", "Ye", "Ah", "Eh", "Ha", "Hi", "Ho", "Lo", "Ma",
+        "Pa", "Pi", "Um", "Uh",
+        # Standard abbreviations & math operators
+        "Eq", "Dr", "Mr", "Ms", "St", "Ch", "Ex", "Ed", "Pp", "Vs", "Cf", "Et",
+        "Al", "Jr", "Sr", "Ph", "La", "Te", "Re", "Im", "Tr", "Id", "Su", "Sp",
+        "Sl", "Gl", "Ad", "Op", "Th", "Nd", "Rd", "Eg", "Ie",
+        # SI/physics units & chemical elements (Title-cased [A-Z][a-z])
+        "Hz", "Oe", "Ry", "Wb", "Gy", "Sv", "Bq", "Ev", "Kb", "Db",
+        "Li", "Ne", "Na", "Mg", "Si", "Ar", "Ca", "Sc", "Ti", "Cr", "Mn", "Fe",
+        "Co", "Ni", "Cu", "Zn", "Ga", "Ge", "Se", "Br", "Kr", "Rb", "Zr", "Nb",
+        "Mo", "Tc", "Ru", "Rh", "Pd", "Ag", "Cd", "Sn", "Sb", "Xe", "Cs", "Ba",
+        "Ce", "Pr", "Pm", "Sm", "Eu", "Gd", "Tb", "Dy", "Er", "Tm", "Yb", "Lu",
+        "Hf", "Ta", "Os", "Ir", "Pt", "Au", "Hg", "Tl", "Pb", "Bi", "Po", "Rn",
+        "Fr", "Ra", "Ac", "Np", "Pu", "Cm", "Bk", "Es", "Fm", "Md", "Lr", "Rf",
+        "Sg", "Bh", "Hs", "Mt", "Ds", "Rg", "Cn", "Nh", "Fl", "Mc", "Lv", "Ts",
+        "Og",
+        # Common 2-letter physicist surnames / name particles
+        "Gu", "Wu", "Xu", "Yu", "Hu", "Fu", "Tu", "Du", "Qi", "Ji", "Ko", "Bo",
+        "Ng", "Le", "De", "Di", "Da", "El", "Ke", "Ve", "Sa", "Fa", "Wa", "Zi",
+        "Xi", "Mu", "Nu",
+    }
+)
+
+# Standard symmetry/physics [A-Z]\d tokens that should not trigger internal-shorthand warnings
+_SAFE_PHYSICS_CAP_NUM: frozenset[str] = frozenset(
+    {
+        "Z2", "Z3", "Z4", "U1", "O2", "O3", "T1", "T2", "H0",
+        "C2", "C3", "C4", "C6", "D4", "D6", "D8",
+    }
+)
+
+
+def find_internal_shorthands(
+    prose_no_ph: str,
+    *,
+    exempt: set[str] | None = None,
+    raw_math_items: list[str] | None = None,
+) -> list[str]:
+    """Return script/table/experiment internal shorthand IDs leaking into prose or math text wrappers.
+
+    Detects:
+    1. Code/experiment IDs (`top4`, `v4`, `q2b`, `run1`, `case2`, `exp1`, `cfg1`, `step1`, `batch1`, `test1`, `model1`)
+       in prose or inside math text wrappers (`\\mathrm{top4}`, `\\text{...}`).
+    2. Unexpanded 2-char CamelCase script labels (`Ew`) excluding English words, abbreviations, units/elements,
+       common surnames, hyphenated compounds, and locally defined labels.
+    3. Unexpanded `[A-Z]\\d{1,2}` model/table labels (`E3`, `E5`, `E7`, `B1`, `R10`) excluding standard
+       physics/symmetry labels (`Z2`, `U1`, `T1`, `T2`, `H0`, etc.) and section/theorem/figure references
+       (`Sec. S5`, `Lemma S11`, `Fig. S2`, `Table S1`, `S5.1`, etc.).
+    """
+    exempt_exact = {e.strip() for e in (exempt or set()) if e.strip()}
+    # Avoid 2-letter all-caps physics acronyms (e.g. "ED", "SM") accidentally exempting CamelCase shorthands
+    exempt_ci = {e.lower() for e in exempt_exact if not (e.isupper() and len(e) == 2)}
+    local_defs = set(_LOCAL_SHORTHAND_DEF_RE.findall(prose_no_ph))
+
+    def _is_exempt(tok: str) -> bool:
+        if tok in exempt_exact or tok in local_defs:
+            return True
+        if tok.lower() in exempt_ci:
+            return True
+        return _is_jargon_exempt(tok, exempt_ci)
+
+    found: list[str] = []
+
+    # 1. Lowercase/mixed alphanumeric code IDs in prose
+    for m in _CODE_SHORTHAND_RE.finditer(prose_no_ph):
+        tok = m.group(0)
+        if not _is_exempt(tok):
+            found.append(tok)
+
+    # 1b. Code IDs inside math text wrappers (e.g. \mathrm{top4})
+    if raw_math_items:
+        for m_tex in raw_math_items:
+            for wm in _MATH_TEXT_WRAPPER_RE.finditer(m_tex):
+                for cm in _CODE_SHORTHAND_RE.finditer(wm.group(1)):
+                    tok = cm.group(0)
+                    if not _is_exempt(tok):
+                        found.append(tok)
+
+    # 2. Unexpanded 2-char CamelCase script/model labels (e.g. Ew)
+    for m in _CAMEL_SHORTHAND_RE.finditer(prose_no_ph):
+        tok = m.group(1)
+        if tok in _SAFE_TWO_LETTER_PROSE or _is_exempt(tok):
+            continue
+        found.append(tok)
+
+    # 3. Unexpanded [A-Z]\d{1,2} script/table labels (e.g. E3, E5, E7, B1, R10)
+    for m in _CAP_DIGIT_SHORTHAND_RE.finditer(prose_no_ph):
+        tok = m.group(1)
+        if tok in _SAFE_PHYSICS_CAP_NUM or _is_exempt(tok):
+            continue
+        before = prose_no_ph[max(0, m.start() - 40) : m.start()]
+        after = prose_no_ph[m.end() : m.end() + 4]
+        if _REF_CUE_BEFORE_RE.search(before):
+            continue
+        if tok.startswith("S") and (
+            _S_RANGE_BEFORE_RE.search(before) or re.match(r"^\.\d", after)
+        ):
+            continue
+        found.append(tok)
+
+    return found
+
+
 def lint_physics_prose(
     text: str,
     *,
@@ -454,6 +674,7 @@ def lint_physics_prose(
     prose_no_ph = PLACEHOLDER_RE.sub(" PH ", prose)
     words = re.findall(r"[A-Za-z0-9]+(?:-[A-Za-z0-9]+)*", prose_no_ph)
     n_words = max(len(words), 1)
+    allowed_jargon = {j.strip() for j in (rules.allowed_jargon if rules else []) if j.strip()}
 
     # 1. Universal vague AI-metaphor & hollow catch-all checks
     vague_hits: list[str] = []
@@ -467,6 +688,26 @@ def lint_physics_prose(
                     severity="warn",
                     message=msg,
                     span=m.group(0),
+                    category=cat,
+                )
+            )
+
+    # 1b. R12: Non-academic CS/ML/engineering/audit-harness jargon
+    non_academic_hits: list[str] = []
+    for rule_id, cat, msg, pat in NON_ACADEMIC_JARGON_PATTERNS:
+        matched_spans = [
+            m.group(0)
+            for m in pat.finditer(prose_no_ph)
+            if not _is_jargon_exempt(m.group(0), allowed_jargon)
+        ]
+        if matched_spans:
+            non_academic_hits.extend(matched_spans)
+            issues.append(
+                MentorLintIssue(
+                    rule_id=rule_id,
+                    severity="warn",
+                    message=msg,
+                    span=", ".join(dict.fromkeys(matched_spans))[:90],
                     category=cat,
                 )
             )
@@ -563,6 +804,27 @@ def lint_physics_prose(
             )
         )
 
+    # 6b. R13: Unexpanded internal script/code/table shorthand identifiers
+    shorthand_exempt = exempt | allowed_jargon
+    shorthand_hits = find_internal_shorthands(
+        prose_no_ph,
+        exempt=shorthand_exempt,
+        raw_math_items=raw_math_items,
+    )
+    if shorthand_hits:
+        issues.append(
+            MentorLintIssue(
+                rule_id="R13_internal_shorthand_id",
+                severity="warn",
+                message=(
+                    "Internal script/table/code identifier(s) leaking into prose — replace with descriptive "
+                    "physical names or standard mathematical notation (or whitelist via 'allowed_jargon')."
+                ),
+                span=", ".join(dict.fromkeys(shorthand_hits))[:90],
+                category="internal_shorthand",
+            )
+        )
+
     # 7. Optional Layer-2 Project / Group Rules (`.asr-rules.yaml` — OFF unless configured)
     if rules is not None:
         for phrase in rules.banned_phrases:
@@ -623,6 +885,8 @@ def lint_physics_prose(
         "coined_hyphens_per_100w": coined_per_100,
         "coined_compounds": sorted(set(coined_hyphens))[:12],
         "vague_metaphor_count": len(vague_hits),
+        "non_academic_jargon_count": len(non_academic_hits),
+        "internal_shorthand_count": len(shorthand_hits),
         "parenthetical_count": len(parens),
         "long_parenthetical_count": len(long_parens),
         "comma_which_count": len(comma_which),

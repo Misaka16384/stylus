@@ -391,7 +391,7 @@ def test_compute_style_score_formula_and_excludes_ref_parentheses() -> None:
     assert long_paren == 0
     assert score == pytest.approx(1.25)
 
-    # Combine prose_penalty (1.0) + 1 adj_4gram (0.35) + 2 AI-isms (1.20) + 1 long paren (0.20) = 2.75
+    # Combine prose_penalty (1.0) + 1 adj_4gram (0.35) + 2 AI-isms (1.20) + 1 long paren (1.50) = 4.05
     unmasked_noisy = (
         "In the strong coupling limit we find a unique ground state "
         "(which remains stable across all odd lattice sizes in the thermodynamic limit). "
@@ -408,7 +408,7 @@ def test_compute_style_score_formula_and_excludes_ref_parentheses() -> None:
     score2, adj_rep2, long_paren2 = compute_style_score(masked_noisy, unmasked_noisy, report_noisy)
     assert adj_rep2 == 1
     assert long_paren2 == 1
-    assert score2 == pytest.approx(2.75)
+    assert score2 == pytest.approx(4.05)
 
 
 def test_compute_style_score_counts_real_parenthetical_clutter() -> None:
@@ -420,7 +420,7 @@ def test_compute_style_score_counts_real_parenthetical_clutter() -> None:
     score, adj_rep, long_paren = compute_style_score(unmasked_clutter, unmasked_clutter, report)
     assert adj_rep == 0
     assert long_paren == 1  # R7_parenthetical_clutter
-    assert score == pytest.approx(0.7)
+    assert score == pytest.approx(2.0)
 
 
 # ---------------------------------------------------------------------------
@@ -674,5 +674,125 @@ def test_check_and_restore_locked_terms_sentence_start_with_latex_comments() -> 
     assert miss_mid == []
     assert res_mid == "We vary the\n% internal TODO\nlinear system size in our simulations."
     assert app_mid == ["Linear system size->linear system size"]
+
+
+# ---------------------------------------------------------------------------
+# 9. v4.3 Postprocessing: check_forbidden_terms, drift/forbidden repairability,
+#    and inline_missing_premises_into_skeleton
+# ---------------------------------------------------------------------------
+
+
+def test_check_forbidden_terms_respects_boundaries_and_protected_spans() -> None:
+    from asr.postprocess import check_forbidden_terms
+
+    text = (
+        r"We compute the bulk gap using a benchmark in \emph{minima} space, "
+        r"while $E_{\text{pipeline}} + \text{protocol}$ and \cite{protocol2024} "
+        r"and \label{sec:pipeline} and % certif comment"
+        "\nremain protected; non-local terms are also checked."
+    )
+    hits = check_forbidden_terms(
+        text,
+        ["Bulk Gap", "benchmark", "minima", "pipeline", "protocol", "certif", "non--local", "bench"],
+    )
+    # `bench` must NOT match `benchmark` (boundary-aware); `pipeline`/`protocol`/`certif` only inside math/cite/label/comment
+    assert hits == ["Bulk Gap", "benchmark", "minima", "non--local"]
+    assert check_forbidden_terms(text, []) == []
+    assert check_forbidden_terms("", ["benchmark"]) == []
+
+
+def test_classify_candidate_repairability_with_high_drift_and_forbidden_hits() -> None:
+    clean_rep = ValidationReport(passed=True, word_ratio=1.05)
+
+    # Backward-compatible 3-arg call remains clean
+    assert classify_candidate_repairability(clean_rep, [], []) == (False, True, [])
+
+    # High-drift alerts and forbidden hits demote is_clean and populate repair_needed
+    is_cat, is_clean, repairs = classify_candidate_repairability(
+        clean_rep,
+        [],
+        [],
+        high_drift_alerts=["NEGATION_SHIFT", "drift:DROPPED_CONDITION", "NEGATION_SHIFT"],
+        forbidden_hits=["bulk gap", "forbidden_term:minima"],
+    )
+    assert is_cat is False
+    assert is_clean is False
+    assert repairs == [
+        "drift:NEGATION_SHIFT",
+        "drift:DROPPED_CONDITION",
+        "forbidden_term:bulk gap",
+        "forbidden_term:minima",
+    ]
+
+
+def test_inline_missing_premises_promotes_conditions_without_duplicating_math() -> None:
+    from asr.masker import extract_placeholders
+    from asr.postprocess import inline_missing_premises_into_skeleton
+
+    skeleton = (
+        "[ROLE] result\n"
+        "[POINTS]\n"
+        "- [rigor: derivation] The $\\tau$-invariant Hamiltonian exhibits a ground-state multiplet.\n"
+        "[CONDITIONS]\n"
+        "- Assuming $N \\mid L$ and $L > 2m + 2$.\n"
+        "- Periodic boundary conditions.\n"
+    )
+    orig_ph = extract_placeholders(mask_text(skeleton).masked)
+
+    updated = inline_missing_premises_into_skeleton(
+        skeleton,
+        ["$N \\mid L$", "$L > 2m + 2$"],
+    )
+    # Promoted bullet sits under [POINTS] with [rigor: context], removed from [CONDITIONS],
+    # while remaining [CONDITIONS] bullet stays intact and placeholder count is strictly conserved!
+    assert "- [rigor: context] Assuming $N \\mid L$ and $L > 2m + 2$." in updated
+    assert "[CONDITIONS]\n- Periodic boundary conditions." in updated
+    assert updated.count("$N \\mid L$") == 1
+    assert updated.count("$L > 2m + 2$") == 1
+    assert len(extract_placeholders(mask_text(updated).masked)) == len(orig_ph)
+
+    # Promoting the remaining condition removes the empty [CONDITIONS] header cleanly
+    updated2 = inline_missing_premises_into_skeleton(updated, ["Periodic boundary conditions"])
+    assert "[CONDITIONS]" not in updated2
+    assert "- [rigor: context] Periodic boundary conditions." in updated2
+
+    # Idempotency: calling again with already-inlined premises makes no duplicate edits
+    assert inline_missing_premises_into_skeleton(updated2, ["$N \\mid L$", "Periodic boundary conditions"]) == updated2
+
+
+def test_inline_missing_premises_adds_absent_items_and_avoids_duplicate_existing_math() -> None:
+    from asr.postprocess import inline_missing_premises_into_skeleton
+
+    skeleton = (
+        "[ROLE] result\n"
+        "[POINTS]\n"
+        "- [rigor: numerical] We compute the excitation energy $E_{\\mathrm{QP}}(0)$ across system sizes.\n"
+    )
+    updated = inline_missing_premises_into_skeleton(
+        skeleton,
+        [
+            "single-quasiparticle variational excitation upper bound $E_{\\mathrm{QP}}(0)$",
+            "multiplicity-free",
+            "$N \\mid L$",
+        ],
+    )
+    # $E_{\mathrm{QP}}(0)$ must NEVER be duplicated!
+    assert updated.count(r"$E_{\mathrm{QP}}(0)$") == 1
+    # Missing prose qualifier was folded onto the matching bullet without parentheses
+    assert "single-quasiparticle variational excitation upper bound" in updated
+    # Truly absent premises were added as a concise [rigor: context] bullet in [POINTS]
+    assert "multiplicity-free" in updated
+    assert r"$N \mid L$" in updated
+    assert "- [rigor: context]" in updated
+    assert "[[" not in updated and "]]" not in updated
+
+    # Plain bullet fallback (no [POINTS] header)
+    plain_bullets = "- Study the gap $E_0$.\n- Compare with Ref.~\\cite{a}."
+    plain_updated = inline_missing_premises_into_skeleton(
+        plain_bullets, ["whenever this anomaly vanishes"]
+    )
+    assert "- Whenever this anomaly vanishes." in plain_updated
+    assert "[POINTS]" not in plain_updated
+
 
 

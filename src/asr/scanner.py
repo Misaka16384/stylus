@@ -40,9 +40,12 @@ from typing import Any
 from asr.masker import PLACEHOLDER_RE, _scan_balanced, mask_text
 from asr.mentor_lint import (
     COMMON_PHYSICS_ACRONYMS,
+    NON_ACADEMIC_JARGON_PATTERNS,
     UNIVERSAL_VAGUE_PATTERNS,
+    _is_jargon_exempt,
     _phrase_pattern,
     find_coined_compounds,
+    find_internal_shorthands,
 )
 from asr.pdf_render import detect_pdf_renderer
 from asr.rules import PaperContext, ProjectRules, find_project_rules, load_project_rules
@@ -154,9 +157,19 @@ _EXPLICIT_TERM_DEF_CUES_RE = re.compile(
 )
 
 _ACRONYM_DEF_RE = re.compile(
-    r"(?:[A-Za-z][A-Za-z0-9-]+\s+){1,6}\(([A-Z][A-Z0-9]{1,5})\)"
+    r"(?:[A-Za-z][A-Za-z0-9-]+\s+){1,6}\(((?=[A-Z0-9]*[A-Z][A-Z0-9]*[A-Z])[A-Z][A-Z0-9]{1,5})\)"
 )
-_ACRONYM_USE_RE = re.compile(r"\b([A-Z][A-Z0-9]{2,5})\b")
+_ACRONYM_USE_RE = re.compile(r"\b((?=[A-Z0-9]*[A-Z][A-Z0-9]*[A-Z])[A-Z][A-Z0-9]{2,5})\b")
+
+_DISPLAY_MATH_BEGIN_RE = re.compile(
+    r"\\begin\{(?:equation|align|alignat|gather|multline|flalign|eqnarray|displaymath)\*?\}"
+)
+_DISPLAY_MATH_END_RE = re.compile(
+    r"\\end\{(?:equation|align|alignat|gather|multline|flalign|eqnarray|displaymath)\*?\}"
+)
+_SUBSCRIPT_SYM_RE = re.compile(
+    r"(?<![A-Za-z\\])([A-Z])_(\{[A-Za-z0-9\\]+\}|[A-Za-z0-9])(?![A-Za-z0-9])"
+)
 
 _FIG_ENV_RE = re.compile(r"\\begin\{(figure\*?)\}(.*?)\\end\{\1\}", re.DOTALL)
 _INCLUDEGRAPHICS_RE = re.compile(r"\\includegraphics(?:\[[^\]]*\])?\{([^}]+)\}")
@@ -212,15 +225,28 @@ class AcronymFinding:
     expanded_in_main: bool
     first_main: str | None
     occurrences_main: int
-    issue: str | None = None  # "unexpanded_in_main" | "one_off_acronym"
+    issue: str | None = None  # "unexpanded_in_main" | "one_off_acronym" | "unexpanded_in_sm"
+    expanded_in_sm: bool = False
+    first_sm: str | None = None
+    occurrences_sm: int = 0
 
 
 @dataclass
 class JargonFinding:
     term: str
-    category: str  # "vague_metaphor" | "unpackable_compound" | "project_banned" | "project_preferred"
+    category: str  # "vague_metaphor" | "unpackable_compound" | "non_academic_jargon" | "internal_shorthand" | "project_banned" | "project_preferred"
     count: int
     defined_in_paper: bool
+    locations: list[str] = field(default_factory=list)
+    suggestion: str = ""
+
+
+@dataclass
+class SmNotationDivergence:
+    term: str
+    count_sm: int
+    count_main: int
+    defined_in_sm: bool
     locations: list[str] = field(default_factory=list)
     suggestion: str = ""
 
@@ -251,6 +277,7 @@ class PaperScanReport:
     acronym_issues: list[AcronymFinding] = field(default_factory=list)
     known_acronyms: list[str] = field(default_factory=list)
     jargon_findings: list[JargonFinding] = field(default_factory=list)
+    sm_notation_divergences: list[SmNotationDivergence] = field(default_factory=list)
     # Layer B
     sections: list[SectionNode] = field(default_factory=list)
     structure_summary: dict[str, Any] = field(default_factory=dict)
@@ -266,6 +293,13 @@ class PaperScanReport:
         return asdict(self)
 
     def build_paper_context(self, rules: ProjectRules | None = None) -> PaperContext:
+        non_academic_terms = sorted(
+            {
+                jf.term
+                for jf in self.jargon_findings
+                if jf.category in ("non_academic_jargon", "internal_shorthand")
+            }
+        )
         return PaperContext(
             source_main_tex=self.main_tex,
             known_acronyms=sorted(set(self.known_acronyms)),
@@ -274,6 +308,9 @@ class PaperScanReport:
             banned_phrases=list(rules.banned_phrases) if rules else [],
             preferred_terms=dict(rules.preferred_terms) if rules else {},
             allowed_compounds=list(rules.allowed_compounds) if rules else [],
+            allowed_jargon=list(rules.allowed_jargon) if rules else [],
+            sm_divergent_symbols=[d.term for d in self.sm_notation_divergences],
+            detected_non_academic_terms=non_academic_terms,
             notation_rules=rules.notation_rules if rules else PaperContext().notation_rules,
             rules_path=self.rules_path,
         )
@@ -281,11 +318,16 @@ class PaperScanReport:
 
 MACRO_REVIEW_PROTOCOL = (
     "WHOLE-MANUSCRIPT MACRO REVIEW PROTOCOL (Pure Readability Standard — NO color/anti-AI-paranoia policing):\n"
-    "1. Layer A (Notation & Jargon): Inspect `suspect_undefined_symbols` and `acronym_issues`; add concrete "
-    "physical definitions on first main-text use (never inside parentheticals). For `jargon_findings`, unpack "
-    "syntactically self-evident `unpackable_compound` terms directly, and replace `vague_metaphor` terms "
-    "(e.g. `interaction's geometry`, `encode`) using the paper's actual equations/definitions — record approved "
-    "replacements in `paper_context.json` (`approved_rephrases`) so downstream `asr audit` verifies elimination.\n"
+    "1. Layer A (Notation, Academic Register & Main↔SM Sync across BOTH Main Text and SM/Appendix): "
+    "Inspect `suspect_undefined_symbols` and `acronym_issues` (including SM-only unexpanded acronyms); add concrete "
+    "physical definitions on first use (never inside parentheticals). In `jargon_findings`, clear ALL "
+    "`non_academic_jargon` (R12: `benchmark`, `protocol`, `pipeline`, `certif*`, etc. — whitelist legitimate domain "
+    "terms via `allowed_jargon`) and `internal_shorthand` (R13: script/table IDs such as `Ew`, `E3`, `E5`, `E7`, "
+    "`top4`) across BOTH Main Text and Supplemental Material/Appendix BEFORE locking paragraphs for Phase 2 drafting. "
+    "Also unpack `unpackable_compound` terms directly, replace `vague_metaphor` terms using the paper's actual "
+    "equations/definitions (recording approved replacements in `paper_context.json` `approved_rephrases`), and "
+    "reconcile `sm_notation_divergences` (symbols appearing repeatedly in SM/Appendix with zero main-text occurrences, "
+    "e.g., `$B_m$`) so Main Text and SM notation stay synchronized.\n"
     "2. Layer B (Narrative & SM Architecture): Review `sections` and `structure_alerts` (buried main result, "
     "formalism walls, SM bloat/dependence); propose concrete motivational lead-ins and flatter SM structure.\n"
     "3. Layer C (Captions & Visual Typesetting): Fix caption self-containment and subfigure label mismatches. "
@@ -351,7 +393,7 @@ def _expand_tex_file(
         if not line.strip():
             continue
 
-        # Track region transitions for main manuscript
+        # Track region transitions for main manuscript and standalone SM files
         if default_region != "supplement":
             if r"\begin{document}" in line and state["region"] == "preamble":
                 state["region"] = "main"
@@ -363,7 +405,9 @@ def _expand_tex_file(
             if r"\end{abstract}" in line:
                 state["region"] = "main"
         else:
-            cur_region = "supplement"
+            if r"\begin{document}" in line and state["region"] == "preamble":
+                state["region"] = "supplement"
+            cur_region = state["region"]
 
         # Recursively expand \input / \include (keep line itself if it also has non-input text)
         inputs = list(_INPUT_RE.finditer(line))
@@ -649,27 +693,74 @@ def _strip_draft_annotations(text: str) -> str:
         if end is None:
             pos = m.end()
         else:
+            # Consume additional adjacent brace arguments (e.g. \status{id}{P2}{refs}{core})
+            while end < n and text[end] == "{":
+                next_end = _scan_balanced(text, end, "{", "}")
+                if next_end is None:
+                    break
+                end = next_end
             out.append(" ")
             pos = end
     return "".join(out)
+
+
+def _iter_lines_with_math_state(lines: list[SourceLine]) -> list[tuple[SourceLine, bool]]:
+    """Pair each `SourceLine` with whether it sits inside a multi-line display-math block."""
+    out: list[tuple[SourceLine, bool]] = []
+    in_env = False
+    in_bracket = False
+    prev_file: str | None = None
+
+    for ln in lines:
+        if ln.file != prev_file:
+            in_env = False
+            in_bracket = False
+            prev_file = ln.file
+
+        has_env_begin = bool(_DISPLAY_MATH_BEGIN_RE.search(ln.text))
+        has_env_end = bool(_DISPLAY_MATH_END_RE.search(ln.text))
+        has_brk_begin = r"\[" in ln.text
+        has_brk_end = r"\]" in ln.text
+
+        if in_env:
+            out.append((ln, True))
+            if has_env_end:
+                in_env = False
+        elif in_bracket:
+            out.append((ln, True))
+            if has_brk_end:
+                in_bracket = False
+        elif has_env_begin and not has_env_end:
+            out.append((ln, True))
+            in_env = True
+        elif has_brk_begin and not has_brk_end:
+            out.append((ln, True))
+            in_bracket = True
+        else:
+            out.append((ln, False))
+
+    return out
 
 
 def _scan_acronyms(
     lines: list[SourceLine],
     rules: ProjectRules | None,
 ) -> tuple[list[AcronymFinding], list[str]]:
-    """Track acronyms separately in Abstract vs Main Text (Main Text must re-expand on first use)."""
+    """Track acronyms across Abstract, Main Text (reset independent of Abstract), and SM/Appendix."""
     exempt = set(COMMON_PHYSICS_ACRONYMS)
     if rules:
         exempt |= set(rules.known_acronyms)
 
     exp_abs: set[str] = set()
     exp_main: dict[str, str] = {}
+    exp_sm: dict[str, str] = {}
     first_main: dict[str, str] = {}
+    first_sm: dict[str, str] = {}
     counts_main: Counter[str] = Counter()
+    counts_sm: Counter[str] = Counter()
 
-    for ln in lines:
-        if ln.region not in ("abstract", "main"):
+    for ln, in_dm in _iter_lines_with_math_state(lines):
+        if ln.region not in ("abstract", "main", "appendix", "supplement") or in_dm:
             continue
         cleaned_line = _strip_draft_annotations(ln.text)
         mres = mask_text(cleaned_line, mask_numbers=True, preserve_comments=False)
@@ -680,8 +771,12 @@ def _scan_acronyms(
             acr = dm.group(1)
             if ln.region == "abstract":
                 exp_abs.add(acr)
-            elif acr not in exp_main:
-                exp_main[acr] = loc
+            elif ln.region == "main":
+                if acr not in exp_main:
+                    exp_main[acr] = loc
+            else:
+                if acr not in exp_sm:
+                    exp_sm[acr] = loc
 
         if ln.region == "main":
             for um in _ACRONYM_USE_RE.finditer(prose):
@@ -691,13 +786,23 @@ def _scan_acronyms(
                 counts_main[acr] += 1
                 if acr not in first_main:
                     first_main[acr] = loc
+        elif ln.region in ("appendix", "supplement"):
+            for um in _ACRONYM_USE_RE.finditer(prose):
+                acr = um.group(1)
+                if acr == "PH" or acr.isdigit():
+                    continue
+                counts_sm[acr] += 1
+                if acr not in first_sm:
+                    first_sm[acr] = loc
 
     findings: list[AcronymFinding] = []
     known: set[str] = set(rules.known_acronyms if rules else [])
+    known.update(exp_sm.keys())
 
     for acr, cnt in sorted(counts_main.items()):
         in_main_exp = acr in exp_main
         in_abs_exp = acr in exp_abs
+        in_sm_exp = acr in exp_sm
         if in_main_exp:
             known.add(acr)
         if acr in exempt:
@@ -711,6 +816,9 @@ def _scan_acronyms(
                     first_main=first_main.get(acr),
                     occurrences_main=cnt,
                     issue="unexpanded_in_main",
+                    expanded_in_sm=in_sm_exp,
+                    first_sm=first_sm.get(acr),
+                    occurrences_sm=counts_sm.get(acr, 0),
                 )
             )
         elif cnt <= 1:
@@ -722,8 +830,29 @@ def _scan_acronyms(
                     first_main=first_main.get(acr),
                     occurrences_main=cnt,
                     issue="one_off_acronym",
+                    expanded_in_sm=in_sm_exp,
+                    first_sm=first_sm.get(acr),
+                    occurrences_sm=counts_sm.get(acr, 0),
                 )
             )
+
+    # Also track unexpanded acronyms appearing only in Appendix / Supplemental Material
+    for acr, cnt_sm in sorted(counts_sm.items()):
+        if acr in counts_main or acr in exempt or acr in exp_main or acr in exp_sm:
+            continue
+        findings.append(
+            AcronymFinding(
+                acronym=acr,
+                expanded_in_abstract=(acr in exp_abs),
+                expanded_in_main=False,
+                first_main=None,
+                occurrences_main=0,
+                issue="unexpanded_in_sm",
+                expanded_in_sm=False,
+                first_sm=first_sm.get(acr),
+                occurrences_sm=cnt_sm,
+            )
+        )
 
     return findings, sorted(known)
 
@@ -732,11 +861,11 @@ def _scan_jargon_and_rules(
     lines: list[SourceLine],
     rules: ProjectRules | None,
 ) -> list[JargonFinding]:
-    """Build whole-paper two-category AI-jargon census + optional `.asr-rules.yaml` hits."""
-    # First collect explicitly defined prose terms (\emph{...}, ``...'', called ...)
+    """Build whole-paper jargon census (Main + Abstract + Appendix + SM) + optional `.asr-rules.yaml` hits."""
+    # First collect explicitly defined prose terms (\emph{...}, ``...'', called ...) across all body regions
     defined_terms_lower: set[str] = set()
     for ln in lines:
-        if ln.region not in ("abstract", "main"):
+        if ln.region not in ("abstract", "main", "appendix", "supplement"):
             continue
         for m in _EXPLICIT_TERM_DEF_CUES_RE.finditer(ln.text):
             val = next((g for g in m.groups() if g), "")
@@ -746,20 +875,35 @@ def _scan_jargon_and_rules(
     vague_locs: dict[str, list[str]] = defaultdict(list)
     vague_msg: dict[str, str] = {}
     compound_locs: dict[str, list[str]] = defaultdict(list)
+    non_acad_locs: dict[str, list[str]] = defaultdict(list)
+    non_acad_msg: dict[str, str] = {}
+    shorthand_locs: dict[str, list[str]] = defaultdict(list)
     banned_locs: dict[str, list[str]] = defaultdict(list)
     pref_locs: dict[str, list[str]] = defaultdict(list)
 
     allowed_compounds = set(rules.allowed_compounds) if rules else set()
+    allowed_jargon = {j.strip() for j in (rules.allowed_jargon if rules else []) if j.strip()}
+    shorthand_exempt = set(COMMON_PHYSICS_ACRONYMS) | allowed_jargon
+    if rules:
+        shorthand_exempt |= set(rules.known_acronyms)
     banned_pats = [(p, _phrase_pattern(p)) for p in (rules.banned_phrases if rules else [])]
     pref_pats = [(old, new, _phrase_pattern(old)) for old, new in (rules.preferred_terms.items() if rules else [])]
 
-    for ln in lines:
-        if ln.region not in ("abstract", "main"):
+    for ln, in_dm in _iter_lines_with_math_state(lines):
+        if ln.region not in ("abstract", "main", "appendix", "supplement"):
             continue
         cleaned_line = _strip_draft_annotations(ln.text)
+        loc = f"{ln.file}:{ln.line_no}"
+
+        if in_dm:
+            # Inside multi-line display math, only inspect math text wrappers (e.g. \mathrm{top4})
+            for tok in find_internal_shorthands("", exempt=shorthand_exempt, raw_math_items=[cleaned_line]):
+                shorthand_locs[tok].append(loc)
+            continue
+
         mres = mask_text(cleaned_line, mask_numbers=True, preserve_comments=False)
         prose = PLACEHOLDER_RE.sub(" PH ", mres.masked)
-        loc = f"{ln.file}:{ln.line_no}"
+        raw_math_items = [v for k, v in mres.mapping.items() if k.startswith(("<MATH_", "<DMATH_"))]
 
         # 1. Semantically vague AI metaphors
         for _rid, cat, msg, pat in UNIVERSAL_VAGUE_PATTERNS:
@@ -774,7 +918,20 @@ def _scan_jargon_and_rules(
         for tok in find_coined_compounds(prose, allowed_compounds=allowed_compounds):
             compound_locs[tok.lower()].append(loc)
 
-        # 3. Project rulebook hits
+        # 3. R12: Non-academic CS/ML/audit-harness/engineering jargon
+        for _rid, _cat, msg, pat in NON_ACADEMIC_JARGON_PATTERNS:
+            for m in pat.finditer(prose):
+                if _is_jargon_exempt(m.group(0), allowed_jargon):
+                    continue
+                key = m.group(0).lower()
+                non_acad_locs[key].append(loc)
+                non_acad_msg[key] = msg
+
+        # 4. R13: Internal script/table/code shorthand identifiers
+        for tok in find_internal_shorthands(prose, exempt=shorthand_exempt, raw_math_items=raw_math_items):
+            shorthand_locs[tok].append(loc)
+
+        # 5. Project rulebook hits
         for phrase, pat in banned_pats:
             if pat.search(prose):
                 banned_locs[phrase].append(loc)
@@ -783,6 +940,34 @@ def _scan_jargon_and_rules(
                 pref_locs[old_t].append(loc)
 
     findings: list[JargonFinding] = []
+    for term, locs in sorted(non_acad_locs.items(), key=lambda kv: (-len(kv[1]), kv[0])):
+        is_def = any(term in dt for dt in defined_terms_lower)
+        findings.append(
+            JargonFinding(
+                term=term,
+                category="non_academic_jargon",
+                count=len(locs),
+                defined_in_paper=is_def,
+                locations=list(dict.fromkeys(locs))[:6],
+                suggestion=non_acad_msg[term],
+            )
+        )
+
+    for term, locs in sorted(shorthand_locs.items(), key=lambda kv: (-len(kv[1]), kv[0])):
+        findings.append(
+            JargonFinding(
+                term=term,
+                category="internal_shorthand",
+                count=len(locs),
+                defined_in_paper=False,
+                locations=list(dict.fromkeys(locs))[:6],
+                suggestion=(
+                    f"Internal script/table identifier '{term}' — replace with a descriptive physical name "
+                    "or standard mathematical symbol (or whitelist via `allowed_jargon`)."
+                ),
+            )
+        )
+
     for term, locs in sorted(vague_locs.items(), key=lambda kv: (-len(kv[1]), kv[0])):
         is_def = any(term in dt for dt in defined_terms_lower)
         findings.append(
@@ -837,6 +1022,168 @@ def _scan_jargon_and_rules(
             )
 
     return findings
+
+
+def _extract_subscripted_symbols(math_tex: str) -> list[tuple[str, str, str]]:
+    """Extract normalized `(base, sub_key, display_term)` tuples for subscripted symbols like `B_m`, `E_7`."""
+    inner = math_tex.strip()
+    if inner.startswith("$$") and inner.endswith("$$"):
+        inner = inner[2:-2]
+    elif inner.startswith("$") and inner.endswith("$"):
+        inner = inner[1:-1]
+    elif inner.startswith(r"\[") and inner.endswith(r"\]"):
+        inner = inner[2:-2]
+    elif inner.startswith(r"\(") and inner.endswith(r"\)"):
+        inner = inner[2:-2]
+    else:
+        inner = re.sub(r"^\\begin\{[^}]+\}|\\end\{[^}]+\}$", "", inner).strip()
+
+    inner = re.sub(r"\\label\{[^}]*\}", " ", inner)
+    inner = re.sub(r"\\(?:text|textrm|textbf|textit|mbox)\{[^{}]*\}", " ", inner)
+
+    found: list[tuple[str, str, str]] = []
+    for m in _SUBSCRIPT_SYM_RE.finditer(inner):
+        base = m.group(1)
+        raw_sub = m.group(2)
+        sub_key = raw_sub[1:-1] if (raw_sub.startswith("{") and raw_sub.endswith("}")) else raw_sub
+        if not sub_key:
+            continue
+        term = f"{base}_{sub_key}" if (len(sub_key) == 1 and sub_key.isalnum()) else f"{base}_{{{sub_key}}}"
+        found.append((base, sub_key, term))
+    return found
+
+
+def _scan_sm_notation_divergence(
+    lines: list[SourceLine],
+    caption_line_keys: set[tuple[str, int]],
+    known_symbols: set[str],
+    allowed_jargon: set[str] | None = None,
+) -> list[SmNotationDivergence]:
+    """Flag subscripted symbols appearing repeatedly (>=3x) in SM/Appendix with 0 main-text occurrences."""
+    has_sm = any(ln.region in ("appendix", "supplement") for ln in lines)
+    if not has_sm:
+        return []
+
+    main_counts: Counter[tuple[str, str]] = Counter()
+    sm_counts: Counter[tuple[str, str]] = Counter()
+    sm_locs: dict[tuple[str, str], list[str]] = defaultdict(list)
+    sm_terms: dict[tuple[str, str], str] = {}
+    sm_defined: dict[tuple[str, str], bool] = defaultdict(bool)
+
+    annotated = _iter_lines_with_math_state(lines)
+    prev_text_by_file: dict[str, str] = {}
+
+    for idx, (ln, in_dm) in enumerate(annotated):
+        if ln.region not in ("abstract", "main", "appendix", "supplement"):
+            continue
+        next_text = (
+            annotated[idx + 1][0].text
+            if idx + 1 < len(annotated) and annotated[idx + 1][0].file == ln.file
+            else ""
+        )
+        prev_text = prev_text_by_file.get(ln.file, "")
+        prev_text_by_file[ln.file] = ln.text
+
+        cleaned_line = _strip_draft_annotations(ln.text)
+        loc = f"{ln.file}:{ln.line_no}"
+        is_caption = (ln.file, ln.line_no) in caption_line_keys
+
+        if in_dm:
+            math_entries = [("", cleaned_line)]
+            masked_text = ""
+            paren_phs: set[str] = set()
+        else:
+            mres = mask_text(cleaned_line, mask_numbers=False, preserve_comments=False)
+            math_entries = [(ph, tex) for ph, tex in mres.mapping.items() if ph.startswith(("<MATH_", "<DMATH_"))]
+            if not math_entries:
+                continue
+            masked_text = mres.masked
+            paren_phs = set()
+            for pm in re.finditer(r"\(([^()]+)\)", masked_text):
+                for phm in PLACEHOLDER_RE.finditer(pm.group(1)):
+                    paren_phs.add(phm.group(0))
+
+        prev_clean = prev_text.rstrip()
+        cur_clean = ln.text.rstrip()
+        next_clean = next_text.lstrip()
+        prev_piece = "" if prev_clean.endswith((".", "!", "?")) else prev_clean[-80:]
+        next_piece = (
+            next_clean[:80]
+            if (
+                not cur_clean.endswith((".", "!", "?"))
+                or re.match(r"^(?:where|here|denoting)\b", next_clean, re.IGNORECASE)
+            )
+            else ""
+        )
+        local_window = f"{prev_piece} {ln.text} {next_piece}"
+        has_explicit_cue = bool(_EXPLICIT_DEF_CUE_RE.search(local_window))
+
+        for ph, tex in math_entries:
+            syms = _extract_subscripted_symbols(tex)
+            if not syms:
+                continue
+            in_paren = bool(ph and ph in paren_phs)
+            ph_pos = masked_text.find(ph) if ph else -1
+            before_ph = masked_text[max(0, ph_pos - 40) : ph_pos] if ph_pos >= 0 else ""
+            has_role_before = bool(_ROLE_NOUN_BEFORE_RE.search(before_ph.rstrip(" ~")))
+
+            eq_lhs = ""
+            m_eq = re.search(r"(=|:=|\\equiv|\\coloneqq)", tex)
+            if m_eq:
+                eq_lhs = tex[: m_eq.start()]
+
+            for base, sub_key, term in syms:
+                key = (base, sub_key)
+                if ln.region in ("abstract", "main"):
+                    main_counts[key] += 1
+                else:
+                    sm_counts[key] += 1
+                    sm_locs[key].append(loc)
+                    sm_terms[key] = term
+                    if not sm_defined[key] and sm_counts[key] <= 2 and not is_caption and not in_paren:
+                        sym_is_lhs = bool(eq_lhs and (term in eq_lhs or f"{base}_{{{sub_key}}}" in eq_lhs))
+                        if has_explicit_cue or has_role_before or sym_is_lhs:
+                            sm_defined[key] = True
+
+    # Base operators already introduced as generic site-indexed families in main text (e.g. X_j, Z_j, O_j)
+    main_site_bases = {b for (b, s), cnt in main_counts.items() if cnt > 0 and s in {"i", "j", "k"}}
+    norm_known = {s.strip().strip("$") for s in known_symbols if s.strip()}
+    if allowed_jargon:
+        norm_known |= {s.strip().strip("$") for s in allowed_jargon if s.strip()}
+
+    divergences: list[SmNotationDivergence] = []
+    for (base, sub_key), cnt_sm in sm_counts.items():
+        if main_counts[(base, sub_key)] > 0 or cnt_sm < 3:
+            continue
+        if base in main_site_bases and (sub_key in {"i", "j", "k", "l", "n"} or sub_key.isdigit()):
+            continue
+        term = sm_terms[(base, sub_key)]
+        if term in norm_known:
+            continue
+        is_def = bool(sm_defined[(base, sub_key)])
+        if is_def:
+            suggestion = (
+                f"Main↔SM notation sync check: SM/Appendix uses '${term}$' {cnt_sm} times while main text "
+                "never uses it — verify whether main text uses a different symbol for this quantity."
+            )
+        else:
+            suggestion = (
+                f"SM/Appendix uses '${term}$' {cnt_sm} times with 0 main-text occurrences and no clear local "
+                "definition — define explicitly on first SM use or align notation with main text."
+            )
+        divergences.append(
+            SmNotationDivergence(
+                term=term,
+                count_sm=cnt_sm,
+                count_main=0,
+                defined_in_sm=is_def,
+                locations=list(dict.fromkeys(sm_locs[(base, sub_key)]))[:6],
+                suggestion=suggestion,
+            )
+        )
+
+    divergences.sort(key=lambda d: (d.defined_in_sm, -d.count_sm, d.term))
+    return divergences[:60]
 
 
 # ---------------------------------------------------------------------------
@@ -1153,6 +1500,10 @@ def scan_paper(
         if not sm_path.is_file():
             raise FileNotFoundError(f"Supplemental Material LaTeX file not found: {sm_path}")
         sm_resolved = str(sm_path)
+        sm_raw = sm_path.read_text(encoding="utf-8-sig", errors="replace")
+        sm_state: dict[str, Any] = {
+            "region": "preamble" if r"\begin{document}" in sm_raw else "supplement"
+        }
         lines.extend(
             _expand_tex_file(
                 sm_path,
@@ -1161,7 +1512,7 @@ def scan_paper(
                 visited=visited,
                 files_scanned=files_scanned,
                 missing_includes=missing_includes,
-                state={"region": "supplement"},
+                state=sm_state,
             )
         )
 
@@ -1172,6 +1523,7 @@ def scan_paper(
     # First pass figure scan to collect caption line coordinates before symbol audit
     _, caption_line_keys, _ = _scan_figures(lines, root_dir, main_path, [], set(known_acronyms), custom_macros)
     known_syms = set(effective_rules.known_symbols) if effective_rules else set()
+    allowed_jargon = set(effective_rules.allowed_jargon) if effective_rules else set()
     suspect_symbols, defined_symbols = _scan_symbols(lines, custom_macros, caption_line_keys, known_syms)
 
     # Second pass figure scan with suspect symbols populated for caption self-containment checks
@@ -1179,6 +1531,9 @@ def scan_paper(
         lines, root_dir, main_path, suspect_symbols, set(known_acronyms), custom_macros
     )
     jargon_findings = _scan_jargon_and_rules(lines, effective_rules)
+    sm_notation_divergences = _scan_sm_notation_divergence(
+        lines, caption_line_keys, known_syms, allowed_jargon
+    )
 
     if visual_readiness["inconsistent_subfigure_styles_across_paper"]:
         struct_alerts.append(
@@ -1198,6 +1553,7 @@ def scan_paper(
         acronym_issues=acronym_issues,
         known_acronyms=known_acronyms,
         jargon_findings=jargon_findings,
+        sm_notation_divergences=sm_notation_divergences,
         sections=sections,
         structure_summary=struct_summary,
         structure_alerts=struct_alerts,

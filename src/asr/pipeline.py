@@ -1,31 +1,64 @@
-"""End-to-end deterministic guardrail pipeline: Extract Locks -> Mask -> Best-of-N -> Auto-Repair -> Style-First Rank -> Unmask."""
+"""End-to-end deterministic guardrail pipeline (v4.3):
+Extract Locks -> Auto-Lock Premises -> Mask -> Adaptive Best-of-N -> Safe Auto-Repair ->
+Drift & Forbidden Audit -> Fidelity-Tiered Style-First Rank -> Guided Auto-Redraft -> Unmask.
+"""
 
 from __future__ import annotations
 
+import asyncio
 import re
+import time
 from dataclasses import asdict, dataclass, field
 
+from asr.audit import (
+    HIGH_RISK_ALERT_CODES,
+    evaluate_candidate_drift,
+    extract_mandatory_premises,
+)
 from asr.backend import (
     InferenceBackend,
+    RawCandidate,
+    call_generate_candidates,
+    compute_dynamic_max_tokens,
     create_backend,
     generate_mixed_candidates,
     parse_mix_spec,
 )
-from asr.config import AppConfig
+from asr.config import AppConfig, StyleProfile
 from asr.diff import DiffSummary, compute_diff_summary
-from asr.masker import mask_text, unmask_text
+from asr.masker import MaskResult, mask_text, unmask_text
 from asr.postprocess import (
+    _premise_present_in_chunk,
     apply_safe_auto_repairs,
     check_and_restore_locked_terms,
+    check_forbidden_terms,
     classify_candidate_repairability,
     compute_style_score,
     detect_placeholder_syntax_issues,
     extract_locked_terms,
+    inline_missing_premises_into_skeleton,
 )
 from asr.prompting import format_completion_prompt
-from asr.validator import ValidationReport, validate_candidate
+from asr.validator import ValidationReport, prose_word_count, validate_candidate
 
 _VALID_SELECTION_MODES: frozenset[str] = frozenset({"style_first", "clean_first"})
+
+# Short bare function tokens from negation/quantifier alerts that should not be
+# appended verbatim as standalone `[POINTS]` items unless they promote an existing bullet.
+_BARE_FUNCTION_TOKENS: frozenset[str] = frozenset(
+    {"not", "no", "nor", "neither", "all", "any", "some", "every", "only"}
+)
+
+_AGENT_PROTOCOL_REMINDER_V43 = (
+    "FIDELITY-TIERED STYLE-FIRST / ZERO-PARENTHETICAL-PATCHING: Choose the strongest "
+    "journal voice strictly from Tier-0 (`fidelity_tier == 0`, zero drift) candidates "
+    "(inspect `tier0_count`, `best_style_index`, `best_clean_index`). Keep prose rhythm "
+    "verbatim; minimal-span surgical repair is ONLY for trivial punctuation/ref syntax "
+    "glitches (<=3 words, NEVER stuff dropped premises into `(...)` parentheses). "
+    "Whenever `tier0_count == 0` or the top candidate has `needs_redraft == True`, call "
+    "`redraft_latex_paragraph` / `stylus redraft` with `missing_premises` to natively "
+    "re-flow through Comet, then verify via `asr audit`."
+)
 
 
 @dataclass
@@ -48,6 +81,11 @@ class PassedCandidate:
     auto_repairs_applied: list[str] = field(default_factory=list)
     canonical_restorations: list[str] = field(default_factory=list)
     adapter_label: str = ""
+    drift_alerts: list[dict] = field(default_factory=list)
+    high_drift_count: int = 0
+    fidelity_tier: int = 0
+    needs_redraft: bool = False
+    round_index: int = 1
 
 
 @dataclass
@@ -70,12 +108,7 @@ class DraftResponse:
     rejected_count: int
     candidates: list[PassedCandidate] = field(default_factory=list)
     rejected: list[RejectedCandidate] = field(default_factory=list)
-    agent_protocol_reminder: str = (
-        "STYLE-FIRST / MINIMAL-SPAN REPAIR: Choose the best journal voice among `candidates` "
-        "(ranked by `style_penalty`; inspect `best_style_index` vs `best_clean_index`), keep its "
-        "prose rhythm verbatim, apply ONLY surgical minimal-span repairs for any `repair_needed` "
-        "items (never rewrite full sentences), then verify fidelity via `asr audit`."
-    )
+    agent_protocol_reminder: str = _AGENT_PROTOCOL_REMINDER_V43
     selection_mode: str = "style_first"
     locked_terms: list[str] = field(default_factory=list)
     clean_count: int = 0
@@ -83,6 +116,12 @@ class DraftResponse:
     best_style_index: int | None = None
     best_clean_index: int | None = None
     mix_plan: list[tuple[str, int]] = field(default_factory=list)
+    tier0_count: int = 0
+    early_stopped: bool = False
+    redraft_rounds_run: int = 0
+    redraft_reason: str = ""
+    auto_locked_premises: list[str] = field(default_factory=list)
+    missing_premises_summary: list[str] = field(default_factory=list)
 
     # Backward-compatible attribute aliases
     @property
@@ -96,6 +135,46 @@ class DraftResponse:
     @property
     def best_text(self) -> str:
         return self.candidates[0].unmasked_text if self.candidates else ""
+
+    def to_dict(self) -> dict:
+        return asdict(self)
+
+
+@dataclass
+class BatchDraftItem:
+    item_id: str
+    skeleton: str
+    original: str | None = None
+    style: str | None = None
+    locked_terms: list[str] | None = None
+    must_preserve: list[str] | None = None
+    forbidden_terms: list[str] | None = None
+    max_words: int | None = None
+
+
+@dataclass
+class BatchDraftResult:
+    item_id: str
+    style: str
+    response: DraftResponse | None = None
+    error: str | None = None
+    elapsed_seconds: float = 0.0
+
+    def to_dict(self) -> dict:
+        return asdict(self)
+
+
+@dataclass
+class BatchDraftResponse:
+    style: str
+    results: list[BatchDraftResult] = field(default_factory=list)
+    total_items: int = 0
+    tier0_items: int = 0
+    early_stopped_items: int = 0
+    redrafted_items: int = 0
+    failed_items: int = 0
+    concurrency: int = 1
+    elapsed_seconds: float = 0.0
 
     def to_dict(self) -> dict:
         return asdict(self)
@@ -116,8 +195,32 @@ def _merge_locked_terms(inline_terms: list[str], extra_terms: list[str] | None) 
     return merged
 
 
-def _style_sort_key(cand: PassedCandidate) -> tuple[float, int, int, bool, int]:
+def _is_pure_prose_term(term: str) -> bool:
+    """Return True if `term` contains no LaTeX math, commands, or maskable entities."""
+    if not term or "$" in term or "\\" in term:
+        return False
+    m = mask_text(term, mask_numbers=True, preserve_comments=True)
+    return len(m.mapping) == 0
+
+
+def _split_prose_and_structured_terms(terms: list[str]) -> tuple[list[str], list[str]]:
+    """Split terms into pure-prose strings vs math/LaTeX-containing structured items."""
+    prose: list[str] = []
+    structured: list[str] = []
+    for raw in terms:
+        t = raw.strip()
+        if not t:
+            continue
+        if _is_pure_prose_term(t):
+            prose.append(t)
+        else:
+            structured.append(t)
+    return prose, structured
+
+
+def _style_sort_key(cand: PassedCandidate) -> tuple[int, float, int, int, bool, int]:
     return (
+        cand.fidelity_tier,
         cand.style_penalty,
         cand.adjacent_4gram_repeats,
         len(cand.warnings),
@@ -126,83 +229,133 @@ def _style_sort_key(cand: PassedCandidate) -> tuple[float, int, int, bool, int]:
     )
 
 
-def _clean_sort_key(cand: PassedCandidate) -> tuple[bool, float, int, int]:
+def _clean_sort_key(cand: PassedCandidate) -> tuple[bool, int, float, int, int]:
     return (
         not cand.is_clean,
+        cand.fidelity_tier,
         cand.style_penalty,
         len(cand.warnings),
         cand.candidate_index,
     )
 
 
-async def draft_paragraph(
-    skeleton: str,
-    style: str,
-    config: AppConfig,
+def _check_auto_locked_prose(text: str, terms: list[str]) -> list[str]:
+    """Return terms from `terms` missing from prose (outside math/commands), without altering casing."""
+    if not terms:
+        return []
+    present = set(check_forbidden_terms(text, terms))
+    return [t for t in terms if t not in present]
+
+
+def _check_structured_premises(text: str, items: list[str]) -> list[str]:
+    """Return structured/math must-preserve items absent from `text`."""
+    missing: list[str] = []
+    for item in items:
+        if _is_pure_prose_term(item):
+            if not check_forbidden_terms(text, [item]):
+                missing.append(item)
+        elif not _premise_present_in_chunk(item, text):
+            missing.append(item)
+    return missing
+
+
+def _extract_missing_premises_summary(
+    candidates: list[PassedCandidate],
+    rejected: list[RejectedCandidate],
+    mapping: dict[str, str],
+    skeleton_for_context: str = "",
+) -> list[str]:
+    """Extract a deduplicated, actionable list of missing premises for guided redraft."""
+    if any(c.fidelity_tier == 0 for c in candidates):
+        return []
+
+    items: list[str] = []
+    seen: set[str] = set()
+
+    def _add(val: str) -> None:
+        cleaned = val.strip()
+        if cleaned and cleaned.lower() not in seen:
+            seen.add(cleaned.lower())
+            items.append(cleaned)
+
+    def _consume_repair_tags(tags: list[str]) -> None:
+        for tag in tags:
+            if tag.startswith("missing_placeholders:"):
+                payload = tag.split(":", 1)[1]
+                for tok in payload.split(","):
+                    t = tok.strip()
+                    if t:
+                        _add(mapping.get(t, t))
+            elif tag.startswith("missing_locked_term:"):
+                _add(tag.split(":", 1)[1])
+
+    if candidates:
+        top = candidates[0]
+        _consume_repair_tags(top.repair_needed)
+        for alert in top.drift_alerts:
+            code = str(alert.get("code", ""))
+            severity = str(alert.get("severity", ""))
+            if severity != "high" or code not in HIGH_RISK_ALERT_CODES:
+                continue
+            orig_matches = alert.get("original_matches") or []
+            if code in (
+                "DROPPED_CONDITION",
+                "MISSING_MATH_QUALIFIER",
+                "MISSING_LOCKED_TERM",
+                "CONCEPT_SUBSTITUTION",
+                "SIGN_OR_BOUND_SHIFT",
+            ):
+                for m in orig_matches:
+                    if isinstance(m, str) and m.strip():
+                        _add(m)
+            elif code in ("QUANTIFIER_SHIFT", "NEGATION_SHIFT"):
+                cond_caveat_text = ""
+                if skeleton_for_context:
+                    m_cc = re.findall(
+                        r"(?im)^\s*\[(?:CONDITIONS|CAVEATS)\]\s*\n(.*?)(?=^\s*\[[A-Z][A-Z0-9 _-]*\]|\Z)",
+                        skeleton_for_context,
+                        flags=re.DOTALL,
+                    )
+                    cond_caveat_text = "\n".join(m_cc)
+                for m in orig_matches:
+                    if not isinstance(m, str) or not m.strip():
+                        continue
+                    ml = m.strip().lower()
+                    if ml not in _BARE_FUNCTION_TOKENS or (
+                        cond_caveat_text
+                        and re.search(rf"\b{re.escape(ml)}\b", cond_caveat_text, re.IGNORECASE)
+                    ):
+                        _add(m)
+    elif rejected:
+        _consume_repair_tags(rejected[0].hard_errors)
+
+    return items
+
+
+def _evaluate_raw_candidates(
+    raw_candidates: list[RawCandidate],
     *,
-    backend: InferenceBackend | None = None,
-    n: int | None = None,
-    base_seed: int = 42,
-    mask_numbers: bool = True,
-    locked_terms: list[str] | None = None,
-    selection_mode: str = "style_first",
-    mix: str | list[tuple[str, int]] | None = None,
-    top_k: int | None = None,
-) -> DraftResponse:
-    """Run Extract Locks -> Mask -> Best-of-N (Single or Mixed) -> Safe Auto-Repair -> Style-First Rank -> Unmask."""
-    if selection_mode not in _VALID_SELECTION_MODES:
-        valid = ", ".join(sorted(_VALID_SELECTION_MODES))
-        raise ValueError(
-            f"Unsupported selection_mode '{selection_mode}'. Expected one of: {valid}."
-        )
-
-    profile = config.get_style(style)
-
-    # 1. Transparently extract inline `[[...]]` / `[LOCKED_TERMS]` before masking so zero OOD tokens hit the LoRA
-    clean_skeleton, inline_terms = extract_locked_terms(skeleton)
-    all_locked_terms = _merge_locked_terms(inline_terms, locked_terms)
-
-    # 2. Mask LaTeX entities/numbers/comments
-    mask_res = mask_text(clean_skeleton, mask_numbers=mask_numbers, preserve_comments=True)
-
-    # 3. Resolve single-adapter vs multi-adapter mix plan
-    client = backend or create_backend(config.serving)
-    base_n = n if n is not None else profile.sampling.n
-
-    mix_plan: list[tuple[str, int]] = []
-    if mix is not None:
-        if isinstance(mix, str):
-            mix_plan = parse_mix_spec(mix, total_n=base_n)
-        else:
-            mix_plan = list(mix)
-    elif profile.mix_styles:
-        mix_plan = list(profile.mix_styles.items())
-
-    if mix_plan:
-        requested_n = sum(count for _, count in mix_plan)
-        prompt_by_style = {
-            sname: format_completion_prompt(sname, mask_res.masked)
-            for sname, _ in mix_plan
-        }
-        raw_candidates = await generate_mixed_candidates(
-            client,
-            prompt_by_style,
-            config,
-            mix_plan,
-            base_seed=base_seed,
-        )
-    else:
-        requested_n = base_n
-        prompt = format_completion_prompt(style, mask_res.masked)
-        raw_candidates = await client.generate_candidates(
-            prompt, profile, n=requested_n, base_seed=base_seed
-        )
-
+    mask_res: MaskResult,
+    clean_skeleton: str,
+    reference_text: str,
+    style: str,
+    profile: StyleProfile,
+    explicit_prose_locked: list[str],
+    structured_must_preserve: list[str],
+    auto_locked_prose: list[str],
+    forbidden_terms: list[str],
+    max_words: int | None,
+    selection_mode: str,
+    mask_numbers: bool,
+    round_index: int = 1,
+    index_offset: int = 0,
+) -> tuple[list[PassedCandidate], list[RejectedCandidate]]:
+    """Run safe auto-repair, validation, drift audit, forbidden-term check, and tiering."""
     passed: list[PassedCandidate] = []
     rejected: list[RejectedCandidate] = []
 
-    # 4. Deterministic safe auto-repair, validation, unmasking, locked-term restoration, and classification
     for rc in raw_candidates:
+        cand_idx = index_offset + rc.index
         adapter_label = rc.adapter_label or style
         repaired_masked, auto_repairs = apply_safe_auto_repairs(
             rc.cleaned_text, mask_res.masked
@@ -215,14 +368,83 @@ async def draft_paragraph(
         syntax_issues = detect_placeholder_syntax_issues(repaired_masked, mask_res.masked)
         unmasked = unmask_text(repaired_masked, mask_res.mapping, strict=False)
         restored_text, locked_missing, canon_restores = check_and_restore_locked_terms(
-            unmasked, all_locked_terms
+            unmasked, explicit_prose_locked
         )
+
+        # Combine missing locked terms from explicit prose locks, auto-locked prose, & structured must_preserve
+        all_locked_missing: list[str] = list(locked_missing)
+        seen_missing = {t.lower() for t in all_locked_missing}
+        for term in [
+            *_check_auto_locked_prose(restored_text, auto_locked_prose),
+            *_check_structured_premises(restored_text, structured_must_preserve),
+        ]:
+            if term.lower() not in seen_missing:
+                seen_missing.add(term.lower())
+                all_locked_missing.append(term)
+
+        forbidden_hits = check_forbidden_terms(restored_text, forbidden_terms)
+
+        # Run lightweight deterministic drift evaluation against reference_text (original or clean_skeleton)
+        if restored_text.strip() and "empty_output" not in report.hard_errors:
+            drift_alert_objs = evaluate_candidate_drift(
+                reference_text,
+                restored_text,
+                skeleton_text=clean_skeleton,
+                locked_terms=explicit_prose_locked,
+                mask_numbers=mask_numbers,
+            )
+        else:
+            drift_alert_objs = []
+
+        drift_alert_dicts = [asdict(a) for a in drift_alert_objs]
+        high_drift_codes = [
+            a.code
+            for a in drift_alert_objs
+            if a.severity == "high" and a.code in HIGH_RISK_ALERT_CODES
+        ]
+        high_drift_count = len(high_drift_codes)
+        repair_drift_codes = (
+            [c for c in high_drift_codes if c != "MISSING_LOCKED_TERM"]
+            if all_locked_missing
+            else high_drift_codes
+        )
+
         is_catastrophic, is_clean, repair_needed = classify_candidate_repairability(
-            report, locked_missing, syntax_issues
+            report,
+            all_locked_missing,
+            syntax_issues,
+            high_drift_alerts=repair_drift_codes,
+            forbidden_hits=forbidden_hits,
         )
         style_pen, adj_rep, long_par = compute_style_score(
             repaired_masked, restored_text, report
         )
+
+        word_budget_exceeded = False
+        if max_words is not None and max_words > 0 and report.candidate_word_count > max_words:
+            word_budget_exceeded = True
+            excess = report.candidate_word_count - max_words
+            budget_tag = f"exceeds_max_words:{report.candidate_word_count}>{max_words}"
+            if budget_tag not in repair_needed:
+                repair_needed.append(budget_tag)
+            is_clean = False
+            style_pen = round(style_pen + excess * 0.15 + 1.0, 3)
+
+        has_fidelity_defect = (
+            bool(report.hard_errors)
+            or bool(all_locked_missing)
+            or high_drift_count > 0
+            or bool(forbidden_hits)
+        )
+        if has_fidelity_defect:
+            fidelity_tier = 2
+            needs_redraft = True
+        elif syntax_issues or word_budget_exceeded or repair_needed:
+            fidelity_tier = 1
+            needs_redraft = False
+        else:
+            fidelity_tier = 0
+            needs_redraft = False
 
         if is_catastrophic or (selection_mode == "clean_first" and not is_clean):
             reject_reasons: list[str] = []
@@ -233,7 +455,7 @@ async def draft_paragraph(
                 reject_reasons.append(f"catastrophic_word_ratio:{report.word_ratio}")
             rejected.append(
                 RejectedCandidate(
-                    candidate_index=rc.index,
+                    candidate_index=cand_idx,
                     seed=rc.seed,
                     hard_errors=reject_reasons,
                     masked_preview=repaired_masked[:240],
@@ -245,7 +467,7 @@ async def draft_paragraph(
         diff = compute_diff_summary(clean_skeleton.strip(), restored_text.strip())
         passed.append(
             PassedCandidate(
-                candidate_index=rc.index,
+                candidate_index=cand_idx,
                 seed=rc.seed,
                 unmasked_text=restored_text,
                 masked_text=repaired_masked,
@@ -263,33 +485,396 @@ async def draft_paragraph(
                 auto_repairs_applied=auto_repairs,
                 canonical_restorations=canon_restores,
                 adapter_label=adapter_label,
+                drift_alerts=drift_alert_dicts,
+                high_drift_count=high_drift_count,
+                fidelity_tier=fidelity_tier,
+                needs_redraft=needs_redraft,
+                round_index=round_index,
             )
         )
 
+    return passed, rejected
+
+
+async def _sample_and_evaluate_round(
+    *,
+    client: InferenceBackend,
+    style: str,
+    profile: StyleProfile,
+    config: AppConfig,
+    clean_skeleton: str,
+    reference_text: str,
+    mask_res: MaskResult,
+    mix_plan: list[tuple[str, int]],
+    requested_n: int,
+    base_seed: int,
+    adaptive_waves: bool,
+    wave_size: int,
+    dynamic_max_tokens: bool,
+    explicit_prose_locked: list[str],
+    structured_must_preserve: list[str],
+    auto_locked_prose: list[str],
+    forbidden_terms: list[str],
+    max_words: int | None,
+    selection_mode: str,
+    mask_numbers: bool,
+    round_index: int,
+    index_offset: int = 0,
+) -> tuple[list[PassedCandidate], list[RejectedCandidate], bool]:
+    """Run one generation + evaluation round (supporting mix_plan, dynamic n_predict, and adaptive waves)."""
+    if dynamic_max_tokens:
+        if mix_plan:
+            style_cap = min(config.get_style(sname).sampling.max_tokens for sname, _ in mix_plan)
+        else:
+            style_cap = profile.sampling.max_tokens
+        max_tokens_override: int | None = compute_dynamic_max_tokens(mask_res.masked, style_cap)
+    else:
+        max_tokens_override = None
+
+    if mix_plan:
+        prompt_by_style = {
+            sname: format_completion_prompt(sname, mask_res.masked)
+            for sname, _ in mix_plan
+        }
+        raw_candidates = await generate_mixed_candidates(
+            client,
+            prompt_by_style,
+            config,
+            mix_plan,
+            base_seed=base_seed,
+            max_tokens_override=max_tokens_override,
+        )
+        passed, rejected = _evaluate_raw_candidates(
+            raw_candidates,
+            mask_res=mask_res,
+            clean_skeleton=clean_skeleton,
+            reference_text=reference_text,
+            style=style,
+            profile=profile,
+            explicit_prose_locked=explicit_prose_locked,
+            structured_must_preserve=structured_must_preserve,
+            auto_locked_prose=auto_locked_prose,
+            forbidden_terms=forbidden_terms,
+            max_words=max_words,
+            selection_mode=selection_mode,
+            mask_numbers=mask_numbers,
+            round_index=round_index,
+            index_offset=index_offset,
+        )
+        return passed, rejected, False
+
+    prompt = format_completion_prompt(style, mask_res.masked)
+    eff_wave_size = max(1, wave_size)
+
+    if adaptive_waves and requested_n > eff_wave_size:
+        # Wave 1
+        raw_w1 = await call_generate_candidates(
+            client,
+            prompt,
+            profile,
+            n=eff_wave_size,
+            base_seed=base_seed,
+            max_tokens_override=max_tokens_override,
+        )
+        passed_w1, rejected_w1 = _evaluate_raw_candidates(
+            raw_w1,
+            mask_res=mask_res,
+            clean_skeleton=clean_skeleton,
+            reference_text=reference_text,
+            style=style,
+            profile=profile,
+            explicit_prose_locked=explicit_prose_locked,
+            structured_must_preserve=structured_must_preserve,
+            auto_locked_prose=auto_locked_prose,
+            forbidden_terms=forbidden_terms,
+            max_words=max_words,
+            selection_mode=selection_mode,
+            mask_numbers=mask_numbers,
+            round_index=round_index,
+            index_offset=index_offset,
+        )
+        has_fast_winner = any(
+            c.fidelity_tier == 0
+            and c.style_penalty <= 1.5
+            and c.long_parenthetical_count == 0
+            for c in passed_w1
+        )
+        if has_fast_winner:
+            return passed_w1, rejected_w1, True
+
+        # Wave 2: sample remaining candidates with non-overlapping seeds & sequential indices
+        rem_n = requested_n - eff_wave_size
+        raw_w2 = await call_generate_candidates(
+            client,
+            prompt,
+            profile,
+            n=rem_n,
+            base_seed=base_seed + eff_wave_size,
+            max_tokens_override=max_tokens_override,
+        )
+        passed_w2, rejected_w2 = _evaluate_raw_candidates(
+            raw_w2,
+            mask_res=mask_res,
+            clean_skeleton=clean_skeleton,
+            reference_text=reference_text,
+            style=style,
+            profile=profile,
+            explicit_prose_locked=explicit_prose_locked,
+            structured_must_preserve=structured_must_preserve,
+            auto_locked_prose=auto_locked_prose,
+            forbidden_terms=forbidden_terms,
+            max_words=max_words,
+            selection_mode=selection_mode,
+            mask_numbers=mask_numbers,
+            round_index=round_index,
+            index_offset=index_offset + eff_wave_size,
+        )
+        return [*passed_w1, *passed_w2], [*rejected_w1, *rejected_w2], False
+
+    raw_candidates = await call_generate_candidates(
+        client,
+        prompt,
+        profile,
+        n=requested_n,
+        base_seed=base_seed,
+        max_tokens_override=max_tokens_override,
+    )
+    passed, rejected = _evaluate_raw_candidates(
+        raw_candidates,
+        mask_res=mask_res,
+        clean_skeleton=clean_skeleton,
+        reference_text=reference_text,
+        style=style,
+        profile=profile,
+        explicit_prose_locked=explicit_prose_locked,
+        structured_must_preserve=structured_must_preserve,
+        auto_locked_prose=auto_locked_prose,
+        forbidden_terms=forbidden_terms,
+        max_words=max_words,
+        selection_mode=selection_mode,
+        mask_numbers=mask_numbers,
+        round_index=round_index,
+        index_offset=index_offset,
+    )
+    return passed, rejected, False
+
+
+async def draft_paragraph(
+    skeleton: str,
+    style: str,
+    config: AppConfig,
+    *,
+    backend: InferenceBackend | None = None,
+    n: int | None = None,
+    base_seed: int = 42,
+    mask_numbers: bool = True,
+    locked_terms: list[str] | None = None,
+    selection_mode: str = "style_first",
+    mix: str | list[tuple[str, int]] | None = None,
+    top_k: int | None = None,
+    original: str | None = None,
+    must_preserve: list[str] | None = None,
+    auto_lock_premises: bool = True,
+    forbidden_terms: list[str] | None = None,
+    max_words: int | None = None,
+    adaptive_waves: bool = False,
+    wave_size: int = 2,
+    auto_redraft: bool = False,
+    max_redraft_rounds: int = 1,
+    dynamic_max_tokens: bool = True,
+) -> DraftResponse:
+    """Run Extract Locks -> Auto-Lock Premises -> Mask -> Best-of-N -> Drift Audit -> Fidelity-Tiered Rank -> Optional Guided Auto-Redraft."""
+    if selection_mode not in _VALID_SELECTION_MODES:
+        valid = ", ".join(sorted(_VALID_SELECTION_MODES))
+        raise ValueError(
+            f"Unsupported selection_mode '{selection_mode}'. Expected one of: {valid}."
+        )
+
+    profile = config.get_style(style)
+
+    # 1. Transparently extract inline `[[...]]` / `[LOCKED_TERMS]` before masking so zero OOD tokens hit the LoRA
+    clean_skeleton, inline_terms = extract_locked_terms(skeleton)
+    all_locked_terms = _merge_locked_terms(inline_terms, locked_terms)
+    explicit_prose_locked, explicit_structured_locked = _split_prose_and_structured_terms(
+        all_locked_terms
+    )
+    structured_must_preserve = _merge_locked_terms(explicit_structured_locked, must_preserve)
+
+    reference_text = original.strip() if (original is not None and original.strip()) else clean_skeleton
+
+    # 1b. Auto-extract mandatory premises from `original or clean_skeleton`; lock prose qualifiers
+    # ONLY when they actually appear in `clean_skeleton`.
+    auto_locked_prose: list[str] = []
+    auto_locked_premises: list[str] = []
+    if auto_lock_premises:
+        extracted = extract_mandatory_premises(reference_text)
+        if isinstance(extracted, dict):
+            explicit_low = {t.lower() for t in all_locked_terms}
+            raw_prose = [
+                q.strip()
+                for q in extracted.get("prose_qualifiers", [])
+                if isinstance(q, str) and q.strip()
+            ]
+            # Only enforce prose qualifiers that actually appear in clean_skeleton
+            in_skel_prose = check_forbidden_terms(clean_skeleton, raw_prose)
+            for q in in_skel_prose:
+                if q.lower() not in explicit_low:
+                    auto_locked_prose.append(q)
+                    auto_locked_premises.append(q)
+            for key in ("math_conditions", "math_qualifiers"):
+                for item in extracted.get(key, []):
+                    if (
+                        isinstance(item, str)
+                        and item.strip()
+                        and _premise_present_in_chunk(item, clean_skeleton)
+                        and item.strip() not in auto_locked_premises
+                    ):
+                        auto_locked_premises.append(item.strip())
+
+    clean_forbidden = _merge_locked_terms([], forbidden_terms)
+
+    # 2. Mask LaTeX entities/numbers/comments
+    mask_res = mask_text(clean_skeleton, mask_numbers=mask_numbers, preserve_comments=True)
+
+    # 3. Resolve single-adapter vs multi-adapter mix plan
+    client = backend or create_backend(config.serving)
+    base_n = n if n is not None else profile.sampling.n
+
+    mix_plan: list[tuple[str, int]] = []
+    if mix is not None:
+        if isinstance(mix, str):
+            mix_plan = parse_mix_spec(mix, total_n=base_n)
+        else:
+            mix_plan = list(mix)
+    elif profile.mix_styles:
+        mix_plan = list(profile.mix_styles.items())
+
+    requested_n = sum(count for _, count in mix_plan) if mix_plan else base_n
+
+    # 4. Round 1 generation & evaluation
+    passed, rejected, early_stopped = await _sample_and_evaluate_round(
+        client=client,
+        style=style,
+        profile=profile,
+        config=config,
+        clean_skeleton=clean_skeleton,
+        reference_text=reference_text,
+        mask_res=mask_res,
+        mix_plan=mix_plan,
+        requested_n=requested_n,
+        base_seed=base_seed,
+        adaptive_waves=adaptive_waves,
+        wave_size=wave_size,
+        dynamic_max_tokens=dynamic_max_tokens,
+        explicit_prose_locked=explicit_prose_locked,
+        structured_must_preserve=structured_must_preserve,
+        auto_locked_prose=auto_locked_prose,
+        forbidden_terms=clean_forbidden,
+        max_words=max_words,
+        selection_mode=selection_mode,
+        mask_numbers=mask_numbers,
+        round_index=1,
+        index_offset=0,
+    )
+
+    sort_key = _style_sort_key if selection_mode == "style_first" else _clean_sort_key
+    passed.sort(key=sort_key)
+
+    redraft_rounds_run = 0
+    redraft_reason = ""
+    current_skeleton = clean_skeleton
+    round_mappings: dict[int, dict[str, str]] = {1: mask_res.mapping}
+    round_skeletons: dict[int, str] = {1: clean_skeleton}
+    next_index_offset = requested_n
+
+    def _resolve_active_round_context() -> tuple[dict[str, str], str]:
+        r_idx = passed[0].round_index if passed else 1
+        return (
+            round_mappings.get(r_idx, mask_res.mapping),
+            round_skeletons.get(r_idx, clean_skeleton),
+        )
+
+    # 5. Optional built-in Guided Auto-Redraft when Round 1 yields 0 Tier-0 candidates
+    if auto_redraft and max_redraft_rounds > 0 and not any(c.fidelity_tier == 0 for c in passed):
+        if passed:
+            reasons_preview = ", ".join(passed[0].repair_needed[:4])
+            redraft_reason = f"tier0_count=0 ({reasons_preview})" if reasons_preview else "tier0_count=0"
+        else:
+            redraft_reason = "tier0_count=0 (all candidates rejected)"
+
+        for round_num in range(2, 2 + max_redraft_rounds):
+            active_mapping, active_skeleton = _resolve_active_round_context()
+            missing_for_round = _extract_missing_premises_summary(
+                passed, rejected, active_mapping, active_skeleton
+            )
+            inlined_skeleton = (
+                inline_missing_premises_into_skeleton(current_skeleton, missing_for_round)
+                if missing_for_round
+                else current_skeleton
+            )
+            redraft_mask_res = mask_text(
+                inlined_skeleton, mask_numbers=mask_numbers, preserve_comments=True
+            )
+            round_mappings[round_num] = redraft_mask_res.mapping
+            round_skeletons[round_num] = inlined_skeleton
+            redraft_seed = base_seed + 1000 * (round_num - 1)
+            r_passed, r_rejected, _r_early = await _sample_and_evaluate_round(
+                client=client,
+                style=style,
+                profile=profile,
+                config=config,
+                clean_skeleton=inlined_skeleton,
+                reference_text=reference_text,
+                mask_res=redraft_mask_res,
+                mix_plan=mix_plan,
+                requested_n=requested_n,
+                base_seed=redraft_seed,
+                adaptive_waves=adaptive_waves,
+                wave_size=wave_size,
+                dynamic_max_tokens=dynamic_max_tokens,
+                explicit_prose_locked=explicit_prose_locked,
+                structured_must_preserve=structured_must_preserve,
+                auto_locked_prose=auto_locked_prose,
+                forbidden_terms=clean_forbidden,
+                max_words=max_words,
+                selection_mode=selection_mode,
+                mask_numbers=mask_numbers,
+                round_index=round_num,
+                index_offset=next_index_offset,
+            )
+            redraft_rounds_run += 1
+            next_index_offset += requested_n
+            current_skeleton = inlined_skeleton
+
+            passed.extend(r_passed)
+            rejected.extend(r_rejected)
+            passed.sort(key=sort_key)
+
+            if any(c.fidelity_tier == 0 for c in passed):
+                break
+
     total_passed = len(passed)
 
-    # 5. Deduplicate near-identical candidates by whitespace-normalized unmasked_text,
-    # keeping the cleaner / lower style_penalty copy
+    # 6. Deduplicate near-identical candidates by whitespace-normalized unmasked_text,
+    # keeping the higher-ranked (cleaner / lower fidelity_tier / lower style_penalty) copy
     dedup_map: dict[str, PassedCandidate] = {}
     for cand in passed:
         key = re.sub(r"\s+", " ", cand.unmasked_text.strip())
         existing = dedup_map.get(key)
-        if existing is None or _clean_sort_key(cand) < _clean_sort_key(existing):
+        if existing is None or sort_key(cand) < sort_key(existing):
             dedup_map[key] = cand
     passed = list(dedup_map.values())
 
-    # 6. Rank candidates according to selection_mode
-    if selection_mode == "style_first":
-        passed.sort(key=_style_sort_key)
-    else:
-        passed.sort(key=_clean_sort_key)
+    # 7. Final rank according to selection_mode
+    passed.sort(key=sort_key)
 
-    # 7. Optional top_k truncation
+    # 8. Optional top_k truncation
     if top_k is not None and top_k > 0:
         passed = passed[:top_k]
 
-    # 8. Compute summary indices and counts
+    # 9. Compute summary indices, counts, and remaining missing premises
     clean_count = sum(1 for c in passed if c.is_clean)
+    tier0_count = sum(1 for c in passed if c.fidelity_tier == 0)
     repairable_count = sum(1 for c in passed if c.needs_repair)
     if passed:
         best_style_index: int | None = min(
@@ -301,6 +886,10 @@ async def draft_paragraph(
     best_clean_index: int | None = next(
         (idx for idx, c in enumerate(passed) if c.is_clean),
         None,
+    )
+    final_mapping, final_skeleton = _resolve_active_round_context()
+    missing_premises_summary = _extract_missing_premises_summary(
+        passed, rejected, final_mapping, final_skeleton
     )
 
     return DraftResponse(
@@ -320,10 +909,194 @@ async def draft_paragraph(
         best_style_index=best_style_index,
         best_clean_index=best_clean_index,
         mix_plan=mix_plan,
+        tier0_count=tier0_count,
+        early_stopped=early_stopped,
+        redraft_rounds_run=redraft_rounds_run,
+        redraft_reason=redraft_reason,
+        auto_locked_premises=auto_locked_premises,
+        missing_premises_summary=missing_premises_summary,
+    )
+
+
+async def redraft_paragraph(
+    skeleton: str,
+    style: str,
+    config: AppConfig,
+    *,
+    missing_premises: list[str],
+    original: str | None = None,
+    forbidden_terms: list[str] | None = None,
+    locked_terms: list[str] | None = None,
+    max_words: int | None = None,
+    backend: InferenceBackend | None = None,
+    n: int | None = None,
+    base_seed: int = 1042,
+    mask_numbers: bool = True,
+    mix: str | list[tuple[str, int]] | None = None,
+    top_k: int | None = None,
+) -> DraftResponse:
+    """Guided premise-preserving redraft ("带必保前提列表的回炉重排").
+
+    Folds `missing_premises` directly into `[POINTS]` via `inline_missing_premises_into_skeleton`
+    (zero OOD tags, zero duplicate placeholders), locks pure-prose missing items into
+    `locked_terms`, checks all `missing_premises` (including math) via `must_preserve`, and
+    runs `draft_paragraph` natively through Comet with an elevated seed so every premise is
+    woven naturally into journal prose instead of parenthetical patches.
+    """
+    cleaned_missing = _merge_locked_terms([], missing_premises)
+    inlined_skeleton = inline_missing_premises_into_skeleton(skeleton, cleaned_missing)
+    prose_missing, _structured_missing = _split_prose_and_structured_terms(cleaned_missing)
+    merged_locked = _merge_locked_terms(list(locked_terms or []), prose_missing)
+
+    resp = await draft_paragraph(
+        inlined_skeleton,
+        style,
+        config,
+        backend=backend,
+        n=n,
+        base_seed=base_seed,
+        mask_numbers=mask_numbers,
+        locked_terms=merged_locked or None,
+        selection_mode="style_first",
+        mix=mix,
+        top_k=top_k,
+        original=original,
+        must_preserve=cleaned_missing or None,
+        auto_lock_premises=True,
+        forbidden_terms=forbidden_terms,
+        max_words=max_words,
+        adaptive_waves=False,
+        auto_redraft=False,
+    )
+    resp.redraft_rounds_run = max(1, resp.redraft_rounds_run)
+    resp.redraft_reason = (
+        f"guided_redraft:{', '.join(cleaned_missing[:5])}"
+        if cleaned_missing
+        else "guided_redraft"
+    )
+    for cand in resp.candidates:
+        cand.round_index = 2
+    return resp
+
+
+async def draft_batch(
+    items: list[BatchDraftItem],
+    style: str,
+    config: AppConfig,
+    *,
+    backend: InferenceBackend | None = None,
+    n: int | None = None,
+    base_seed: int = 42,
+    concurrency: int | None = None,
+    adaptive_waves: bool = True,
+    wave_size: int = 2,
+    auto_redraft: bool = True,
+    short_prose_threshold: int = 50,
+    mask_numbers: bool = True,
+    forbidden_terms: list[str] | None = None,
+) -> BatchDraftResponse:
+    """Bounded-concurrency batch drafting with short-paragraph routing and adaptive waves.
+
+    Designed for 8 GB VRAM single-GPU setups: caps concurrent in-flight items via an
+    `asyncio.Semaphore` (default `min(config.serving.parallel_slots, 2)`), routes short
+    bridge paragraphs (`prose_word_count < short_prose_threshold`) to a single wave
+    (`min(base_n, wave_size)`), and isolates per-item exceptions so one failure never
+    aborts the batch.
+    """
+    if concurrency is not None and (isinstance(concurrency, bool) or concurrency <= 0):
+        raise ValueError(f"concurrency must be a positive integer, got {concurrency!r}.")
+
+    t0 = time.monotonic()
+    eff_concurrency = (
+        concurrency
+        if concurrency is not None
+        else max(1, min(config.serving.parallel_slots, 2))
+    )
+    sem = asyncio.Semaphore(eff_concurrency)
+    shared_backend = backend or create_backend(config.serving)
+    eff_wave_size = max(1, wave_size)
+
+    async def _run_one(idx: int, item: BatchDraftItem) -> BatchDraftResult:
+        item_style = item.style or style
+        item_t0 = time.monotonic()
+        async with sem:
+            try:
+                profile = config.get_style(item_style)
+                base_n = n if n is not None else profile.sampling.n
+                clean_skel, _ = extract_locked_terms(item.skeleton)
+                masked_skel = mask_text(
+                    clean_skel, mask_numbers=mask_numbers, preserve_comments=True
+                ).masked
+                wc = prose_word_count(masked_skel)
+                is_short = wc < short_prose_threshold
+                eff_n = min(base_n, eff_wave_size) if is_short else base_n
+                item_adaptive = False if is_short else adaptive_waves
+                merged_forbidden = _merge_locked_terms(
+                    list(forbidden_terms or []), item.forbidden_terms
+                )
+
+                resp = await draft_paragraph(
+                    item.skeleton,
+                    item_style,
+                    config,
+                    backend=shared_backend,
+                    n=eff_n,
+                    base_seed=base_seed + idx * 100,
+                    mask_numbers=mask_numbers,
+                    locked_terms=item.locked_terms,
+                    original=item.original,
+                    must_preserve=item.must_preserve,
+                    forbidden_terms=merged_forbidden or None,
+                    max_words=item.max_words,
+                    adaptive_waves=item_adaptive,
+                    wave_size=eff_wave_size,
+                    auto_redraft=auto_redraft,
+                    dynamic_max_tokens=True,
+                )
+                return BatchDraftResult(
+                    item_id=item.item_id,
+                    style=item_style,
+                    response=resp,
+                    error=None,
+                    elapsed_seconds=round(time.monotonic() - item_t0, 4),
+                )
+            except Exception as exc:  # noqa: BLE001
+                return BatchDraftResult(
+                    item_id=item.item_id,
+                    style=item_style,
+                    response=None,
+                    error=f"{type(exc).__name__}: {exc}",
+                    elapsed_seconds=round(time.monotonic() - item_t0, 4),
+                )
+
+    results = list(await asyncio.gather(*[_run_one(i, item) for i, item in enumerate(items)]))
+
+    failed_items = sum(1 for r in results if r.error is not None or r.response is None)
+    tier0_items = sum(
+        1 for r in results if r.response is not None and r.response.tier0_count > 0
+    )
+    early_stopped_items = sum(
+        1 for r in results if r.response is not None and r.response.early_stopped
+    )
+    redrafted_items = sum(
+        1 for r in results if r.response is not None and r.response.redraft_rounds_run > 0
+    )
+
+    return BatchDraftResponse(
+        style=style,
+        results=results,
+        total_items=len(results),
+        tier0_items=tier0_items,
+        early_stopped_items=early_stopped_items,
+        redrafted_items=redrafted_items,
+        failed_items=failed_items,
+        concurrency=eff_concurrency,
+        elapsed_seconds=round(time.monotonic() - t0, 4),
     )
 
 
 # Backward-compatible alias
 rewrite_paragraph = draft_paragraph
+
 
 

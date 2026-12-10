@@ -1,4 +1,4 @@
-# Stylus v4.1.2 — Comet Style Registry & Local Serving Config
+# Stylus v4.3 — Comet Style Registry & Local Serving Config
 # Powered by Comet-3.7-L-12B (PRL) and Comet-3.6-B-12B (PRB/PRX) on google/gemma-4-12B Base.
 # Extensible: add new styles (e.g., nature, personal) as entries under `styles`.
 
@@ -6,6 +6,14 @@ serving:
   # Best practice (late 2026): llama-server supports 1 shared base GGUF + multiple
   # hot-swapped LoRA GGUF adapters per request (`--lora-init-without-apply`) and
   # continuous batching (`--parallel 4`) for fast Best-of-N sampling.
+  # Stylus v4.3 throughput controls (configured at runtime via CLI/MCP, not extra YAML keys):
+  #   - adaptive_waves (`--adaptive-waves`): samples wave_size=2 first and early-stops
+  #     before wave 2 whenever a clean Tier-0 candidate lands with low style_penalty.
+  #   - dynamic_max_tokens (default True in pipeline): bounds per-request `n_predict`
+  #     from masked skeleton length up to `sampling.max_tokens` so short SM paragraphs
+  #     never occupy a slot for 640-768 tokens.
+  #   - draft-batch concurrency: defaults to `min(parallel_slots, 2)` to saturate
+  #     8 GB single GPUs without KV-cache OOM.
   # Note: Ollama >= 0.34.1 removed Modelfile ADAPTER support.
   backend: llama_server
   base_url: "http://127.0.0.1:8080"
@@ -28,12 +36,12 @@ styles:
     lora_path: "models/loras/comet-3.7-L-12B-f16.gguf"  # Stylus v4.1.2 Release: Comet-3.7-L-12B
     lora_scale: 1.0
     sampling:
-      n: 4
+      n: 4  # With `--adaptive-waves`, samples 2 first and early-stops if Tier-0 is clean
       temperature: 0.45
       top_p: 0.88
       min_p: 0.05
       repeat_penalty: 1.05
-      max_tokens: 640
+      max_tokens: 640  # Upper ceiling for v4.3 dynamic `n_predict` sizing
     validation:
       min_word_ratio: 0.65
       max_word_ratio: 2.40
@@ -55,12 +63,12 @@ styles:
     lora_path: "models/loras/comet-3.6-B-12B-f16.gguf"  # Stylus v4.1.2 Release: Comet-3.6-B-12B
     lora_scale: 1.0
     sampling:
-      n: 4
+      n: 4  # With `--adaptive-waves`, samples 2 first and early-stops if Tier-0 is clean
       temperature: 0.45
       top_p: 0.88
       min_p: 0.05
       repeat_penalty: 1.05
-      max_tokens: 768
+      max_tokens: 768  # Upper ceiling for v4.3 dynamic `n_predict` sizing
     validation:
       min_word_ratio: 0.70
       max_word_ratio: 2.75

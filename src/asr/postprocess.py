@@ -896,7 +896,7 @@ def compute_style_score(
     """Compute pure prose style penalty for Style-First Best-of-N reranking (lower is better).
 
     Formula:
-        ``report.prose_penalty + 0.35 * adj_4gram_repeats + 0.60 * ai_ism_count + 0.20 * long_paren_count``
+        ``report.prose_penalty + 0.35 * adj_4gram_repeats + 0.60 * ai_ism_count + 1.50 * long_paren_count``
 
     where ``ai_ism_count`` counts ``residual_ai_isms`` warnings in ``report.warnings`` and
     ``long_paren_count`` counts ``R7_long_parenthetical`` / ``R7_parenthetical_clutter``
@@ -920,10 +920,418 @@ def compute_style_score(
         report.prose_penalty
         + 0.35 * adj_4gram_repeats
         + 0.60 * ai_ism_count
-        + 0.20 * long_paren_count,
+        + 1.50 * long_paren_count,
         3,
     )
     return style_penalty, adj_4gram_repeats, long_paren_count
+
+
+def check_forbidden_terms(text: str, forbidden_terms: list[str]) -> list[str]:
+    """Detect forbidden terms/phrases in prose outside LaTeX math, comments, and commands.
+
+    Performs case-insensitive, word-boundary-aware matching (with hyphen/en-dash equivalence)
+    across non-protected prose segments using ``_find_protected_spans(protect_commands=True)``.
+    Returns deduplicated matched forbidden terms in input order.
+    """
+    if not text or not forbidden_terms:
+        return []
+
+    cleaned_terms: list[str] = []
+    seen: set[str] = set()
+    for raw in forbidden_terms:
+        t = raw.strip()
+        if t and t not in seen:
+            seen.add(t)
+            cleaned_terms.append(t)
+
+    if not cleaned_terms:
+        return []
+
+    protected_spans = _find_protected_spans(text, protect_commands=True)
+    searchable_ranges = [
+        (start, end)
+        for start, end, is_protected in _iter_searchable_segments(text, protected_spans)
+        if not is_protected
+    ]
+
+    hits: list[str] = []
+    for term in cleaned_terms:
+        pattern = _compile_locked_term_pattern(term)
+        if any(pattern.search(text[s:e]) for s, e in searchable_ranges):
+            hits.append(term)
+    return hits
+
+
+_SECTION_HEADER_CAPTURE_RE = re.compile(r"^\s*\[([A-Z][A-Z0-9 _-]*)\](.*)$")
+_RIGOR_PREFIX_RE = re.compile(r"^\s*\[rigor\s*:\s*[a-z_]+\]\s*", re.IGNORECASE)
+_CLAUSE_STARTER_RE = re.compile(
+    r"^(?:assuming|provided|whenever|where|when|if|unless|under|for|in|with|"
+    r"subject\s+to|holds|applies|restricted\s+to|conditioned\s+on|neglecting|ignoring)\b",
+    re.IGNORECASE,
+)
+
+
+def _normalize_entity_for_dedup(token: str, raw: str) -> str:
+    """Normalize a masked LaTeX entity for duplicate-placeholder prevention."""
+    s = raw.strip()
+    if token.startswith(("<MATH_", "<DMATH_")):
+        if (s.startswith("$$") and s.endswith("$$") and len(s) >= 4) or (
+            s.startswith("\\[") and s.endswith("\\]") and len(s) >= 4
+        ) or (s.startswith("\\(") and s.endswith("\\)") and len(s) >= 4):
+            inner = s[2:-2]
+        elif s.startswith("$") and s.endswith("$") and len(s) >= 2:
+            inner = s[1:-1]
+        else:
+            inner = s
+        inner = re.sub(r"\\leq(?:slant)?(?![A-Za-z])", r"\\le", inner)
+        inner = re.sub(r"\\geq(?:slant)?(?![A-Za-z])", r"\\ge", inner)
+        inner = re.sub(r"\\ne(?![A-Za-z])", r"\\neq", inner)
+        inner = re.sub(r"([_^])\{([A-Za-z0-9])\}", r"\1\2", inner)
+        inner = re.sub(r"\s+", "", inner)
+        return f"MATH:{inner}"
+    kind = token.split("_", 1)[0].lstrip("<")
+    return f"{kind}:{re.sub(r'\s+', ' ', s)}"
+
+
+def _extract_normalized_entity_keys(text: str) -> set[str]:
+    """Return the set of normalized LaTeX/number entity keys present in ``text``."""
+    m = mask_text(text, mask_numbers=True, preserve_comments=True)
+    return {_normalize_entity_for_dedup(tok, raw) for tok, raw in m.mapping.items()}
+
+
+def _premise_present_in_chunk(premise: str, chunk: str) -> bool:
+    """Return True if ``premise`` (prose, math condition, or math-prefixed qualifier) appears in ``chunk``."""
+    if not premise or not chunk:
+        return False
+    if premise.lower() in chunk.lower():
+        return True
+
+    p_mask = mask_text(premise, mask_numbers=True, preserve_comments=True)
+    p_entities = {_normalize_entity_for_dedup(tok, raw) for tok, raw in p_mask.mapping.items()}
+
+    if not p_entities:
+        return bool(_compile_locked_term_pattern(premise).search(chunk))
+
+    c_entities = _extract_normalized_entity_keys(chunk)
+    if not p_entities.issubset(c_entities):
+        return False
+
+    # Also check any non-placeholder alphabetic prose words attached to the math entity
+    prose_part = PLACEHOLDER_RE.sub(" ", p_mask.masked)
+    prose_tokens = re.findall(r"[A-Za-z]+(?:-[A-Za-z]+)*", prose_part)
+    if not prose_tokens:
+        return True
+    chunk_low = chunk.lower()
+    for tok in prose_tokens:
+        tlow = tok.lower()
+        if tlow in chunk_low:
+            continue
+        if len(tlow) >= 7 and "-" not in tlow and tlow[:6] in chunk_low:
+            continue
+        return False
+    return True
+
+
+def _format_inlined_clause(items: list[str]) -> str:
+    """Format one or more missing premises into a clean, neutral Skeleton IR clause."""
+    cleaned = [item.strip().rstrip(".") for item in items if item.strip()]
+    if not cleaned:
+        return ""
+    if len(cleaned) == 1:
+        item = cleaned[0]
+        if _CLAUSE_STARTER_RE.match(item):
+            text = (item[0].upper() + item[1:]) if item[0].islower() else item
+        else:
+            text = f"Specifically, {item}"
+    elif len(cleaned) == 2:
+        text = f"Specifically, {cleaned[0]} and {cleaned[1]}"
+    else:
+        text = f"Specifically, {', '.join(cleaned[:-1])}, and {cleaned[-1]}"
+
+    if not text.endswith((".", "!", "?")):
+        text += "."
+    return text
+
+
+def _append_clause_to_bullet(bullet_line: str, clause: str) -> str:
+    """Fold a concise prose clause onto an existing bullet line without introducing parentheses."""
+    eol = ""
+    core = bullet_line
+    if core.endswith("\r\n"):
+        eol = "\r\n"
+        core = core[:-2]
+    elif core.endswith("\n"):
+        eol = "\n"
+        core = core[:-1]
+
+    stripped = core.rstrip()
+    clean_clause = clause.strip().rstrip(".")
+    if not clean_clause:
+        return bullet_line
+    if stripped.endswith((".", "!", "?")):
+        punct = stripped[-1]
+        base = stripped[:-1].rstrip()
+        return f"{base}; specifically, {clean_clause}{punct}{eol}"
+    return f"{stripped}; specifically, {clean_clause}.{eol}"
+
+
+def inline_missing_premises_into_skeleton(
+    skeleton: str,
+    missing_premises: list[str],
+) -> str:
+    """Deterministically fold missing premises/conditions/math items into ``[POINTS]``.
+
+    Ensures Comet-3.7-L / Comet-3.6-B natively weaves every dropped premise into prose
+    without OOD tags or duplicate LaTeX placeholders:
+    - If a missing item sits in ``[CONDITIONS]`` or ``[CAVEATS]``, that bullet is promoted
+      directly into ``[POINTS]`` (and an empty ``[CONDITIONS]``/``[CAVEATS]`` header is
+      removed), preserving the exact LaTeX placeholder multiset.
+    - If a missing item is absent from ``[POINTS]`` and introduces no duplicate LaTeX
+      entity, it is added as a concise ``[POINTS]`` bullet (with ``[rigor: context]`` when
+      the skeleton uses rigor tags).
+    - If a missing item contains a LaTeX entity already present in ``[POINTS]`` alongside
+      missing prose qualifiers, only the missing prose is folded into the matching bullet
+      so no placeholder is ever duplicated.
+    """
+    cleaned_missing: list[str] = []
+    seen_missing: set[str] = set()
+    for raw in missing_premises:
+        item = raw.strip()
+        if item and item not in seen_missing:
+            seen_missing.add(item)
+            cleaned_missing.append(item)
+
+    if not cleaned_missing or not skeleton.strip():
+        return skeleton
+
+    eol = "\r\n" if "\r\n" in skeleton else "\n"
+    has_trailing_nl = skeleton.endswith(("\n", "\r"))
+    lines = skeleton.splitlines(keepends=True)
+
+    # Identify protected math spans so headers inside math are never misparsed
+    math_spans = _find_protected_spans(skeleton, protect_commands=False)
+    line_offsets: list[int] = []
+    pos = 0
+    for ln in lines:
+        line_offsets.append(pos)
+        pos += len(ln)
+
+    def _in_math(offset: int) -> bool:
+        return any(s <= offset < e for s, e in math_spans)
+
+    # Partition into sections: list of [section_name, header_line_or_None, body_lines]
+    sections: list[list[object]] = []
+    preamble_lines: list[str] = []
+    current_sec: list[object] | None = None
+
+    for idx, ln in enumerate(lines):
+        m_hdr = None if _in_math(line_offsets[idx]) else _SECTION_HEADER_CAPTURE_RE.match(ln)
+        if m_hdr:
+            sec_name = m_hdr.group(1).strip().upper()
+            current_sec = [sec_name, ln, []]
+            sections.append(current_sec)
+        elif current_sec is None:
+            preamble_lines.append(ln)
+        else:
+            body_list: list[str] = current_sec[2]  # type: ignore[assignment]
+            body_list.append(ln)
+
+    points_sec: list[object] | None = next(
+        (sec for sec in sections if sec[0] == "POINTS"), None
+    )
+
+    if points_sec is not None:
+        points_body: list[str] = points_sec[2]  # type: ignore[assignment]
+        uses_rigor = any(_RIGOR_PREFIX_RE.search(ln.lstrip("-*• \t")) for ln in points_body)
+
+        def _insert_points_bullet(bullet_text: str) -> None:
+            """Insert a formatted bullet right after the last non-blank line in `[POINTS]`."""
+            body = bullet_text.strip()
+            if uses_rigor and not _RIGOR_PREFIX_RE.match(body):
+                body = f"[rigor: context] {body}"
+            new_line = f"- {body}{eol}"
+            if (
+                not points_body
+                and isinstance(points_sec[1], str)
+                and not points_sec[1].endswith(("\n", "\r"))
+            ):
+                points_sec[1] = points_sec[1] + eol
+            # Find last non-blank line in points_body so trailing blank spacing is preserved
+            insert_at = len(points_body)
+            while insert_at > 0 and not points_body[insert_at - 1].strip():
+                insert_at -= 1
+            if insert_at > 0 and not points_body[insert_at - 1].endswith(("\n", "\r")):
+                points_body[insert_at - 1] = points_body[insert_at - 1] + eol
+            points_body.insert(insert_at, new_line)
+
+        handled: set[str] = set()
+
+        # Step A: Promote matching bullets from [CONDITIONS] (and [CAVEATS]) into [POINTS]
+        sections_to_drop: set[int] = set()
+        for sec_idx, sec in enumerate(sections):
+            sec_name = sec[0]
+            if sec_name not in ("CONDITIONS", "CAVEATS"):
+                continue
+            sec_body: list[str] = sec[2]  # type: ignore[assignment]
+            kept_body: list[str] = []
+            promoted_any = False
+            for ln in sec_body:
+                m_bul = _LOCKED_TERMS_BULLET_RE.match(ln)
+                if m_bul:
+                    bul_content = m_bul.group(1).strip()
+                    matched_here = [
+                        p
+                        for p in cleaned_missing
+                        if p not in handled and _premise_present_in_chunk(p, bul_content)
+                    ]
+                    if matched_here:
+                        _insert_points_bullet(bul_content)
+                        # Mark all missing premises satisfied by this promoted bullet
+                        for p in cleaned_missing:
+                            if _premise_present_in_chunk(p, bul_content):
+                                handled.add(p)
+                        promoted_any = True
+                        continue
+                kept_body.append(ln)
+            sec[2] = kept_body
+            if promoted_any and not any(ln.strip() for ln in kept_body):
+                sections_to_drop.add(sec_idx)
+
+        if sections_to_drop:
+            sections = [sec for i, sec in enumerate(sections) if i not in sections_to_drop]
+
+        # Re-read updated full skeleton & [POINTS] text for duplicate-placeholder prevention
+        def _render_sections() -> str:
+            parts: list[str] = list(preamble_lines)
+            for sec in sections:
+                hdr = sec[1]
+                if isinstance(hdr, str):
+                    parts.append(hdr)
+                parts.extend(sec[2])  # type: ignore[arg-type]
+            return "".join(parts)
+
+        existing_entities = _extract_normalized_entity_keys(_render_sections())
+        points_text = "".join(points_body)
+
+        # Step B: Fold any remaining unhandled premises into [POINTS] with zero duplicate entities
+        new_bullet_items: list[str] = []
+        for premise in cleaned_missing:
+            if premise in handled:
+                continue
+            if _premise_present_in_chunk(premise, points_text):
+                handled.add(premise)
+                continue
+
+            p_mask = mask_text(premise, mask_numbers=True, preserve_comments=True)
+            dup_tokens: set[str] = set()
+            fresh_entities: set[str] = set()
+            dup_entity_keys: set[str] = set()
+            for tok, raw in p_mask.mapping.items():
+                ekey = _normalize_entity_for_dedup(tok, raw)
+                if ekey in existing_entities:
+                    dup_tokens.add(tok)
+                    dup_entity_keys.add(ekey)
+                else:
+                    fresh_entities.add(ekey)
+
+            if dup_tokens:
+                # Strip already-present LaTeX entities so no placeholder is ever duplicated
+                stripped_masked = p_mask.masked
+                for tok in dup_tokens:
+                    stripped_masked = stripped_masked.replace(tok, " ")
+                remaining_mapping = {
+                    tok: raw for tok, raw in p_mask.mapping.items() if tok not in dup_tokens
+                }
+                residual = unmask_text(stripped_masked, remaining_mapping, strict=False)
+                residual = re.sub(r"\s+", " ", residual).strip(" ,;:-")
+                if residual and (
+                    re.search(r"[A-Za-z]{2,}", residual) or fresh_entities
+                ) and not _premise_present_in_chunk(residual, points_text):
+                    # Try to fold into the [POINTS] bullet that already holds the entity
+                    folded = False
+                    for b_idx, b_line in enumerate(points_body):
+                        if not _LOCKED_TERMS_BULLET_RE.match(b_line):
+                            continue
+                        b_keys = _extract_normalized_entity_keys(b_line)
+                        if b_keys & dup_entity_keys:
+                            points_body[b_idx] = _append_clause_to_bullet(b_line, residual)
+                            folded = True
+                            break
+                    if not folded:
+                        new_bullet_items.append(residual)
+                    existing_entities.update(fresh_entities)
+                    points_text = "".join(points_body)
+            else:
+                new_bullet_items.append(premise)
+                existing_entities.update(fresh_entities)
+            handled.add(premise)
+
+        if new_bullet_items:
+            clause = _format_inlined_clause(new_bullet_items)
+            if clause:
+                _insert_points_bullet(clause)
+
+        rendered = _render_sections()
+        # Clean up trailing whitespace/blank lines if original had no trailing newline
+        if not has_trailing_nl:
+            rendered = rendered.rstrip("\r\n")
+        else:
+            # Avoid leaving extra blank lines at EOF after removing a bottom section
+            while rendered.endswith(eol + eol):
+                rendered = rendered[: -len(eol)]
+        return rendered
+
+    # Fallback when skeleton has NO `[POINTS]` section (plain bullets or plain prose)
+    existing_entities = _extract_normalized_entity_keys(skeleton)
+    to_add: list[str] = []
+    for premise in cleaned_missing:
+        if _premise_present_in_chunk(premise, skeleton):
+            continue
+        p_mask = mask_text(premise, mask_numbers=True, preserve_comments=True)
+        dup_tokens = {
+            tok
+            for tok, raw in p_mask.mapping.items()
+            if _normalize_entity_for_dedup(tok, raw) in existing_entities
+        }
+        fresh_entities = {
+            _normalize_entity_for_dedup(tok, raw)
+            for tok, raw in p_mask.mapping.items()
+            if tok not in dup_tokens
+        }
+        if dup_tokens:
+            stripped_masked = p_mask.masked
+            for tok in dup_tokens:
+                stripped_masked = stripped_masked.replace(tok, " ")
+            remaining_mapping = {
+                tok: raw for tok, raw in p_mask.mapping.items() if tok not in dup_tokens
+            }
+            residual = unmask_text(stripped_masked, remaining_mapping, strict=False)
+            residual = re.sub(r"\s+", " ", residual).strip(" ,;:-")
+            if residual and (
+                re.search(r"[A-Za-z]{2,}", residual) or fresh_entities
+            ) and not _premise_present_in_chunk(residual, skeleton):
+                to_add.append(residual)
+                existing_entities.update(fresh_entities)
+        else:
+            to_add.append(premise)
+            existing_entities.update(fresh_entities)
+
+    if not to_add:
+        return skeleton
+
+    clause = _format_inlined_clause(to_add)
+    if not clause:
+        return skeleton
+
+    is_bullet_list = any(_LOCKED_TERMS_BULLET_RE.match(ln) for ln in lines)
+    if is_bullet_list:
+        base = skeleton if skeleton.endswith(("\n", "\r")) else skeleton + eol
+        out = f"{base}- {clause}"
+        return out + eol if has_trailing_nl else out
+
+    stripped = skeleton.rstrip("\r\n")
+    out = f"{stripped} {clause}"
+    return out + eol if has_trailing_nl else out
 
 
 def _count_placeholder_error_tokens(hard_errors: list[str]) -> int:
@@ -950,6 +1358,8 @@ def classify_candidate_repairability(
     report: ValidationReport,
     locked_missing: list[str],
     syntax_issues: list[str],
+    high_drift_alerts: list[str] | None = None,
+    forbidden_hits: list[str] | None = None,
 ) -> tuple[bool, bool, list[str]]:
     """Classify a candidate into catastrophic, repairable, or completely clean.
 
@@ -964,7 +1374,9 @@ def classify_candidate_repairability(
     Collects human-actionable non-catastrophic repair tags into ``repair_needed``:
     - non-catastrophic entries from ``report.hard_errors``,
     - ``missing_locked_term:<term>`` for each term in ``locked_missing``,
-    - each entry in ``syntax_issues``.
+    - each entry in ``syntax_issues``,
+    - ``drift:<code>`` for each alert code in ``high_drift_alerts``,
+    - ``forbidden_term:<term>`` for each hit in ``forbidden_hits``.
 
     Returns ``(is_catastrophic, is_clean, repair_needed)``.
     """
@@ -1009,6 +1421,22 @@ def classify_candidate_repairability(
 
     for issue in syntax_issues:
         _add_repair(issue)
+
+    for code in high_drift_alerts or []:
+        cleaned_code = code.strip()
+        if cleaned_code:
+            tag = cleaned_code if cleaned_code.startswith("drift:") else f"drift:{cleaned_code}"
+            _add_repair(tag)
+
+    for hit in forbidden_hits or []:
+        cleaned_hit = hit.strip()
+        if cleaned_hit:
+            tag = (
+                cleaned_hit
+                if cleaned_hit.startswith("forbidden_term:")
+                else f"forbidden_term:{cleaned_hit}"
+            )
+            _add_repair(tag)
 
     is_clean = (not is_catastrophic) and (len(repair_needed) == 0)
     return is_catastrophic, is_clean, repair_needed

@@ -362,3 +362,170 @@ def test_audit_and_skeleton_with_approved_rephrases_and_vague_phrases() -> None:
     # 2) Candidate that kept vague phrase -> flags DEPRECATED_TERM_RETAINED!
     rep_retained = audit_draft(orig, cand_retained, skeleton_text=skel, context=ctx)
     assert any(a.code == "DEPRECATED_TERM_RETAINED" for a in rep_retained.drift_alerts)
+
+
+# ---------------------------------------------------------------------------
+# 5. Stylus v4.3: allowed_jargon, SM/Appendix Layer A & Main<->SM Divergence
+# ---------------------------------------------------------------------------
+
+
+def test_rules_allowed_jargon_and_context_v43_backward_compatibility(tmp_path: Path) -> None:
+    rules_file = tmp_path / ".asr-rules.yaml"
+    rules_file.write_text(
+        """
+allowed_jargon:
+  - "protocol"
+  - "Ew"
+""",
+        encoding="utf-8",
+    )
+    loaded = load_project_rules(rules_file)
+    assert loaded.allowed_jargon == ["protocol", "Ew"]
+
+    # Legacy paper_context.json without v4.3 fields loads cleanly with empty defaults
+    legacy_path = tmp_path / "legacy_ctx.json"
+    legacy_path.write_text(
+        json.dumps({"source_main_tex": "main.tex", "known_acronyms": ["MPS"]}),
+        encoding="utf-8",
+    )
+    legacy_ctx = load_paper_context(legacy_path)
+    assert legacy_ctx.allowed_jargon == []
+    assert legacy_ctx.sm_divergent_symbols == []
+    assert legacy_ctx.detected_non_academic_terms == []
+
+    # Roundtrip with v4.3 fields + merge_rules_and_context + to_project_rules
+    ctx = PaperContext(
+        source_main_tex="main.tex",
+        allowed_jargon=["benchmark"],
+        sm_divergent_symbols=["B_m"],
+        detected_non_academic_terms=["benchmark", "top4"],
+    )
+    ctx_path = tmp_path / "v43_ctx.json"
+    save_paper_context(ctx, ctx_path)
+    reloaded = load_paper_context(ctx_path)
+    assert reloaded.allowed_jargon == ["benchmark"]
+    assert reloaded.sm_divergent_symbols == ["B_m"]
+    assert reloaded.detected_non_academic_terms == ["benchmark", "top4"]
+    assert reloaded.to_project_rules().allowed_jargon == ["benchmark"]
+
+    eff, _, _ = merge_rules_and_context(rules=loaded, context=reloaded)
+    assert eff is not None
+    assert eff.allowed_jargon == ["benchmark", "protocol", "Ew"]
+
+
+def test_scan_paper_sm_and_appendix_layer_a_jargon_shorthand_and_notation_divergence(
+    tmp_path: Path,
+) -> None:
+    main_tex = tmp_path / "main.tex"
+    main_tex.write_text(
+        r"""
+\documentclass[aps,prl,twocolumn]{revtex4-2}
+\begin{document}
+\begin{abstract}
+We study a spin chain with Hamiltonian $H = -\sum_j Z_j Z_{j+1} - \sum_j X_j$.
+\end{abstract}
+\maketitle
+\section{Introduction}
+We analyze the seven-spin chain with Hamiltonian $H = -\sum_j Z_j Z_{j+1} - \sum_j X_j$,
+where $X_j$ and $Z_j$ denote Pauli operators on site $j$.
+\appendix
+\section{Auxiliary Details}
+Our numerical pipeline follows a runbook for model B1 with auxiliary quantity $Q_a$.
+Evaluating $Q_a$ again confirms $Q_a > 0$.
+\end{document}
+""",
+        encoding="utf-8",
+    )
+
+    sm_tex = tmp_path / "supplement.tex"
+    sm_tex.write_text(
+        r"""
+\documentclass[aps,prl,onecolumn]{revtex4-2}
+\renewcommand{\thesection}{S\arabic{section}}
+\begin{document}
+\section{Numerical Benchmarks and Acceptance Protocol}
+We run a numerical benchmark and sanity check to obtain certification under the acceptance protocol.\status{prop:num}{P2}{SM Secs. S1--S3; Lemma S11}{core}
+Take Ew, E3, E5, and E7 with $\mathrm{top4} = 6.1 \times 10^{-12}$ and unexpanded WXYZ data.
+As discussed in Sec.~S5.1, Lemma S11, and the Levin--Gu construction, we evaluate $Z_0$, $Z_1$, $Z_2$, and $X_1$.
+\begin{equation}
+  q_v(Tg) - q_v(g) = \mathrm{top4} + B_m .
+\end{equation}
+Along the $B_m$ cut, we compare $B_m$ with the dual branch and tabulate $B_m$ values.
+\end{document}
+""",
+        encoding="utf-8",
+    )
+
+    report, eff_rules = scan_paper(main_tex, sm_tex=sm_tex)
+    assert eff_rules is None
+
+    # 1. SM & Appendix non_academic_jargon caught with file:line locations
+    non_acad = {j.term: j for j in report.jargon_findings if j.category == "non_academic_jargon"}
+    for term in ("benchmark", "benchmarks", "protocol", "certification", "sanity check", "pipeline", "runbook"):
+        assert term in non_acad, f"Expected non_academic_jargon term {term!r} to be caught"
+        assert non_acad[term].count >= 1
+        assert non_acad[term].locations
+
+    # 2. SM & Appendix internal_shorthand caught (including \mathrm{top4} in inline & display math),
+    #    with ZERO false positives on \status{...}{P2}, multi-line display-math Tg, Sec.~S5.1, Lemma S11, Levin--Gu
+    shorthands = {j.term: j for j in report.jargon_findings if j.category == "internal_shorthand"}
+    for term in ("Ew", "E3", "E5", "E7", "top4", "B1"):
+        assert term in shorthands, f"Expected internal_shorthand term {term!r} to be caught"
+    assert shorthands["top4"].count == 2  # once inline, once in display equation
+    for fp in ("P2", "Tg", "S1", "S3", "S5", "S11", "Gu"):
+        assert fp not in shorthands, f"Unexpected false-positive shorthand {fp!r}"
+
+    # 3. SM-only unexpanded acronym tracked without disturbing main-only semantics
+    acr_map = {a.acronym: a for a in report.acronym_issues}
+    assert "WXYZ" in acr_map
+    assert acr_map["WXYZ"].issue == "unexpanded_in_sm"
+    assert acr_map["WXYZ"].occurrences_main == 0
+    assert acr_map["WXYZ"].occurrences_sm == 1
+    assert acr_map["WXYZ"].first_sm is not None
+
+    # 4. Main <-> SM notation divergence catches B_m (4x in SM) and Q_a (3x in Appendix),
+    #    while ignoring concrete site indices Z_0, Z_1, Z_2, X_1 of main-text X_j/Z_j families
+    div_map = {d.term: d for d in report.sm_notation_divergences}
+    assert "B_m" in div_map
+    assert div_map["B_m"].count_sm == 4
+    assert div_map["B_m"].count_main == 0
+    assert "Q_a" in div_map
+    assert div_map["Q_a"].count_sm == 3
+    assert div_map["Q_a"].count_main == 0
+    for site_sym in ("Z_0", "Z_1", "Z_2", "X_1"):
+        assert site_sym not in div_map
+
+    # 5. PaperContext carries Phase 1 findings cleanly and MACRO_REVIEW_PROTOCOL documents them
+    ctx = report.build_paper_context(eff_rules)
+    assert "B_m" in ctx.sm_divergent_symbols
+    assert "Q_a" in ctx.sm_divergent_symbols
+    for term in ("benchmark", "Ew", "E3", "top4"):
+        assert term in ctx.detected_non_academic_terms
+    assert "non_academic_jargon" in report.macro_review_protocol
+    assert "internal_shorthand" in report.macro_review_protocol
+    assert "sm_notation_divergences" in report.macro_review_protocol
+
+    # 6. ProjectRules `allowed_jargon` & `known_symbols` cleanly whitelist opted-in items
+    rules_path = tmp_path / ".asr-rules.yaml"
+    rules_path.write_text(
+        """
+allowed_jargon:
+  - "protocol"
+  - "Ew"
+known_symbols:
+  - "B_m"
+""",
+        encoding="utf-8",
+    )
+    report_wl, eff_wl = scan_paper(main_tex, sm_tex=sm_tex, rules_path=rules_path)
+    assert eff_wl is not None
+    wl_non_acad = {j.term for j in report_wl.jargon_findings if j.category == "non_academic_jargon"}
+    wl_shorthands = {j.term for j in report_wl.jargon_findings if j.category == "internal_shorthand"}
+    wl_divs = {d.term for d in report_wl.sm_notation_divergences}
+    assert "protocol" not in wl_non_acad
+    assert "benchmark" in wl_non_acad
+    assert "Ew" not in wl_shorthands
+    assert "E3" in wl_shorthands
+    assert "B_m" not in wl_divs
+    assert "Q_a" in wl_divs
+

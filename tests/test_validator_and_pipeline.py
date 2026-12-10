@@ -28,7 +28,8 @@ GOOD_DRAFT_MASKED = (
     "In contrast to weak-coupling perturbation theory, we examine non-invertible symmetries in the "
     "strong-coupling regime <MATH_1>. Assuming sufficiently large system size <MATH_3>, our numerical "
     "data suggest that the correlation length <MATH_2> remains finite near <NUM_1>, consistent with "
-    "earlier conjectures <CITE_1> and Eq.~<REF_1>. The thermodynamic limit, however, remains open."
+    "earlier conjectures <CITE_1> and Eq.~<REF_1>. This finite-size observation holds only numerically, "
+    "and the thermodynamic limit remains open."
 )
 
 
@@ -171,52 +172,77 @@ def test_prose_reranker_penalizes_nested_long_clauses_and_stem_repetition() -> N
 
 
 @pytest.mark.asyncio
-async def test_draft_pipeline_style_first_ranks_crisp_repairable_ahead_of_clunky_clean() -> None:
+async def test_draft_pipeline_fidelity_tiered_style_first_ranking() -> None:
+    """v4.3 Fidelity-Tiered Style-First: Tier 0 (clean) > Tier 1 (syntax-only) > Tier 2 (missing entity / drift),
+    and within Tier 0 pure journal voice (`style_penalty`) always wins."""
     cfg = load_config()
+    tiered_skeleton = (
+        "[ROLE] result\n"
+        "[TRANSITION] Contrast with weak-coupling perturbation theory.\n"
+        "[POINTS]\n"
+        "- [rigor: derivation] Study non-invertible symmetries in strong-coupling regime $g \\gg \\Delta$.\n"
+        "- [rigor: numerical] Numerical evidence suggests correlation length $\\xi$ remains finite near 1.5\\,meV, "
+        "consistent with earlier conjectures~\\cite{wen1990} and Eqs.~(\\ref{eq:gap}) and (\\ref{eq:bound}).\n"
+        "[CONDITIONS]\n"
+        "- Assuming sufficiently large system size $L$.\n"
+        "[CAVEATS]\n"
+        "- Finite-size numerical observation only; thermodynamic limit remains open.\n"
+    )
 
-    # Clunky but 100% placeholder-clean (heavy subordination, clumsy filler, AI-ism, 4-gram repeat)
-    clunky_clean = (
+    # Tier 0 clunky (100% fidelity-clean, zero drift, higher style_penalty via AI-isms & clumsy filler)
+    tier0_clunky = (
         "It is worth noting that we delve into non-invertible symmetries in the strong-coupling "
         "regime <MATH_1>, which are a defining property of this phase when weak-coupling perturbation "
         "theory fails. Assuming sufficiently large system size <MATH_3>, our numerical data suggest "
         "that the correlation length <MATH_2> remains finite near <NUM_1> in a consistent manner "
-        "with earlier conjectures <CITE_1> and Eq.~<REF_1> while the thermodynamic limit remains open."
+        "with earlier conjectures <CITE_1> and Eqs.~(<REF_1>) and (<REF_2>). This finite-size "
+        "observation holds only numerically while the thermodynamic limit remains open."
     )
-    # Crisp PRL voice with ONLY 1 minor missing placeholder (<REF_1>) — surgical repair beats clumsy prose!
-    crisp_repairable = (
+    # Tier 0 crisp (100% fidelity-clean, zero drift, crisp PRL voice -> MUST win #0!)
+    tier0_crisp = (
         "In contrast to weak-coupling perturbation theory, we examine non-invertible symmetries in the "
         "strong-coupling regime <MATH_1>. Assuming sufficiently large system size <MATH_3>, our numerical "
         "data suggest that the correlation length <MATH_2> remains finite near <NUM_1>, consistent with "
-        "earlier conjectures <CITE_1>. The thermodynamic limit remains open."
+        "earlier conjectures <CITE_1> and Eqs.~(<REF_1>) and (<REF_2>). This finite-size observation "
+        "holds only numerically, and the thermodynamic limit remains open."
     )
+    # Tier 1 syntax-only (zero drift, all entities intact, ONLY bare_ref_parens:<REF_2>)
+    tier1_syntax = tier0_crisp.replace("and (<REF_2>)", "and <REF_2>")
+    # Tier 2 smoother missing placeholder (<REF_2> dropped -> needs_redraft=True, MUST rank last!)
+    tier2_missing = tier0_crisp.replace(" and (<REF_2>)", "")
 
-    backend = MockBackend([clunky_clean, crisp_repairable])
-    resp = await draft_paragraph(SAMPLE_SKELETON, "prl", cfg, backend=backend, n=2, base_seed=7)
+    backend = MockBackend([tier2_missing, tier1_syntax, tier0_clunky, tier0_crisp])
+    resp = await draft_paragraph(tiered_skeleton, "prl", cfg, backend=backend, n=4, base_seed=7)
 
     assert resp.selection_mode == "style_first"
-    assert resp.passed_count == 2
+    assert resp.passed_count == 4
     assert resp.rejected_count == 0
-    assert resp.clean_count == 1
-    assert resp.repairable_count == 1
+    assert resp.tier0_count == 2
+    assert resp.clean_count == 2
+    assert resp.repairable_count == 2
     assert resp.best_style_index == 0
-    assert resp.best_clean_index == 1
+    assert resp.best_clean_index == 0
 
-    # Rank #0 is the crisp repairable candidate with all OTHER placeholders cleanly unmasked!
-    top = resp.candidates[0]
-    assert top.is_clean is False
-    assert top.needs_repair is True
-    assert any("missing_placeholders:<REF_1>" in r for r in top.repair_needed)
-    assert r"$g \gg \Delta$" in top.unmasked_text
-    assert r"\cite{wen1990}" in top.unmasked_text
-    assert r"1.5\,meV" in top.unmasked_text
+    # Strict tier ordering: Tier 0 crisp -> Tier 0 clunky -> Tier 1 syntax-only -> Tier 2 missing placeholder
+    assert [c.fidelity_tier for c in resp.candidates] == [0, 0, 1, 2]
+    assert [c.needs_redraft for c in resp.candidates] == [False, False, False, True]
 
-    # Rank #1 is the clunky clean candidate with higher style_penalty
-    second = resp.candidates[1]
-    assert second.is_clean is True
-    assert second.needs_repair is False
-    assert second.repair_needed == []
-    assert top.style_penalty < second.style_penalty
+    # Within Tier 0, crisp PRL voice beats clunky clean prose
+    assert resp.candidates[0].style_penalty < resp.candidates[1].style_penalty
+    assert "delve" not in resp.candidates[0].unmasked_text
+    assert "delve" in resp.candidates[1].unmasked_text
+
+    # Tier 1 has only bare_ref_parens syntax glitch (not needs_redraft)
+    assert resp.candidates[2].is_clean is False
+    assert resp.candidates[2].repair_needed == ["bare_ref_parens:<REF_2>"]
+
+    # Tier 2 has missing placeholder and needs_redraft=True
+    assert resp.candidates[3].is_clean is False
+    assert any("missing_placeholders:<REF_2>" in r for r in resp.candidates[3].repair_needed)
+    assert r"$g \gg \Delta$" in resp.candidates[3].unmasked_text
+
     assert "STYLE-FIRST" in resp.agent_protocol_reminder
+    assert "redraft" in resp.agent_protocol_reminder
     assert "asr audit" in resp.agent_protocol_reminder
 
 
@@ -439,13 +465,15 @@ async def test_draft_pipeline_deduplication_and_top_k() -> None:
         "Contrasting with weak-coupling perturbation theory, we analyze non-invertible symmetries at "
         "strong coupling <MATH_1>. Assuming sufficiently large system size <MATH_3>, our numerical "
         "results indicate that the correlation length <MATH_2> stays finite near <NUM_1>, matching "
-        "earlier work <CITE_1> and Eq.~<REF_1>. The thermodynamic limit remains open."
+        "earlier work <CITE_1> and Eq.~<REF_1>. This finite-size observation holds only numerically, "
+        "and the thermodynamic limit remains open."
     )
     clunky_cand = (
-        "It is worth noting that we delve into non-invertible symmetries at strong coupling <MATH_1> "
-        "that are a defining property of this model. Assuming sufficiently large <MATH_3>, our numerical "
-        "data suggest that <MATH_2> remains finite near <NUM_1> in a consistent manner with <CITE_1> "
-        "and Eq.~<REF_1>."
+        "It is worth noting that, contrasting with weak-coupling perturbation theory, we delve into "
+        "non-invertible symmetries at strong coupling <MATH_1> that are a defining property of this model. "
+        "Assuming sufficiently large <MATH_3>, our numerical data suggest that <MATH_2> remains finite "
+        "near <NUM_1> in a consistent manner with <CITE_1> and Eq.~<REF_1>. This finite-size observation "
+        "applies only numerically, and the thermodynamic limit remains open."
     )
 
     backend = MockBackend([dup_a, dup_b, alt_cand, clunky_cand])
@@ -487,7 +515,8 @@ async def test_draft_pipeline_mixed_adapter_sampling_str_list_and_profile_mix_st
                         f"symmetries at strong coupling <MATH_1> (seed {base_seed + idx}). Assuming "
                         f"sufficiently large system size <MATH_3>, our numerical data suggest that the "
                         f"correlation length <MATH_2> remains finite near <NUM_1>, consistent with "
-                        f"<CITE_1> and Eq.~<REF_1>. The thermodynamic limit remains open."
+                        f"<CITE_1> and Eq.~<REF_1>. This finite-size observation holds only numerically, "
+                        f"and the thermodynamic limit remains open."
                     ).replace(f" (seed {base_seed + idx})", "" if idx == 0 else " in this regime")
                 else:
                     text = (
@@ -495,8 +524,12 @@ async def test_draft_pipeline_mixed_adapter_sampling_str_list_and_profile_mix_st
                         "symmetries in the strong-coupling regime <MATH_1>. Assuming sufficiently large "
                         "system size <MATH_3>, our numerical simulations suggest that the correlation "
                         "length <MATH_2> remains finite near <NUM_1>, in agreement with earlier "
-                        "conjectures <CITE_1> and Eq.~<REF_1>. "
-                        + ("The thermodynamic limit remains open." if idx == 0 else "The thermodynamic limit stays open.")
+                        "conjectures <CITE_1> and Eq.~<REF_1>. This finite-size observation holds only "
+                        + (
+                            "numerically, and the thermodynamic limit remains open."
+                            if idx == 0
+                            else "numerically, while the thermodynamic limit stays open."
+                        )
                     )
                 out.append(
                     RawCandidate(
@@ -563,6 +596,525 @@ async def test_draft_pipeline_mixed_adapter_sampling_str_list_and_profile_mix_st
     assert resp_profile.requested_n == 4
     assert [c.adapter_label for c in resp_profile.candidates].count("prb_prx") == 2
     assert [c.adapter_label for c in resp_profile.candidates].count("prl") == 2
+
+
+# ---------------------------------------------------------------------------
+# Stylus v4.3 Pipeline Tests: Fidelity-over-Smoothness, Auto-Locking,
+# Forbidden Terms, Adaptive Waves, Guided Auto-Redraft, Redraft, Batch
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_draft_pipeline_v43_smoother_drifting_candidate_never_beats_clean_tier0() -> None:
+    cfg = load_config()
+    orig = (
+        "For any $\\tau$-invariant chain with $N \\mid L$ and $L > 2m + 2$, the "
+        "multiplicity-free ground-state multiplet admits a single-quasiparticle variational "
+        "excitation upper bound $E_{\\mathrm{QP}}(0)$ whenever this anomaly vanishes."
+    )
+    skeleton = (
+        "[ROLE] result\n"
+        "[POINTS]\n"
+        "- [rigor: derivation] For any $\\tau$-invariant chain with $N \\mid L$ and $L > 2m + 2$, "
+        "the multiplicity-free ground-state multiplet admits a single-quasiparticle variational "
+        "excitation upper bound $E_{\\mathrm{QP}}(0)$ whenever this anomaly vanishes.\n"
+    )
+    # Candidate 0: silky-smooth prose, EXCEPT it drops `multiplicity-free` and swaps `upper bound` -> `bulk gap`!
+    smooth_drifting = (
+        "For any <MATH_1>-invariant chain with <MATH_2> and <MATH_3>, the ground-state multiplet "
+        "exhibits a finite bulk gap <MATH_4> whenever this anomaly vanishes."
+    )
+    # Candidate 1: slightly clunkier (higher style_penalty via AI-ism `delve`), but 100% fidelity-clean!
+    clean_faithful = (
+        "We delve into any <MATH_1>-invariant chain with <MATH_2> and <MATH_3>, where the "
+        "multiplicity-free ground-state multiplet admits a single-quasiparticle variational "
+        "excitation upper bound <MATH_4> whenever this anomaly vanishes."
+    )
+
+    resp = await draft_paragraph(
+        skeleton,
+        "prl",
+        cfg,
+        backend=MockBackend([smooth_drifting, clean_faithful]),
+        n=2,
+        original=orig,
+    )
+    assert resp.tier0_count == 1
+    assert resp.best_style_index == 0
+    assert resp.best_clean_index == 0
+
+    # Clean Tier-0 candidate MUST outrank the smoother drifting Tier-2 candidate!
+    top = resp.candidates[0]
+    second = resp.candidates[1]
+    assert top.fidelity_tier == 0
+    assert top.high_drift_count == 0
+    assert top.needs_redraft is False
+    assert "multiplicity-free" in top.unmasked_text
+    assert "variational excitation upper bound" in top.unmasked_text
+
+    assert second.fidelity_tier == 2
+    assert second.high_drift_count > 0
+    assert second.needs_redraft is True
+    assert second.style_penalty < top.style_penalty
+    assert any(a["code"] in ("CONCEPT_SUBSTITUTION", "DROPPED_CONDITION") for a in second.drift_alerts)
+    assert any("multiplicity-free" in p.lower() for p in resp.auto_locked_premises)
+
+
+@pytest.mark.asyncio
+async def test_draft_pipeline_v43_forbidden_terms_max_words_and_auto_lock_scope() -> None:
+    cfg = load_config()
+    skeleton = (
+        "[ROLE] setup\n"
+        "[POINTS]\n"
+        "- Consider the effective model $H_0$ on a lattice of size $L$ with periodic boundary conditions.\n"
+    )
+    # Candidate 0 uses forbidden term `benchmark` -> demoted to Tier 2
+    cand_forbidden = (
+        "We evaluate the effective model <MATH_1> via a benchmark on a lattice of size <MATH_2> "
+        "with periodic boundary conditions."
+    )
+    # Candidate 1 exceeds max_words (20 words) but has zero drift/forbidden hits -> Tier 1
+    cand_long = (
+        "In the present analysis we carefully consider the effective model <MATH_1> formulated on a "
+        "one-dimensional lattice of total system size <MATH_2> under periodic boundary conditions "
+        "throughout our entire study."
+    )
+    # Candidate 2 is clean, concise (<= 20 words), zero forbidden terms -> Tier 0 winner!
+    cand_clean = (
+        "We consider the effective model <MATH_1> on a lattice of size <MATH_2> "
+        "with periodic boundary conditions."
+    )
+
+    resp = await draft_paragraph(
+        skeleton,
+        "prl",
+        cfg,
+        backend=MockBackend([cand_forbidden, cand_long, cand_clean]),
+        n=3,
+        forbidden_terms=["benchmark"],
+        max_words=20,
+    )
+    assert resp.tier0_count == 1
+    assert [c.fidelity_tier for c in resp.candidates] == [0, 1, 2]
+    assert resp.candidates[0].is_clean is True
+    assert any(r.startswith("exceeds_max_words:") for r in resp.candidates[1].repair_needed)
+    assert resp.candidates[1].needs_redraft is False
+    assert "forbidden_term:benchmark" in resp.candidates[2].repair_needed
+    assert resp.candidates[2].needs_redraft is True
+
+    # Auto-lock prose qualifiers ONLY when present in clean_skeleton (does not lock omitted original terms)
+    orig_with_extra_qualifier = (
+        "Consider the multiplicity-free effective model $H_0$ on a lattice of size $L$ with periodic boundary conditions."
+    )
+    resp_no_orig = await draft_paragraph(
+        skeleton,
+        "prl",
+        cfg,
+        backend=MockBackend([cand_clean]),
+        n=1,
+        auto_lock_premises=True,
+    )
+    assert "multiplicity-free" not in resp_no_orig.auto_locked_premises
+    assert resp_no_orig.tier0_count == 1
+    # Even when original has `multiplicity-free` omitted from skeleton, auto_locked_premises only locks skeleton prose
+    resp_with_orig = await draft_paragraph(
+        skeleton,
+        "prl",
+        cfg,
+        backend=MockBackend([cand_clean]),
+        n=1,
+        original=orig_with_extra_qualifier,
+        auto_lock_premises=True,
+    )
+    assert "multiplicity-free" not in resp_with_orig.auto_locked_premises
+
+
+@pytest.mark.asyncio
+async def test_draft_pipeline_v43_adaptive_waves_early_stop_and_wave2_fallback() -> None:
+    cfg = load_config()
+
+    # Case 1: Wave 1 produces crisp Tier-0 winner (style_penalty <= 1.5, long_paren == 0) -> early stop!
+    backend_fast = MockBackend([GOOD_DRAFT_MASKED, GOOD_DRAFT_MASKED.replace("examine", "study")])
+    resp_fast = await draft_paragraph(
+        SAMPLE_SKELETON,
+        "prl",
+        cfg,
+        backend=backend_fast,
+        n=4,
+        base_seed=42,
+        adaptive_waves=True,
+        wave_size=2,
+    )
+    assert resp_fast.early_stopped is True
+    assert resp_fast.requested_n == 4
+    assert resp_fast.tier0_count >= 1
+    assert len(backend_fast.calls) == 1
+    assert backend_fast.calls[0]["n"] == 2
+    assert backend_fast.calls[0]["base_seed"] == 42
+    # Dynamic n_predict was applied and strictly below style cap (640) for this short skeleton
+    assert isinstance(backend_fast.last_max_tokens_override, int)
+    assert 192 <= backend_fast.last_max_tokens_override < cfg.styles["prl"].sampling.max_tokens
+
+    # Case 2: Wave 1 produces only a parenthetical-cluttered candidate -> triggers Wave 2!
+    paren_clunky = (
+        "In contrast to weak-coupling perturbation theory, we examine non-invertible symmetries in the "
+        "strong-coupling regime <MATH_1> (which remains stable across all sufficiently large chains "
+        "throughout this entire numerical phase diagram). Assuming sufficiently large system size <MATH_3>, "
+        "our numerical data suggest that the correlation length <MATH_2> remains finite near <NUM_1>, "
+        "consistent with earlier conjectures <CITE_1> and Eq.~<REF_1>. This finite-size observation "
+        "holds only numerically, and the thermodynamic limit remains open."
+    )
+
+    class _WaveBackend:
+        def __init__(self) -> None:
+            self.calls: list[tuple[int, int]] = []
+
+        async def generate_candidates(
+            self, prompt, style, *, n=None, base_seed=42, max_tokens_override=None
+        ):
+            from asr.backend import RawCandidate
+
+            cnt = n or 2
+            self.calls.append((cnt, base_seed))
+            if len(self.calls) == 1:
+                outs = [paren_clunky, paren_clunky.replace("examine", "analyze")]
+            else:
+                outs = [GOOD_DRAFT_MASKED, GOOD_DRAFT_MASKED.replace("examine", "investigate")]
+            return [
+                RawCandidate(i, base_seed + i, outs[i % len(outs)], outs[i % len(outs)])
+                for i in range(cnt)
+            ]
+
+    wave_backend = _WaveBackend()
+    resp_w2 = await draft_paragraph(
+        SAMPLE_SKELETON,
+        "prl",
+        cfg,
+        backend=wave_backend,
+        n=4,
+        base_seed=10,
+        adaptive_waves=True,
+        wave_size=2,
+    )
+    assert resp_w2.early_stopped is False
+    assert wave_backend.calls == [(2, 10), (2, 12)]
+    assert resp_w2.passed_count == 4
+    assert sorted(c.candidate_index for c in resp_w2.candidates) == [0, 1, 2, 3]
+    assert resp_w2.candidates[0].long_parenthetical_count == 0
+
+
+@pytest.mark.asyncio
+async def test_draft_pipeline_v43_guided_auto_redraft_inlines_conditions_and_recovers_tier0() -> None:
+    cfg = load_config()
+    skeleton = (
+        "[ROLE] result\n"
+        "[POINTS]\n"
+        "- [rigor: derivation] The $\\tau$-invariant chain realizes a multiplicity-free multiplet.\n"
+        "[CONDITIONS]\n"
+        "- Assuming $N \\mid L$.\n"
+    )
+    captured_prompts: list[str] = []
+
+    class _AutoRedraftBackend:
+        def __init__(self) -> None:
+            self.round = 0
+
+        async def generate_candidates(
+            self, prompt, style, *, n=None, base_seed=42, max_tokens_override=None
+        ):
+            from asr.backend import RawCandidate
+
+            self.round += 1
+            captured_prompts.append(prompt)
+            cnt = n or 2
+            if self.round == 1:
+                # Round 1 drops <MATH_2> ($N \mid L$ in [CONDITIONS]) and `multiplicity-free` -> Tier 2!
+                bad = "The <MATH_1>-invariant chain realizes a ground-state multiplet."
+                return [RawCandidate(i, base_seed + i, bad, bad) for i in range(cnt)]
+            # Round 2 sees promoted [POINTS] bullet and preserves all premises cleanly -> Tier 0!
+            good = (
+                "Assuming <MATH_2>, the <MATH_1>-invariant chain realizes a "
+                "multiplicity-free ground-state multiplet."
+            )
+            return [RawCandidate(i, base_seed + i, good, good) for i in range(cnt)]
+
+    backend = _AutoRedraftBackend()
+    resp = await draft_paragraph(
+        skeleton,
+        "prl",
+        cfg,
+        backend=backend,
+        n=2,
+        base_seed=42,
+        auto_redraft=True,
+        max_redraft_rounds=1,
+    )
+    assert backend.round == 2
+    assert len(captured_prompts) == 2
+    # Round 2 prompt promoted `[CONDITIONS]` bullet into `[POINTS]` without duplicating <MATH_2>!
+    assert "[CONDITIONS]" not in captured_prompts[1]
+    assert "[rigor: context]" in captured_prompts[1]
+    assert captured_prompts[1].count("<MATH_2>") == 1
+
+    assert resp.redraft_rounds_run == 1
+    assert resp.redraft_reason != ""
+    assert resp.tier0_count >= 1
+    assert resp.missing_premises_summary == []
+    assert resp.candidates[0].fidelity_tier == 0
+    assert resp.candidates[0].round_index == 2
+    assert r"$N \mid L$" in resp.candidates[0].unmasked_text
+    assert "multiplicity-free" in resp.candidates[0].unmasked_text
+
+
+@pytest.mark.asyncio
+async def test_redraft_paragraph_inlines_premises_and_enforces_must_preserve_and_forbidden() -> None:
+    from asr.pipeline import redraft_paragraph
+
+    cfg = load_config()
+    skeleton = (
+        "[ROLE] result\n"
+        "[POINTS]\n"
+        "- [rigor: numerical] We compute the excitation energy $E_{\\mathrm{QP}}(0)$ for the $\\tau$-invariant chain.\n"
+        "[CONDITIONS]\n"
+        "- Assuming $N \\mid L$.\n"
+    )
+    captured_prompts: list[str] = []
+
+    class _RedraftMock:
+        async def generate_candidates(
+            self, prompt, style, *, n=None, base_seed=1042, max_tokens_override=None
+        ):
+            from asr.backend import RawCandidate
+
+            captured_prompts.append(prompt)
+            # Candidate 0 violates forbidden term `bulk gap`
+            c_forbid = (
+                "Assuming <MATH_3>, we compute the bulk gap <MATH_1> for the <MATH_2>-invariant "
+                "chain in the multiplicity-free sector."
+            )
+            # Candidate 1 preserves every inlined premise & avoids `bulk gap` -> Tier 0 winner!
+            c_clean = (
+                "Assuming <MATH_3>, we compute the single-quasiparticle variational excitation upper bound "
+                "<MATH_1> for the <MATH_2>-invariant chain in the multiplicity-free sector."
+            )
+            outs = [c_forbid, c_clean]
+            return [
+                RawCandidate(i, base_seed + i, outs[i % len(outs)], outs[i % len(outs)])
+                for i in range(n or 2)
+            ]
+
+    resp = await redraft_paragraph(
+        skeleton,
+        "prl",
+        cfg,
+        missing_premises=[
+            "$N \\mid L$",
+            "multiplicity-free",
+            "single-quasiparticle variational excitation upper bound $E_{\\mathrm{QP}}(0)$",
+        ],
+        forbidden_terms=["bulk gap"],
+        backend=_RedraftMock(),
+        n=2,
+        base_seed=1042,
+    )
+    assert len(captured_prompts) == 1
+    # Zero duplicate math placeholders and zero OOD tags in prompt
+    assert captured_prompts[0].count("<MATH_1>") == 1
+    assert captured_prompts[0].count("<MATH_3>") == 1
+    assert "[[" not in captured_prompts[0]
+    assert "[CONDITIONS]" not in captured_prompts[0]
+
+    assert resp.redraft_rounds_run == 1
+    assert resp.tier0_count == 1
+    assert resp.candidates[0].fidelity_tier == 0
+    assert resp.candidates[0].round_index == 2
+    assert "bulk gap" not in resp.candidates[0].unmasked_text
+    assert r"$N \mid L$" in resp.candidates[0].unmasked_text
+    assert "multiplicity-free" in resp.candidates[0].unmasked_text
+    assert resp.candidates[1].fidelity_tier == 2
+    assert "forbidden_term:bulk gap" in resp.candidates[1].repair_needed
+
+
+@pytest.mark.asyncio
+async def test_draft_batch_bounded_concurrency_short_routing_and_error_isolation() -> None:
+    import asyncio
+    from asr.backend import RawCandidate
+    from asr.pipeline import BatchDraftItem, draft_batch
+
+    cfg = load_config()
+    short_skel = (
+        "[ROLE] setup\n"
+        "[POINTS]\n"
+        "- Introduce the spin Hamiltonian $H_0$ on a ring of length $L$.\n"
+    )
+    short_cand = "We introduce the spin Hamiltonian <MATH_1> on a ring of length <MATH_2>."
+
+    long_skel = (
+        "[ROLE] result\n"
+        "[TRANSITION] Contrast with weak-coupling perturbation theory.\n"
+        "[POINTS]\n"
+        "- [rigor: derivation] Study non-invertible symmetries in strong-coupling regime $g \\gg \\Delta$ "
+        "across a broad parameter window of local interactions and coupling strengths.\n"
+        "- [rigor: numerical] Numerical evidence suggests correlation length $\\xi$ remains finite near 1.5\\,meV, "
+        "consistent with earlier conjectures~\\cite{wen1990} and Eq.~\\eqref{eq:gap} across all measured chains.\n"
+        "[CONDITIONS]\n"
+        "- Assuming sufficiently large system size $L$ with open boundary conditions.\n"
+        "[CAVEATS]\n"
+        "- Finite-size numerical observation only; thermodynamic limit remains open.\n"
+    )
+    long_cand = (
+        "In contrast to weak-coupling perturbation theory, we examine non-invertible symmetries in the "
+        "strong-coupling regime <MATH_1> across a broad window of local interactions. Assuming sufficiently "
+        "large system size <MATH_3> with open boundary conditions, our numerical data suggest that the "
+        "correlation length <MATH_2> remains finite near <NUM_1>, consistent with earlier conjectures "
+        "<CITE_1> and Eq.~<REF_1> across all measured chains. This finite-size observation holds only "
+        "numerically, and the thermodynamic limit remains open."
+    )
+
+    class _BatchRecordingBackend:
+        def __init__(self) -> None:
+            self.in_flight = 0
+            self.max_in_flight = 0
+            self.recorded_n: list[tuple[str, int]] = []
+
+        async def generate_candidates(
+            self, prompt, style, *, n=None, base_seed=42, max_tokens_override=None
+        ):
+            self.in_flight += 1
+            self.max_in_flight = max(self.max_in_flight, self.in_flight)
+            cnt = n if n is not None else style.sampling.n
+            is_short = "spin Hamiltonian" in prompt
+            self.recorded_n.append(("short" if is_short else "long", cnt))
+            try:
+                await asyncio.sleep(0.02)
+                out = short_cand if is_short else long_cand
+                return [RawCandidate(i, base_seed + i, out, out) for i in range(cnt)]
+            finally:
+                self.in_flight -= 1
+
+    backend = _BatchRecordingBackend()
+    items = [
+        BatchDraftItem(item_id="s1", skeleton=short_skel),
+        BatchDraftItem(item_id="l1", skeleton=long_skel),
+        BatchDraftItem(item_id="bad", skeleton=short_skel, style="nonexistent_style"),
+        BatchDraftItem(item_id="s2", skeleton=short_skel),
+        BatchDraftItem(item_id="l2", skeleton=long_skel),
+    ]
+
+    batch_resp = await draft_batch(
+        items,
+        "prb_prx",
+        cfg,
+        backend=backend,
+        n=4,
+        base_seed=42,
+        concurrency=2,
+        adaptive_waves=True,
+        wave_size=2,
+        auto_redraft=True,
+        short_prose_threshold=40,
+    )
+
+    assert batch_resp.total_items == 5
+    assert batch_resp.concurrency == 2
+    assert backend.max_in_flight <= 2
+    assert batch_resp.failed_items == 1
+    assert batch_resp.tier0_items == 4
+    # Both long paragraphs early-stopped on Wave 1 (n=2 instead of 4)!
+    assert batch_resp.early_stopped_items == 2
+    assert batch_resp.redrafted_items == 0
+    assert batch_resp.elapsed_seconds >= 0.0
+
+    # Short items routed directly to wave_size=2 (no second wave)
+    short_calls = [cnt for kind, cnt in backend.recorded_n if kind == "short"]
+    long_calls = [cnt for kind, cnt in backend.recorded_n if kind == "long"]
+    assert short_calls == [2, 2]
+    assert long_calls == [2, 2]
+
+    # Order preserved & error isolated to `bad` item only
+    assert [r.item_id for r in batch_resp.results] == ["s1", "l1", "bad", "s2", "l2"]
+    assert batch_resp.results[2].response is None
+    assert batch_resp.results[2].error is not None and "Unknown style" in batch_resp.results[2].error
+    assert batch_resp.results[0].response is not None and batch_resp.results[0].response.tier0_count >= 1
+    assert batch_resp.to_dict()["total_items"] == 5
+
+
+@pytest.mark.asyncio
+async def test_draft_pipeline_v43_auto_redraft_preserves_round_placeholder_mapping_when_round1_leads() -> None:
+    """Regression: when Round 2 promotes a [CONDITIONS] bullet and shifts <MATH_k> IDs,
+    if Round 1 still ranks #0 (Tier 2), missing_premises_summary MUST decode Round 1's
+    missing_placeholders using Round 1's mapping—not Round 2's shifted mapping."""
+    from asr.backend import RawCandidate
+
+    cfg = load_config()
+    skeleton = (
+        "[ROLE] result\n"
+        "[POINTS]\n"
+        "- [rigor: derivation] The chain has bulk gap $\\Delta$.\n"
+        "[CONDITIONS]\n"
+        "- Assuming $N \\mid L$.\n"
+        "- Assuming $L > 2m + 2$.\n"
+        "[CAVEATS]\n"
+        "- Restricted to $\\tau$-invariant rings.\n"
+    )
+    # Round 1 mapping: <MATH_1>=\Delta, <MATH_2>=N\mid L, <MATH_3>=L>2m+2, <MATH_4>=\tau.
+    # Round 1 candidate keeps <MATH_1>, <MATH_2> (N\mid L), <MATH_4> (\tau), and drops ONLY <MATH_3> (L>2m+2).
+    # Round 2 promotes `- Assuming $L > 2m + 2$.` into [POINTS], shifting <MATH_2> <-> <MATH_3>:
+    #   Round 2 mapping: <MATH_1>=\Delta, <MATH_2>=L>2m+2, <MATH_3>=N\mid L, <MATH_4>=\tau.
+    # Round 2 returns a clunky Tier-2 candidate (higher style_penalty) so Round 1 still leads at candidates[0]!
+
+    class _ShiftedRoundBackend:
+        def __init__(self) -> None:
+            self.round = 0
+            self.prompts: list[str] = []
+
+        async def generate_candidates(
+            self, prompt, style, *, n=None, base_seed=42, max_tokens_override=None
+        ):
+            self.round += 1
+            self.prompts.append(prompt)
+            if self.round == 1:
+                # Crisp Tier-2 (drops ONLY <MATH_3> = $L > 2m + 2$, preserves <MATH_2> = $N \mid L$)
+                cand = (
+                    "Assuming <MATH_2>, the chain has bulk gap <MATH_1>, "
+                    "restricted to <MATH_4>-invariant rings."
+                )
+            else:
+                # Clunkier Tier-2 (higher style_penalty via AI-isms, still drops <MATH_2> = $L > 2m + 2$)
+                cand = (
+                    "It is worth noting that we delve into the chain with bulk gap <MATH_1>, "
+                    "assuming <MATH_3>, which is restricted to <MATH_4>-invariant rings in a consistent manner."
+                )
+            return [RawCandidate(i, base_seed + i, cand, cand) for i in range(n or 1)]
+
+    backend = _ShiftedRoundBackend()
+    resp = await draft_paragraph(
+        skeleton,
+        "prl",
+        cfg,
+        backend=backend,
+        n=1,
+        base_seed=42,
+        auto_redraft=True,
+        max_redraft_rounds=2,
+    )
+
+    assert backend.round == 3
+    assert resp.redraft_rounds_run == 2
+    assert resp.tier0_count == 0
+    # Round 1 candidate remains #0 (lower style_penalty than clunky Round 2/3)
+    assert resp.candidates[0].round_index == 1
+    assert r"$N \mid L$" in resp.candidates[0].unmasked_text
+    assert r"$L > 2m + 2$" not in resp.candidates[0].unmasked_text
+
+    # Round 1's missing <MATH_3> MUST be decoded as $L > 2m + 2$, NEVER as Round 2's shifted $N \mid L$!
+    assert r"$L > 2m + 2$" in resp.missing_premises_summary
+    assert r"$N \mid L$" not in resp.missing_premises_summary
+    # And Round 3 did NOT mistakenly promote `- Assuming $N \mid L$.` out of [CONDITIONS]
+    assert "[CONDITIONS]" in backend.prompts[2]
+    assert backend.prompts[2].count("<MATH_3>") == 1
+
+
 
 
 
