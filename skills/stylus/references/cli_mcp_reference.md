@@ -1,4 +1,4 @@
-# Stylus v4.2.0 — Extended CLI, MCP & Protocol Reference
+# Stylus v5.0.0 — Extended CLI, MCP & Protocol Reference
 
 Companion reference for [`../SKILL.md`](../SKILL.md) (kept external so `SKILL.md` stays well under agent 24 KB context limits). Every `stylus` / `stylus-mcp` invocation also works identically under the legacy `asr` / `asr-mcp` aliases.
 
@@ -45,7 +45,7 @@ Key returned JSON fields:
 ### Colab Serving (`stylus colab-serve`) — `0.7.5` & `0.8.1+` + Loopback `exec_bridge`
 
 - Uses `colab new` + `colab exec` (compatible with both `google-colab-cli 0.7.5` and `0.8.1+`) with `stdin=DEVNULL` to prevent interactive OAuth hangs; preflight checks via `colab usage` bill `0.00 CU`.
-- Defaults to fast datacenter download of SHA-256-verified official `v4.1.2` Comet LoRAs on Colab (local upload only when `--prl-lora` / `--prb-lora` are explicitly passed).
+- Defaults to fast datacenter download of SHA-256-verified official `v5.0.0` Comet 4.0 LoRAs on Colab (local upload only when `--prl-lora` / `--prb-lora` are explicitly passed).
 - `stylus colab-serve tunnel --transport auto|ssh|exec_bridge`: in `auto` mode probes OpenSSH `ProxyCommand` (`colab ssh --proxy-mode`) and automatically falls back to a private loopback `exec_bridge` HTTP forwarder (`127.0.0.1:8080` → Colab `127.0.0.1:18080`) when SSH returns HTTP 403.
 
 ### Native Plugin Awareness & Windows Antigravity Safe Upgrade
@@ -56,18 +56,23 @@ When running `stylus setup` or `stylus install-agent`, Stylus checks for existin
 
 ---
 
-## 2. Extended Phase 1 Checklists (Layers A + B + C & Visual Review)
+## 2. Extended Phase 1 Checklists (Layers A + B + C, Visual Review) & Phase 1.5 Gate
 
-### Layer A — Notation, Definitions, Acronyms & Coined Jargon (`scan-paper`)
+### Layer A — Main + Appendix + SM Notation, Definitions, Acronyms, Jargon & Shorthand (`scan-paper`)
+
+In Stylus v5.0.0, Layer A scans **Abstract, Main Text, Appendix, AND Supplemental Material (`--sm`)** uniformly (closing the SM/Appendix blind spot):
 
 - **`suspect_undefined_symbols`**: symbols used without nearby definition cues, or first introduced inside a parenthetical or figure caption before being defined in the main text.
-- **`acronym_issues`**: acronyms defined only in the Abstract and never re-expanded on first Main-Text use (from Introduction onward), plus one-off acronyms used only once.
-- **`jargon_findings` (Two-Category Protocol)**:
+- **`acronym_issues`**: acronyms defined only in the Abstract and never re-expanded on first Main-Text use (from Introduction onward), one-off acronyms, plus unexpanded Appendix/SM acronyms.
+- **`jargon_findings` (Four-Category Protocol across Main + Appendix + SM)**:
   - **`unpackable_compound`** *(e.g., `reflection-twisted`, `central-Z`, `tau-commuting`)*: syntactically self-evident coined hyphen compounds — unpack directly into plain English.
   - **`vague_metaphor`** *(e.g., `interaction's geometry`, `encode`, bare `shift`, `algebraic structure`, `tapestry`/`machinery`)*: semantically ambiguous phrasing. Check `defined_in_paper`:
     - If `false`, inspect surrounding manuscript equations/definitions and propose a concrete, paper-grounded replacement (e.g., `"spatial support of a single interaction"`).
-    - Record author-approved replacements in `paper_context.json` under `"approved_rephrases"` so `stylus audit --context` confirms removal without false `MISSING_TERMS` warnings.
+    - Record author-approved replacements in `paper_context.json` under `"approved_rephrases"` so `stylus draft` automatically passes their keys into `forbidden_terms` and `stylus audit --context` confirms removal without false `MISSING_TERMS` warnings.
     - On single-paragraph excerpts lacking manuscript context, **flag for the author — never invent physical meaning**.
+  - **`non_academic_jargon` (`R12_engineering_jargon`)**: CS/ML/audit-harness engineering terminology leaking into physics manuscripts (`benchmark`, `pipeline`, `protocol`, `certify`/`certified`/`certificate`/`certification`, `sanity-check`, `harness`, `runbook`, `guardrail`, `telemetry`, `workflow`, `ground-truth`, `end-to-end`, `ablation`, `ledger`). Replace with physics-journal equivalents (`test`, `procedure`, `scheme`, `numerical check`, `verify`, `bound`, `proof`), or explicitly whitelist domain-valid terms (e.g. a quantum communication `protocol`) via `allowed_jargon` in `.asr-rules.yaml`.
+  - **`internal_shorthand` (`R13_internal_shorthand_id`)**: unexpanded code/experiment/table identifiers leaking into prose (`top4`, `v4`, `q2b`, `run1`, `exp2`, `Ew`, `E3`, `E5`, `E7`, `B1`, etc.) outside math/commands and standard section/symmetry references (`Sec. S5`, `Lemma S11`, `Z2`, `U1`, `T1`, `H0`). Unpack or explicitly define locally.
+- **`sm_notation_divergences`**: Main ↔ SM notation synchronization check flagging subscripted math symbols (e.g. `$B_m$`, `$E_3$`, `$E_5$`) appearing ≥3 times in Appendix/SM with 0 occurrences in Main Text, noting `count_sm`, `count_main`, `defined_in_sm`, and `locations`.
 - **`project_banned` / `project_preferred`**: hits from optional `.asr-rules.yaml` with exact `file:line`.
 
 ### Layer B — Narrative Architecture & Supplemental Material
@@ -97,9 +102,24 @@ Check strictly for **scientific legibility and typesetting defects** (NEVER poli
 4. Overlapping text, curve labels, or legends obscuring plotted data;
 5. Mismatch between rendered figure labels (`(a)`, `(b)`, symbol names) and caption/main text.
 
+### Phase 1.5 — Pre-Draft Physics Causality & Academic Register Gate (Brain-Owned)
+
+Run **BEFORE** extracting any Skeleton IR or locking a paragraph into Phase 2 zero-drift drafting:
+1. **(a) Physical Causality & Subject/Verb Accuracy:**
+   - Check symmetry definitions: Hamiltonian commutation defines a symmetry (`[H, U] = 0`), **not** "swapping/exchanging sites yields a symmetry".
+   - Check symmetry breaking/reduction direction: a uniform symmetry **breaks down to** / is reduced to a modulated symmetry, **not** "expands into" a modulated symmetry.
+   - Check causal arrows and logical modality (`implies` vs `is equivalent to`, necessary vs sufficient).
+2. **(b) Mathematical Object Precision:**
+   - Never conflate a single-quasiparticle variational excitation upper bound `$E_{\mathrm{QP}}(0)$` with the exact bulk/spectral gap.
+   - Never conflate a degenerate ground-state multiplet/manifold with isolated minima or a unique ground state.
+   - Never conflate an obstruction/no-go theorem (`forbids`/`rules out`) with an existence guarantee.
+3. **(c) R12/R13 Engineering Jargon & SM Shorthand Cleanup:**
+   - Remove remaining `non_academic_jargon` (R12) and `internal_shorthand` (R13) across Main Text and SM, and harmonize `sm_notation_divergences`.
+   - Record deprecated source phrases in `paper_context.json` (`approved_rephrases`) or `.asr-rules.yaml` (`banned_phrases`) so Phase 2 automatically feeds them into `forbidden_terms`.
+
 ### `paper_context.json` Structure
 
-Exported by `stylus scan-paper main.tex --export-context paper_context.json` and updated before Phase 2 (and refreshed after each edited section):
+Exported by `stylus scan-paper main.tex [--sm supplement.tex] --export-context paper_context.json` and refreshed after each edited section:
 
 ```json
 {
@@ -108,13 +128,17 @@ Exported by `stylus scan-paper main.tex --export-context paper_context.json` and
   "approved_rephrases": {
     "interaction's geometry": "spatial support of a single interaction",
     "algebraic decay": "power-law decay"
-  }
+  },
+  "banned_phrases": ["new mechanism", "for the first time"],
+  "allowed_jargon": ["protocol"],
+  "sm_divergent_symbols": ["B_m"],
+  "detected_non_academic_terms": ["benchmark", "pipeline"]
 }
 ```
 
 ---
 
-## 3. Skeleton IR, Transparent `[[...]]` Locking & Style-First Mechanics
+## 3. Skeleton IR, Fidelity-Tiered Style-First, Guided Redraft & Batch SM
 
 ### Full Paragraph Skeleton IR Template
 
@@ -134,34 +158,71 @@ Exported by `stylus scan-paper main.tex --export-context paper_context.json` and
 ### Detailed Skeleton Contract Rules
 
 1. **Zero hidden facts & honest `[rigor: ...]` tags**: never label a `derivation`, `numerical`, or `conjecture` point as `proof`.
-2. **Keep primary symbols in narrative order inside `[POINTS]`**: on math-dense paragraphs (10+ math spans), weave primary symbols into `[POINTS]` and keep `[CONDITIONS]` brief so the 12B Brush does not drop trailing placeholders.
-3. **Vary grammatical role anchors naturally**: pair each LaTeX object with a crisp 1–2 word role noun (`Hamiltonian $H$`, `bulk gap $\Delta$`, `Eq.~\eqref{eq:1}`), without repeating identical awkward anchor phrases across adjacent bullets.
+2. **Keep primary symbols and load-bearing conditions inside `[POINTS]`**: on math-dense paragraphs (10+ math spans), weave primary symbols and relational conditions (`$N \mid L$`, `$L > 2m+2$`) into `[POINTS]` and keep `[CONDITIONS]` brief so the 12B Brush does not drop trailing placeholders.
+3. **Vary grammatical role anchors naturally**: pair each LaTeX object with a crisp 1–2 word role noun (`Hamiltonian $H$`, `bulk gap $\Delta$`, `Eq.~\eqref{eq:1}`).
 4. **No duplicate entities**: never repeat the same raw `$...$` / `\cite{}` / `\eqref{}` across `[POINTS]` and `[CONDITIONS]`.
-5. **Apply macro cleanups inside the skeleton**: unpack coined hyphen compounds and apply approved rephrases in the skeleton itself; leave unapproved vague phrases flagged rather than inventing definitions.
+5. **Apply macro & Phase 1.5 cleanups inside the skeleton**: unpack coined hyphen compounds, remove R12/R13 jargon/shorthand, and apply approved rephrases in the skeleton itself.
 
-### Transparent Term Locking (`[[...]]`, `[LOCKED_TERMS]`, `--locked-term`)
+### Transparent Term Locking (`[[...]]`, `[LOCKED_TERMS]`, `--locked-term`) & Auto-Premise Locking
 
 - Wrap exact proper nouns, model/class identifiers, and precision physics qualifiers **outside** `$...$` math in `[[...]]` (e.g., `[[Lieb--Schultz--Mattis]]`, `[[linear system size]]`, `[[coherence]]`, `[[C1S2]]`), list them in `[LOCKED_TERMS]`, or pass repeatable `--locked-term "TERM"` / `locked_terms=[...]`.
-- Do **not** wrap expressions inside `$...$` math (already 100% locked as `<MATH_k>` / `<DMATH_k>`).
-- **Pre-Brush stripping**: Stylus deterministically strips `[[...]]` to plain English and removes `[LOCKED_TERMS]` before masking and prompting the 12B Comet Brush — zero out-of-distribution bracket tokens, zero grammar distortion.
-- **Post-Brush canonical restoration**: Stylus matches each locked term case-insensitively with `-`/`--`/`–` hyphen equivalence (skipping math, comments, LaTeX command names, and `\cite`/`\ref`/`\label`/`\url` arguments), restores exact canonical spelling/dashes (preserving sentence-initial capitalization only for lowercase-initial canonical terms at sentence start), records changes in `canonical_restorations`, flags absences in `repair_needed` (`missing_locked_term:<term>`), and hard-enforces presence in `stylus audit` (`MISSING_LOCKED_TERM`).
+- **Auto-Premise Locking (`--auto-lock-premises`, default `True`):** Stylus automatically calls `extract_mandatory_premises(original or skeleton)` to lock high-precision qualifiers present in the skeleton (`multiplicity-free`, `square-free`, `frustration-free`, `translation-invariant`, `reflection-invariant`, `single-quasiparticle`, `upper bound`, `lower bound`, `variational`, `multiplet`, `whenever`, `if and only if`, `thermodynamic limit`, etc.), surfaced in `auto_locked_premises`.
+- **Forbidden Terms (`--forbidden-term` / `forbidden_terms`):** Automatically populated from `banned_phrases` and `approved_rephrases` keys whenever `--context` or `--rules` is supplied; any hit demotes the candidate to Tier 2 (`forbidden_term:<term>`).
+- **Pre-Brush stripping & Post-Brush canonical restoration:** Stylus strips `[[...]]` to plain English before masking/prompting (zero OOD bracket tokens), restores canonical spelling/dashes post-generation (`canonical_restorations`), flags absences in `repair_needed` (`missing_locked_term:<term>`), and hard-enforces them in `audit` (`MISSING_LOCKED_TERM`).
 
-### Style-First Best-of-N Scoring & Repairability (`stylus draft`)
+### Fidelity-Tiered Style-First Ranking & Native `### PREV_END` Continuity (`stylus draft`)
 
-When `selection_mode="style_first"` (default; pass `clean_first` only if zero-repair candidates are strictly required):
-1. **Deterministic safe auto-repairs** run before ranking: `dmath_spacing`, `latex_quote_balance`, `eqref_parens` (logged in `auto_repairs_applied`), plus `canonical_restorations`.
-2. **Pure style scoring (`style_penalty`)**: combines `prose_penalty`, consecutive-sentence `adjacent_4gram_repeats`, residual AI-isms, and `long_parenthetical_count`.
-3. **Catastrophic vs. repairable split**: only catastrophic outputs (empty output, unexpected paragraph split, template/IR/chat leakage, extreme `word_ratio` outside `[0.40, 3.50]`, or `>3` missing/extra placeholders) go to `rejected` (inspect **ONLY** `candidates`, never `rejected`; exit code `3` when `passed_count == 0`).
-4. **Deduplicated ranking**: unique non-catastrophic candidates return in `candidates` with top-level `best_style_index`, `best_clean_index`, `clean_count`, `repairable_count`, `locked_terms`, and per-candidate `adapter_label`, `style_penalty`, `adjacent_4gram_repeats`, `is_clean`, `needs_repair`, `auto_repairs_applied`, `canonical_restorations`, and explicit `repair_needed` tags (`missing_<PLACEHOLDER>`, `missing_locked_term:<term>`, `dmath_as_ref:<DMATH_k>`, `bare_ref_parens:<REF_k>`).
+Under Stylus v5.0.0, candidates are sorted by **`(fidelity_tier, style_penalty, adjacent_4gram_repeats, len(warnings), not is_clean, candidate_index)`**:
+- **Tier 0 (`fidelity_tier == 0`)**: zero missing/extra placeholders, zero missing locked terms, `high_drift_count == 0`, zero forbidden term hits, zero `prev_bleed_overlap` / `inert_prev_token_leak`, zero syntax repairs needed. Within Tier 0, pure PRL/PRB voice (`style_penalty`, which applies a **`1.50×`** penalty per long parenthetical and `+0.35×` per cross-paragraph boundary collision) ALWAYS wins.
+- **Tier 1 (`fidelity_tier == 1`)**: syntax-only repair (`dmath_as_ref`, `bare_ref_parens`) with `high_drift_count == 0` and zero dropped placeholders/locked terms/forbidden hits/prev bleed.
+- **Tier 2 (`fidelity_tier == 2`, `needs_redraft: true`)**: any missing placeholder, missing locked term, high-severity drift alert (`drift:<code>`), forbidden term hit (`forbidden_term:<term>`), verbatim preceding-paragraph bleed (`prev_bleed_overlap:<N>` for ≥4 overlapping non-skeleton 5-grams), or leaked inert continuity tag (`inert_prev_token_leak:<TOK>`). A smoother Tier-2 candidate NEVER outranks a Tier-0 candidate.
+- **Native Comet 4.0 `### PREV_END` Continuity (`--prev-paragraph` / `--prev-file` / `prev_paragraph`):** Extracts the trailing 1–2 sentences (up to 65 words) of the preceding paragraph and replaces its math/citations/refs/macros/numbers with inert unnumbered tokens (`<EXPR>`, `<CITE>`, `<REF>`, `<TERM>`, `<NUM>`) inside a `### PREV_END` header so Comet 4.0 writes natural paragraph-to-paragraph transitions with zero entity-ID pollution.
+- **Response metadata**: `prev_end`, `tier0_count`, `early_stopped`, `redraft_rounds_run`, `redraft_reason`, `auto_locked_premises`, `missing_premises_summary`, plus per-candidate `fidelity_tier`, `high_drift_count`, `drift_alerts`, `needs_redraft`, `round_index`.
+
+### HARD BAN on Parenthetical Patching & Guided Redraft (`stylus redraft` / `redraft_latex_paragraph`)
+
+- **Minimal-Span Surgical Repair** is strictly limited to punctuation, ref wrappers, or tiny typos (**≤3 words, ZERO new `(...)` parentheticals**).
+- **NEVER** stuff dropped conditions/premises/quantifiers into manually added `(...)` parentheses.
+- Whenever `draft` returns `tier0_count == 0` / `needs_redraft: true` (or `audit` returns `fidelity_passed: false` / non-empty `missing_premises`), invoke guided redraft (**回炉重排**):
+  ```bash
+  stylus redraft --input skeleton.txt \
+    --missing-premise '$N \mid L$' \
+    --missing-premise 'multiplicity-free' \
+    --original draft.tex \
+    --prev-file prev.tex \
+    --forbidden-term 'bulk gap' \
+    --style prl --n 4 --seed 1042
+  ```
+  Stylus deterministically folds `missing_premises` directly into `[POINTS]` (`inline_missing_premises_into_skeleton`, zero OOD tags) and re-flows the paragraph natively through Comet with `forbidden_terms` enforced. On `stylus draft` / `draft_latex_paragraph`, `auto_redraft=True` (default) also triggers 1 automatic redraft round if round 1 yields zero Tier-0 candidates.
+
+### 8 GB Single-GPU Throughput & Batch Drafting (`stylus draft-batch` / `draft_latex_batch`)
+
+- **Dynamic `n_predict`**: bounds per-request token budget from masked skeleton length up to `sampling.max_tokens` so short SM paragraphs never occupy a GPU slot for 640–768 tokens.
+- **Adaptive Waves (`--adaptive-waves`)**: samples `wave_size=2` first; if ≥1 clean Tier-0 candidate lands with `style_penalty <= 1.5` and `long_parenthetical_count == 0`, sets `early_stopped: true` and skips Wave 2.
+- **Bounded-Concurrency Batch Drafting (`stylus draft-batch`)**: reads a JSON array (`[...]`), JSON object (`{"items": [...]}`), or JSONL file where each item is:
+  ```json
+  {
+    "item_id": "sm_sec2_p1",
+    "skeleton": "[ROLE] derivation\n[POINTS]\n- ...",
+    "original": "Optional raw LaTeX paragraph...",
+    "prev_paragraph": "Optional preceding LaTeX paragraph for ### PREV_END continuity...",
+    "style": "prb_prx",
+    "locked_terms": ["multiplicity-free"],
+    "must_preserve": ["$N \\mid L$"],
+    "forbidden_terms": ["benchmark"],
+    "max_words": 180
+  }
+  ```
+  Defaults concurrency to `min(parallel_slots, 2)` (saturating 8 GB GPUs without KV-cache OOM), routes short bridge paragraphs (<50 prose words) to 1 wave, and records per-item results without aborting the batch on single-item failures.
 
 ### Multi-Adapter Serving (No Retraining Required)
 
-- **Mixed-Adapter Best-of-N (`--mix`)**: pass `--mix prb_prx:2,prl:2` (or `--mix prb_prx,prl` to split `--n` evenly, or configure `mix_styles:` in `configs/styles.yaml`) to sample concurrently across **`Comet-3.7-L-12B`** (`prl`) and **`Comet-3.6-B-12B`** (`prb_prx`) in one call; `adapter_label` marks each candidate's source adapter.
+- **Mixed-Adapter Best-of-N (`--mix`)**: pass `--mix prb_prx:2,prl:2` (or `--mix prb_prx,prl` to split `--n` evenly, or configure `mix_styles:` in `configs/styles.yaml`) to sample concurrently across **`Comet-4.0-L-12B`** (`prl`) and **`Comet-4.0-B-12B`** (`prb_prx`) in one call; `adapter_label` marks each candidate's source adapter.
 - **Runtime Additive Multi-LoRA (`lora_adapters`)**: define a virtual profile under `styles:` in `configs/styles.yaml`:
   ```yaml
   prl_prb_blend:
     display_name: "PRL + PRB/PRX Additive Blend"
-    description: "Runtime additive LoRA blend combining Comet-3.7-L-12B and Comet-3.6-B-12B."
+    description: "Runtime additive LoRA blend combining Comet-4.0-L-12B and Comet-4.0-B-12B."
     lora_adapters:
       - { id: 0, scale: 0.5 }
       - { id: 1, scale: 0.5 }
@@ -172,22 +233,28 @@ When `selection_mode="style_first"` (default; pass `clean_first` only if zero-re
 
 ## 4. Cross-Step Audit (`stylus audit`) & Build Gate (`stylus check-build`)
 
-### All 8 Deterministic `drift_alerts`
+### All 12 Deterministic `drift_alerts` (9 High-Risk Hard-Blockers)
 
-| Alert | Trigger / Action |
-|---|---|
-| `NEGATION_SHIFT` | Polarity or negation flipped between original and candidate |
-| `QUANTIFIER_SHIFT` | Universal/existential quantifier (`all`, `every`, `some`, `unique`, `only`) altered |
-| `DROPPED_CONDITION` | Physical regime, limit, or assumption clause omitted |
-| `CERTAINTY_INFLATION` | Epistemic strength inflated (e.g., conjecture/numerical stated as rigorous proof) |
-| `MISSING_TERMS` | Significant technical term dropped *(automatically exempts `approved_rephrases` in `paper_context.json`)* |
-| `MISSING_LOCKED_TERM` | **High-severity hard fail** — a `[[...]]` / `[LOCKED_TERMS]` / `--locked-term` term is absent |
-| `SIGN_OR_BOUND_SHIFT` | Sign, inequality direction, or bound qualifier changed |
-| `DEPRECATED_TERM_RETAINED` | An `approved_rephrases` source phrase was still retained in the candidate |
+| Alert | Severity | Trigger / Action |
+|---|---|---|
+| `NEGATION_SHIFT` | **high** *(hard-block)* | Polarity or negation flipped between original and candidate |
+| `QUANTIFIER_SHIFT` | **high** *(hard-block)* | Count-aware quantifier drop or mismatch (`all`, `every`, `some`, `unique`, `only`, `sufficient`, `necessary`) |
+| `DROPPED_CONDITION` | **high** *(hard-block)* | Regime, limit, divisibility (`divides`/`modulo`), `whenever`/`iff`, variational bound, or spectral qualifier (`multiplicity-free`, `frustration-free`, etc.) omitted |
+| `CERTAINTY_INFLATION` | **high** *(hard-block)* | Unnegated epistemic inflation (negation-aware: `"suggests---but does not prove---that"` produces **zero** false alarms) |
+| `SIGN_OR_BOUND_SHIFT` | **high** *(hard-block)* | Sign, inequality direction, or bound qualifier changed |
+| `MISSING_LOCKED_TERM` | **high** *(hard-block)* | A `[[...]]` / `[LOCKED_TERMS]` / `--locked-term` term is absent |
+| `MISSING_MATH_QUALIFIER` | **high** *(hard-block)* | Math-prefixed hyphen compound (e.g. `$\tau$-invariant`, `$G$-symmetric`, `$\mathbb{Z}_2$-odd`) dropped and not unpacked nearby |
+| `CONCEPT_SUBSTITUTION` | **high** *(hard-block)* | High-precision physical object swapped for a conflicting concept (variational bound → bulk gap; multiplet → minima; obstruction → existence; sufficiency ↔ necessity) |
+| `ENTITY_BINDING_SHIFT` | **high** *(hard-block)* | Exclusive parameter/value anchors cross-wired across sentences (e.g., `$\chi=128$` paired with `$E_2$` instead of `$E_1$`) |
+| `PAREN_PATCH_REGRESSION` | medium | Candidate adds more long/conditional parentheticals `(...)` than original — use `stylus redraft` instead |
+| `MISSING_TERMS` | medium | Significant technical term dropped *(automatically exempts `approved_rephrases` in `paper_context.json`)* |
+| `DEPRECATED_TERM_RETAINED` | medium | An `approved_rephrases` source phrase was still retained in the candidate |
 
-### `claim_checklist` Verification
+### `fidelity_passed`, `missing_premises` & `claim_checklist` Verification
 
-Every sentence (`S1..Sk`) and skeleton point (`P1..Pm`) MUST be classified as `ENTAILED | STRENGTHENED | INVERTED | DROPPED | INVENTED`. Accept **ONLY** when **100% are `ENTAILED`** and `hard_passed: true` with `missing_locked_terms: []`. Always re-run `stylus audit` after any minimal-span surgical repair.
+- `AuditReport` returns `hard_passed`, `fidelity_passed` (`hard_passed and high_alert_count == 0`), `high_alert_count`, and `missing_premises` (deduplicated list of dropped math conditions, locked terms, math qualifiers, and condition cues ready to feed directly into `redraft_latex_paragraph` / `stylus redraft`).
+- MCP `audit_latex_rewrite` defaults to `strict_alerts=True` (high-severity alerts hard-block `hard_passed` / `fidelity_passed`). CLI `stylus audit` supports `--strict-alerts` (exit code `2` on high drift) and highlights `fidelity_passed: False` with a `stylus redraft` recommendation.
+- Every sentence (`S1..Sk`) and skeleton point (`P1..Pm`) in `claim_checklist` MUST be classified as `ENTAILED | STRENGTHENED | INVERTED | DROPPED | INVENTED`. Accept **ONLY** at **100% `ENTAILED`** with `hard_passed: true` and `fidelity_passed: true`.
 
 ### Compile-Loop Regression Gate (`stylus check-build`)
 
@@ -216,21 +283,33 @@ stylus serve [--preset default|12gb|8gb|apple-16gb|cpu] [--device Vulkan0] [--n-
 stylus serve-cmd [--preset default|12gb|8gb|apple-16gb|cpu] [--device Vulkan0] [--n-gpu-layers 38] [--shell auto|posix|powershell] [--model PATH]
 stylus colab-serve start|tunnel|status|cmd|stop [--gpu T4|L4] [--transport auto|ssh|exec_bridge] [--no-json]
 
-# Phase 1 — Whole-Manuscript Review (Zero GPU)
+# Phase 1 — Whole-Manuscript Review (Zero GPU, Main + Appendix + SM)
 stylus scan-paper main.tex [--sm supplement.tex] [--rules .asr-rules.yaml] [--export-context paper_context.json] [--json | --no-json]
 stylus render-pages main.pdf --out ./_asr_pages [--pages 1-8] [--dpi 150] [--max-pages 20] [--json | --no-json]
 
-# Phase 2 — Masking, PhysAnchor, Skeleton Gate, Drafting, Audit, Lint & Build Gate
+# Phase 2 — Masking, PhysAnchor, Skeleton Gate, Drafting, Guided Redraft, Batch SM, Audit, Lint & Build Gate
 stylus mask [FILE|-]
 stylus unmask [FILE|-]
 stylus from-physanchor path/to/physanchor.toml [--list-nodes] [--eval-json frontier.json] \
   [--nodes C-1,S-2] [--role derivation] [--transition "..."] [--allow-refuted]
 stylus check-skeleton --original draft.tex --skeleton skeleton.txt \
   [--variant auto|physanchor_ir|plain_bullets] [--context paper_context.json] [--rules .asr-rules.yaml]
-stylus draft --style <prl|prb_prx> --n 4 --input skeleton.txt [--seed 42] \
-  [--selection-mode style_first|clean_first] [--mix prb_prx:2,prl:2] [--locked-term "TERM"] [--top-k K] \
+stylus draft --style <prl|prb_prx> --n 4 --input skeleton.txt [--original draft.tex] \
+  [--prev-paragraph "..." | --prev-file prev.tex] [--seed 42] \
+  [--selection-mode style_first|clean_first] [--mix prb_prx:2,prl:2] \
+  [--locked-term "TERM"] [--must-preserve "PREMISE"] [--forbidden-term "TERM"] [--max-words N] \
+  [--adaptive-waves | --no-adaptive-waves] [--auto-redraft | --no-auto-redraft] \
+  [--auto-lock-premises | --no-auto-lock-premises] [--top-k K] \
   [--context paper_context.json] [--rules .asr-rules.yaml] \
   [--backend llama_server|openai_compat|hf_space] [--base-url URL] [--json | --no-json]
+stylus redraft --input skeleton.txt --missing-premise "PREMISE" [--missing-premise "PREMISE2"] \
+  [--original draft.tex] [--prev-paragraph "..." | --prev-file prev.tex] \
+  [--forbidden-term "TERM"] [--locked-term "TERM"] [--max-words N] \
+  [--style <prl|prb_prx>] [--n 4] [--seed 1042] [--mix prb_prx:2,prl:2] \
+  [--context paper_context.json] [--rules .asr-rules.yaml] [--json | --no-json]
+stylus draft-batch --input items.json [--style prb_prx] [--n 4] [--seed 42] \
+  [--concurrency 2] [--adaptive-waves | --no-adaptive-waves] [--auto-redraft | --no-auto-redraft] \
+  [--out batch_results.json] [--context paper_context.json] [--rules .asr-rules.yaml] [--json | --no-json]
 stylus validate --source skeleton_masked.txt --candidate cand_masked.txt --style <prl|prb_prx>
 stylus audit --original draft.tex --candidate cand.tex [--skeleton skeleton.txt] --style <prl|prb_prx> \
   [--locked-term "TERM"] [--context paper_context.json] [--rules .asr-rules.yaml] \
@@ -242,7 +321,7 @@ stylus lint [FILE] [--masked] [--context paper_context.json] [--rules .asr-rules
 
 ---
 
-## 6. Complete 11-Tool MCP Server Signatures (`stylus-mcp` / `asr-mcp`)
+## 6. Complete 13-Tool MCP Server Signatures (`stylus-mcp` / `asr-mcp`)
 
 1. `detect_environment(workspace_dir=".", check_server=True)`
 2. `list_styles()`
@@ -251,10 +330,12 @@ stylus lint [FILE] [--masked] [--context paper_context.json] [--rules .asr-rules
 5. `check_latex_build(tex_path, run_build=False, engine="auto", overfull_threshold_pt=5.0, page_limit=None, timeout_seconds=120)`
 6. `physanchor_to_skeleton(toml_path, node_ids=None, role="derivation", transition="", include_closure=True, eval_json=None, allow_refuted=False)`
 7. `check_skeleton_draft(original, skeleton, variant="auto", context_path=None, rules_path=None)`
-8. `draft_latex_paragraph(skeleton, style="prl", n=4, seed=42, context_path=None, rules_path=None, selection_mode="style_first", mix=None, locked_terms=None, top_k=None)`
-9. `validate_latex_draft(skeleton, candidate, style="prl")`
-10. `audit_latex_rewrite(original, candidate, skeleton=None, style="prl", physanchor_toml=None, known_acronyms=None, context_path=None, rules_path=None, locked_terms=None)`
-11. `mentor_lint_draft(text, known_acronyms=None, context_path=None, rules_path=None)`
+8. `draft_latex_paragraph(skeleton, style="prl", n=4, seed=42, context_path=None, rules_path=None, selection_mode="style_first", mix=None, locked_terms=None, top_k=None, original=None, must_preserve=None, forbidden_terms=None, max_words=None, adaptive_waves=False, auto_redraft=True, auto_lock_premises=True, prev_paragraph=None)`
+9. `redraft_latex_paragraph(skeleton, missing_premises, style="prl", original=None, forbidden_terms=None, locked_terms=None, max_words=None, n=4, seed=1042, mix=None, top_k=None, context_path=None, rules_path=None, prev_paragraph=None)`
+10. `draft_latex_batch(items, style="prb_prx", n=4, seed=42, concurrency=None, adaptive_waves=True, wave_size=2, auto_redraft=True, context_path=None, rules_path=None)`
+11. `validate_latex_draft(skeleton, candidate, style="prl")`
+12. `audit_latex_rewrite(original, candidate, skeleton=None, style="prl", physanchor_toml=None, known_acronyms=None, context_path=None, rules_path=None, locked_terms=None, strict_alerts=True)`
+13. `mentor_lint_draft(text, known_acronyms=None, context_path=None, rules_path=None)`
 
 ---
 
@@ -275,6 +356,7 @@ notation_rules:
 known_acronyms: ["HOCA", "SymTFT"]
 known_symbols: ["\\mathbb{Z}_2", "\\mathbb{F}_2"]
 allowed_compounds: ["site-centered", "bond-centered", "unit-cell"]
+allowed_jargon: ["protocol"]       # Optional whitelist exempting legitimate domain terms from R12/R13
 ```
 
 ### Optional `PhysAnchor` Workflow (`physanchor_static` / `physanchor_full`)
@@ -289,6 +371,6 @@ stylus from-physanchor path/to/physanchor.toml --eval-json frontier.json --nodes
 # Hard-blocks REFUTED nodes with exit code 4 unless --allow-refuted is passed.
 
 # Closed-loop post-edit checks in physanchor_full mode
-stylus audit --original draft.tex --candidate cand.tex --skeleton skeleton.txt --physanchor path/to/physanchor.toml
+stylus audit --original draft.tex --candidate cand.tex --skeleton skeleton.txt --physanchor path/to/physanchor.toml --strict-alerts
 physanchor lint && physanchor coverage
 ```

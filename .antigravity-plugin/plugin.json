@@ -2,8 +2,8 @@
   "$schema": "https://antigravity.google/schemas/v1/plugin.json",
   "name": "stylus",
   "displayName": "Stylus",
-  "description": "Whole-manuscript LaTeX readability reviewer & Style-First PRL/PRB drafting engine for theoretical physics, powered by Comet-3.7-L-12B & Comet-3.6-B-12B.",
-  "version": "4.2.0",
+  "description": "Whole-manuscript LaTeX readability reviewer & Style-First PRL/PRB drafting engine for theoretical physics, powered by Comet-4.0-L-12B & Comet-4.0-B-12B.",
+  "version": "5.0.0",
   "logo": "assets/logo.svg",
   "suggestedPrompts": [
     "Set up Stylus for my machine (check GPU/Colab and Comet-12B readiness)",

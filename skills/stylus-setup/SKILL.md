@@ -1,22 +1,22 @@
 ---
 name: stylus-setup
 description: >-
-  First-time onboarding and hardware triage for Stylus (v4.2.0): detect OS,
+  First-time onboarding and hardware triage for Stylus (v5.0.0): detect OS,
   GPU vendor/VRAM (NVIDIA CUDA, AMD/Intel Vulkan) or Apple Silicon RAM, llama-server
   devices & persistent calibrated config, Colab CLI, and installed coding agents; clarify
   that Phase 1 whole-manuscript review needs zero GPU; and guide the user step-by-step to
   configure Local GPU/Mac (`stylus serve`), Google Colab (`exec_bridge`/SSH), or Hugging Face
-  ZeroGPU for Comet-3.7-L-12B and Comet-3.6-B-12B drafting.
+  ZeroGPU for Comet-4.0-L-12B and Comet-4.0-B-12B drafting.
 license: Apache-2.0
 compatibility: Requires Python >=3.11 and uv (or pip) for stylus CLI / stylus-mcp.
 ---
-# Stylus Setup (v4.2.0) — First-Time Onboarding & Hardware Triage
+# Stylus Setup (v5.0.0) — First-Time Onboarding & Hardware Triage
 
 Guide a first-time Stylus user from zero to productive in under a minute. Always detect the local environment first, lead with zero-GPU immediate value, and recommend the single best compute path for their hardware without dumping every backend at once.
 
 > [!IMPORTANT]
 > **Phase 1 Needs ZERO GPU:** Whole-manuscript notation/definition/acronym/jargon scanning (`stylus scan-paper`), compiled PDF & figure legibility review (`stylus render-pages`), compile-loop `.log` regression checks (`stylus check-build`), and deterministic audit/lint work **immediately with zero GPU and zero model downloads**.
-> **Phase 2 Requires Comet:** Paragraph-level *PRL* / *PRB* / *PRX* drafting (`stylus draft`) uses **`Comet-3.7-L-12B`** (`prl`, `lora_id: 0`) and **`Comet-3.6-B-12B`** (`prb_prx`, `lora_id: 1`) on **`google/gemma-4-12B` Base** (**never `-it`**). Never silently bypass Comet by writing raw journal prose yourself when the server is unreachable.
+> **Phase 2 Requires Comet:** Paragraph-level *PRL* / *PRB* / *PRX* drafting (`stylus draft`) uses **`Comet-4.0-L-12B`** (`prl`, `lora_id: 0`) and **`Comet-4.0-B-12B`** (`prb_prx`, `lora_id: 1`) on **`google/gemma-4-12B` Base** (**never `-it`**). Never silently bypass Comet by writing raw journal prose yourself when the server is unreachable.
 
 ---
 
@@ -69,7 +69,7 @@ Best when `gpu_vram_gb >= 8` (`gpu_vendor`: `nvidia` CUDA, or `amd` / `intel` Vu
    # Or download weights standalone:
    stylus download-models --quant auto
    ```
-   - Automatically selects `recommended_quant` (`IQ4_XS` for 8 GB GPU / 16 GB Apple Silicon, `Q4_K_M` for `>= 12 GB` GPU / `>= 24 GB` Mac), downloads & SHA-256-verifies **`Comet-3.7-L-12B`** & **`Comet-3.6-B-12B`** from GitHub Releases `v4.1.2` + **`google/gemma-4-12B` Base** GGUF (**CRITICAL: Base ONLY — never `gemma-4-12B-it`!**).
+   - Automatically selects `recommended_quant` (`IQ4_XS` for 8 GB GPU / 16 GB Apple Silicon, `Q4_K_M` for `>= 12 GB` GPU / `>= 24 GB` Mac), downloads & SHA-256-verifies **`Comet-4.0-L-12B`** & **`Comet-4.0-B-12B`** from GitHub Releases `v5.0.0` + **`google/gemma-4-12B` Base** GGUF (**CRITICAL: Base ONLY — never `gemma-4-12B-it`!**).
    - **Dual-GPU & 8 GB WDDM Safety:** Active calibration pins discrete `--device Vulkan0`/`CUDA0` on dual-GPU laptops and picks a safe `--n-gpu-layers` (default `38` on 8 GB Windows GPUs with 2 × 125 MiB LoRAs + 2-slot `q8_0` KV to avoid the 7.6× WDDM shared-memory swap cliff), saving absolute paths & profile to persistent config (`$STYLUS_CONFIG_DIR/config.json`, Antigravity `PLUGIN_DATA`, `%APPDATA%\stylus\config.json`, or `~/.config/stylus/config.json`).
 3. **Launch `llama-server` in 1 Command From Any Workspace:**
    ```bash
@@ -93,7 +93,7 @@ Best when the user has no qualifying local GPU and has a **Google AI Pro / Ultra
    ```bash
    stylus colab-serve start --gpu T4 --no-json   # or --gpu L4
    ```
-   - Defaults to fast datacenter download of SHA-256-verified **`Comet-3.7-L-12B`** & **`Comet-3.6-B-12B`** from GitHub Releases `v4.1.2` + **`google/gemma-4-12B` Base** GGUF directly onto Colab (no slow local upload unless `--prl-lora`/`--prb-lora` explicitly passed).
+   - Defaults to fast datacenter download of SHA-256-verified **`Comet-4.0-L-12B`** & **`Comet-4.0-B-12B`** from GitHub Releases `v5.0.0` + **`google/gemma-4-12B` Base** GGUF directly onto Colab (no slow local upload unless `--prl-lora`/`--prb-lora` explicitly passed).
 3. **Open Private Loopback Tunnel (second terminal):**
    ```bash
    stylus colab-serve tunnel [--transport auto|ssh|exec_bridge]

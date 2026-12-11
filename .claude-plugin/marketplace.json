@@ -5,13 +5,13 @@
     "url": "https://github.com/Misaka16384"
   },
   "description": "Official Stylus plugin marketplace for deterministic LaTeX readability review and Style-First theoretical physics drafting.",
-  "version": "4.2.0",
+  "version": "5.0.0",
   "plugins": [
     {
       "name": "stylus",
       "source": "./",
       "displayName": "Stylus",
-      "description": "Whole-manuscript LaTeX readability reviewer & Style-First PRL/PRB drafting engine for theoretical physics, powered by Comet-3.7-L-12B & Comet-3.6-B-12B.",
+      "description": "Whole-manuscript LaTeX readability reviewer & Style-First PRL/PRB drafting engine for theoretical physics, powered by Comet-4.0-L-12B & Comet-4.0-B-12B.",
       "category": "writing",
       "tags": [
         "latex",

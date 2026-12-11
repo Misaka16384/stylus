@@ -57,7 +57,14 @@ from asr.models_dl import (
 )
 from asr.pdf_render import render_pdf_pages
 from asr.physanchor import RefutedNodeError, export_physanchor_skeleton, list_physanchor_nodes
-from asr.pipeline import DraftResponse, draft_paragraph
+from asr.pipeline import (
+    BatchDraftItem,
+    BatchDraftResponse,
+    DraftResponse,
+    draft_batch,
+    draft_paragraph,
+    redraft_paragraph,
+)
 from asr.rules import (
     PaperContext,
     ProjectRules,
@@ -86,11 +93,12 @@ PANEL_CORPUS = "Corpus & Training Tools"
 app = typer.Typer(
     name="stylus",
     help=(
-        "Stylus — Deterministic whole-manuscript LaTeX readability reviewer and Style-First "
-        "drafting engine for theoretical physics, powered by Comet-3.7-L-12B (PRL) and "
-        "Comet-3.6-B-12B (PRB/PRX). Run Phase 1 A+B+C manuscript review (`scan-paper`, "
-        "`render-pages`, `check-build`) and Phase 2 Best-of-N drafting with `[[...]]` term "
-        "locking and cross-step drift audit (`check-skeleton`, `draft`, `audit`; legacy alias: `asr`)."
+        "Stylus — Deterministic whole-manuscript LaTeX readability reviewer and Fidelity-Tiered "
+        "Style-First drafting engine for theoretical physics, powered by Comet-4.0-L-12B (PRL) and "
+        "Comet-4.0-B-12B (PRB/PRX). Run Phase 1 Main+Appendix+SM review (`scan-paper`, "
+        "`render-pages`, `check-build`) and Phase 2 Best-of-N drafting, guided redraft, batch SM "
+        "drafting, and cross-step drift audit (`check-skeleton`, `draft`, `redraft`, `draft-batch`, "
+        "`audit`; legacy alias: `asr`)."
     ),
     no_args_is_help=True,
 )
@@ -98,7 +106,7 @@ app = typer.Typer(
 
 def _version_callback(value: bool) -> None:
     if value:
-        typer.echo(f"Stylus {__version__} (Comet-3.7-L-12B / Comet-3.6-B-12B)")
+        typer.echo(f"Stylus {__version__} (Comet-4.0-L-12B / Comet-4.0-B-12B)")
         raise typer.Exit(code=0)
 
 
@@ -214,6 +222,158 @@ def _load_optional_rules_and_context(
     return loaded_rules, loaded_ctx
 
 
+def _merge_forbidden_terms(
+    explicit: Optional[list[str]],
+    loaded_rules: Optional[ProjectRules],
+    loaded_ctx: Optional[PaperContext],
+) -> Optional[list[str]]:
+    """Merge explicit `--forbidden-term` values with `banned_phrases` and deprecated/rephrase keys."""
+    merged: list[str] = []
+    seen: set[str] = set()
+
+    def _add(term: str) -> None:
+        cleaned = term.strip()
+        if not cleaned:
+            return
+        key = cleaned.lower()
+        if key not in seen:
+            seen.add(key)
+            merged.append(cleaned)
+
+    for item in explicit or ():
+        if isinstance(item, str):
+            _add(item)
+
+    if loaded_rules is not None or loaded_ctx is not None:
+        eff_rules, _, eff_approved = merge_rules_and_context(
+            rules=loaded_rules,
+            context=loaded_ctx,
+        )
+        if eff_rules is not None:
+            for phrase in eff_rules.banned_phrases:
+                _add(phrase)
+        for deprecated_key in eff_approved.keys():
+            _add(deprecated_key)
+
+    return merged or None
+
+
+def _parse_batch_items_file(input_path: Path, cfg: AppConfig) -> list[BatchDraftItem]:
+    """Read a JSON array, `{\"items\": [...]}` object, or JSONL file into `BatchDraftItem` objects."""
+    raw_text = _read_text(input_path).strip()
+    if not raw_text:
+        typer.echo(f"Error: batch input file is empty: {input_path}", err=True)
+        raise typer.Exit(code=2)
+
+    raw_items: list[object]
+    try:
+        parsed = json.loads(raw_text)
+        if isinstance(parsed, list):
+            raw_items = parsed
+        elif isinstance(parsed, dict) and isinstance(parsed.get("items"), list):
+            raw_items = parsed["items"]
+        else:
+            typer.echo(
+                f"Error: batch input ({input_path}) must be a JSON array, "
+                'an object with an "items" array, or JSONL.',
+                err=True,
+            )
+            raise typer.Exit(code=2)
+    except json.JSONDecodeError as exc:
+        # Try JSONL (one JSON object per non-empty line)
+        raw_items = []
+        lines = [ln.strip() for ln in raw_text.splitlines() if ln.strip()]
+        for lineno, line in enumerate(lines, start=1):
+            try:
+                obj = json.loads(line)
+            except json.JSONDecodeError:
+                typer.echo(
+                    f"Error: invalid JSON/JSONL in batch input ({input_path}, line {lineno}): {exc}",
+                    err=True,
+                )
+                raise typer.Exit(code=1)
+            raw_items.append(obj)
+
+    if not raw_items:
+        typer.echo(f"Error: batch input contains zero items: {input_path}", err=True)
+        raise typer.Exit(code=2)
+
+    items: list[BatchDraftItem] = []
+    for idx, raw in enumerate(raw_items):
+        if not isinstance(raw, dict):
+            typer.echo(
+                f"Error: batch item #{idx + 1} must be a JSON object with a 'skeleton' string.",
+                err=True,
+            )
+            raise typer.Exit(code=2)
+        raw_skel = raw.get("skeleton")
+        if not isinstance(raw_skel, str) or not raw_skel.strip():
+            typer.echo(
+                f"Error: batch item #{idx + 1} is missing a non-empty 'skeleton' string.",
+                err=True,
+            )
+            raise typer.Exit(code=2)
+        item_id = str(raw.get("item_id") or f"item_{idx + 1}")
+        item_style = raw.get("style")
+        if item_style is not None:
+            if not isinstance(item_style, str) or not item_style.strip():
+                typer.echo(
+                    f"Error: batch item '{item_id}' has invalid 'style' (expected non-empty string).",
+                    err=True,
+                )
+                raise typer.Exit(code=2)
+            _resolve_style(cfg, item_style)
+        item_orig = raw.get("original")
+        if item_orig is not None and not isinstance(item_orig, str):
+            typer.echo(
+                f"Error: batch item '{item_id}' field 'original' must be a string.",
+                err=True,
+            )
+            raise typer.Exit(code=2)
+        item_prev = raw.get("prev_paragraph")
+        if item_prev is not None and not isinstance(item_prev, str):
+            typer.echo(
+                f"Error: batch item '{item_id}' field 'prev_paragraph' must be a string.",
+                err=True,
+            )
+            raise typer.Exit(code=2)
+        item_max_words = raw.get("max_words")
+        if item_max_words is not None:
+            if isinstance(item_max_words, bool) or not isinstance(item_max_words, int) or item_max_words < 1:
+                typer.echo(
+                    f"Error: batch item '{item_id}' field 'max_words' must be a positive integer.",
+                    err=True,
+                )
+                raise typer.Exit(code=2)
+
+        def _opt_str_list(field_name: str) -> Optional[list[str]]:
+            val = raw.get(field_name)
+            if val is None:
+                return None
+            if not isinstance(val, list) or not all(isinstance(x, str) for x in val):
+                typer.echo(
+                    f"Error: batch item '{item_id}' field '{field_name}' must be a list of strings.",
+                    err=True,
+                )
+                raise typer.Exit(code=2)
+            return [x for x in val if x.strip()] or None
+
+        items.append(
+            BatchDraftItem(
+                item_id=item_id,
+                skeleton=_normalize_newlines(raw_skel),
+                original=_normalize_newlines(item_orig) if item_orig is not None else None,
+                style=item_style,
+                locked_terms=_opt_str_list("locked_terms"),
+                must_preserve=_opt_str_list("must_preserve"),
+                forbidden_terms=_opt_str_list("forbidden_terms"),
+                max_words=item_max_words,
+                prev_paragraph=_normalize_newlines(item_prev) if item_prev else None,
+            )
+        )
+    return items
+
+
 def _format_draft_human(result: DraftResponse, context_lint: dict | None = None) -> str:
     """Format a `DraftResponse` for human inspection (`stylus draft --no-json`)."""
     lines: list[str] = []
@@ -231,6 +391,11 @@ def _format_draft_human(result: DraftResponse, context_lint: dict | None = None)
         f"repairable_count={result.repairable_count}, rejected={result.rejected_count}, "
         f"requested_n={result.requested_n})"
     )
+    lines.append(
+        f"fidelity: tier0_count={result.tier0_count} | early_stopped={result.early_stopped} | "
+        f"redraft_rounds_run={result.redraft_rounds_run}"
+        + (f" ({result.redraft_reason})" if result.redraft_reason else "")
+    )
     best_style_str = (
         str(result.best_style_index) if result.best_style_index is not None else "none"
     )
@@ -242,19 +407,29 @@ def _format_draft_human(result: DraftResponse, context_lint: dict | None = None)
     )
     locked_str = ", ".join(result.locked_terms) if result.locked_terms else "none"
     lines.append(f"locked_terms: {locked_str}")
+    if result.auto_locked_premises:
+        lines.append(f"auto_locked_premises: {', '.join(result.auto_locked_premises)}")
+    if result.missing_premises_summary:
+        lines.append(
+            f"missing_premises_summary: {', '.join(result.missing_premises_summary)}"
+        )
 
     if not result.candidates:
         lines.append("no passing candidates.")
     for rank_idx, cand in enumerate(result.candidates):
         status_tag = "CLEAN" if cand.is_clean else "NEEDS_REPAIR"
         adapter = cand.adapter_label or result.style
+        round_suffix = f" | round={cand.round_index}" if cand.round_index > 1 else ""
         lines.append(
             f"\n[{rank_idx}] {status_tag} (is_clean={cand.is_clean}) | "
+            f"fidelity_tier={cand.fidelity_tier} | high_drift_count={cand.high_drift_count} | "
             f"adapter_label={adapter} | seed={cand.seed} | "
             f"style_penalty={cand.style_penalty:.3f} | "
             f"adjacent_4gram_repeats={cand.adjacent_4gram_repeats} | "
-            f"word_ratio={cand.word_ratio:.2f}"
+            f"word_ratio={cand.word_ratio:.2f}{round_suffix}"
         )
+        if cand.needs_redraft:
+            lines.append("  needs_redraft: True (run `stylus redraft` instead of manual `(...)` patches)")
         if cand.auto_repairs_applied:
             lines.append(
                 f"  auto_repairs_applied: {', '.join(cand.auto_repairs_applied)}"
@@ -263,6 +438,13 @@ def _format_draft_human(result: DraftResponse, context_lint: dict | None = None)
             lines.append(
                 f"  canonical_restorations: {', '.join(cand.canonical_restorations)}"
             )
+        if cand.drift_alerts:
+            lines.append(f"  drift_alerts ({len(cand.drift_alerts)}):")
+            for al in cand.drift_alerts:
+                sev = str(al.get("severity", "")).upper()
+                code = al.get("code", "")
+                detail = al.get("detail", "")
+                lines.append(f"    - [{sev}] {code}: {detail}")
         if cand.repair_needed:
             lines.append("  repair_needed:")
             for item in cand.repair_needed:
@@ -283,6 +465,45 @@ def _format_draft_human(result: DraftResponse, context_lint: dict | None = None)
     if context_lint is not None:
         issues = context_lint.get("issues", []) if isinstance(context_lint, dict) else []
         lines.append(f"\ncontext_lint (advisory): {len(issues)} finding(s)")
+    return "\n".join(lines)
+
+
+def _format_batch_draft_human(
+    result: BatchDraftResponse,
+    *,
+    out_path: Optional[Path] = None,
+) -> str:
+    """Format a `BatchDraftResponse` for human inspection (`stylus draft-batch --no-json`)."""
+    lines: list[str] = []
+    lines.append(
+        f"batch style: {result.style} | concurrency={result.concurrency} | "
+        f"elapsed={result.elapsed_seconds:.2f}s"
+    )
+    lines.append(
+        f"items: {result.total_items} total | tier0_items={result.tier0_items} | "
+        f"early_stopped_items={result.early_stopped_items} | "
+        f"redrafted_items={result.redrafted_items} | failed_items={result.failed_items}"
+    )
+    for item in result.results:
+        if item.error:
+            lines.append(
+                f"  - [{item.item_id}] ERROR ({item.style}, {item.elapsed_seconds:.2f}s): {item.error}"
+            )
+            continue
+        resp = item.response
+        if resp is None:
+            lines.append(f"  - [{item.item_id}] EMPTY ({item.style})")
+            continue
+        top_tier = resp.candidates[0].fidelity_tier if resp.candidates else None
+        top_drift = resp.candidates[0].high_drift_count if resp.candidates else None
+        lines.append(
+            f"  - [{item.item_id}] style={item.style} | passed={resp.passed_count} | "
+            f"tier0_count={resp.tier0_count} | top_fidelity_tier={top_tier} | "
+            f"high_drift_count={top_drift} | early_stopped={resp.early_stopped} | "
+            f"redraft_rounds_run={resp.redraft_rounds_run} | elapsed={item.elapsed_seconds:.2f}s"
+        )
+    if out_path is not None:
+        lines.append(f"saved batch JSON: {out_path}")
     return "\n".join(lines)
 
 
@@ -366,6 +587,15 @@ def _run_draft(
     mix: Optional[str] = None,
     locked_terms: Optional[list[str]] = None,
     top_k: Optional[int] = None,
+    original_file: Optional[Path] = None,
+    must_preserve: Optional[list[str]] = None,
+    forbidden_terms: Optional[list[str]] = None,
+    max_words: Optional[int] = None,
+    adaptive_waves: bool = False,
+    auto_redraft: bool = True,
+    auto_lock_premises: bool = True,
+    prev_paragraph: Optional[str] = None,
+    prev_file: Optional[Path] = None,
     as_json: bool = True,
 ) -> None:
     if selection_mode not in {"style_first", "clean_first"}:
@@ -378,12 +608,21 @@ def _run_draft(
     if top_k is not None and top_k < 1:
         typer.echo(f"Error: --top-k must be >= 1, got {top_k}.", err=True)
         raise typer.Exit(code=2)
+    if max_words is not None and max_words < 1:
+        typer.echo(f"Error: --max-words must be >= 1, got {max_words}.", err=True)
+        raise typer.Exit(code=2)
+    if prev_paragraph is not None and prev_file is not None:
+        typer.echo("Error: specify at most one of --prev-paragraph or --prev-file.", err=True)
+        raise typer.Exit(code=2)
+    resolved_prev: Optional[str] = prev_paragraph
+    if prev_file is not None:
+        resolved_prev = _read_text(prev_file)
     cfg = _load_cfg(config_path)
     _resolve_style(cfg, style)
     loaded_rules, loaded_ctx = _load_optional_rules_and_context(
         rules_path,
         context_path,
-        auto_discover_from=input_file,
+        auto_discover_from=input_file or original_file,
     )
     if base_url:
         cfg.serving.base_url = base_url
@@ -397,6 +636,8 @@ def _run_draft(
             raise typer.Exit(code=2)
         cfg.serving.backend = backend_type  # type: ignore[assignment]
     skeleton = _read_text(input_file)
+    original_text = _read_text(original_file) if original_file is not None else None
+    eff_forbidden = _merge_forbidden_terms(forbidden_terms, loaded_rules, loaded_ctx)
     try:
         result = asyncio.run(
             draft_paragraph(
@@ -410,6 +651,14 @@ def _run_draft(
                 selection_mode=selection_mode,
                 mix=mix,
                 top_k=top_k,
+                original=original_text,
+                must_preserve=must_preserve,
+                auto_lock_premises=auto_lock_premises,
+                forbidden_terms=eff_forbidden,
+                max_words=max_words,
+                adaptive_waves=adaptive_waves,
+                auto_redraft=auto_redraft,
+                prev_paragraph=resolved_prev,
             )
         )
     except httpx.ConnectError:
@@ -575,9 +824,18 @@ def scan_paper_cmd(
         wc_str = ", ".join(f"{k}={v}" for k, v in sorted(report.total_word_counts.items()))
         typer.echo(f"word counts: {wc_str}")
 
+    non_acad = [jf for jf in report.jargon_findings if jf.category == "non_academic_jargon"]
+    shorthands = [jf for jf in report.jargon_findings if jf.category == "internal_shorthand"]
+    other_jargon = [
+        jf
+        for jf in report.jargon_findings
+        if jf.category not in {"non_academic_jargon", "internal_shorthand"}
+    ]
     typer.echo(
         f"Layer A — symbols: {len(report.suspect_undefined_symbols)} suspect / {len(report.defined_symbols)} defined | "
-        f"acronyms: {len(report.acronym_issues)} issue(s) | jargon/rules: {len(report.jargon_findings)} finding(s)"
+        f"acronyms: {len(report.acronym_issues)} issue(s) | jargon/rules: {len(report.jargon_findings)} finding(s) "
+        f"(non_academic_jargon={len(non_acad)}, internal_shorthand={len(shorthands)}) | "
+        f"sm_notation_divergences: {len(report.sm_notation_divergences)}"
     )
     for sym in report.suspect_undefined_symbols[:8]:
         typer.echo(
@@ -585,10 +843,31 @@ def scan_paper_cmd(
             f"first={sym.first_main or sym.first_abstract} count={sym.occurrences_main}"
         )
     for acr in report.acronym_issues[:8]:
-        typer.echo(f"  [ACR] {acr.acronym} ({acr.issue}) first_main={acr.first_main} abs_exp={acr.expanded_in_abstract}")
-    for jf in report.jargon_findings[:10]:
+        first_loc = acr.first_main or getattr(acr, "first_sm", None)
+        typer.echo(
+            f"  [ACR] {acr.acronym} ({acr.issue}) first={first_loc} abs_exp={acr.expanded_in_abstract}"
+        )
+    for jf in other_jargon[:10]:
         locs = ", ".join(jf.locations[:3])
         typer.echo(f"  [JARGON:{jf.category}] '{jf.term}' x{jf.count} ({locs})")
+    if non_acad:
+        typer.echo(f"  non_academic_jargon ({len(non_acad)}):")
+        for jf in non_acad[:10]:
+            locs = ", ".join(jf.locations[:3])
+            typer.echo(f"    [JARGON:non_academic_jargon] '{jf.term}' x{jf.count} ({locs})")
+    if shorthands:
+        typer.echo(f"  internal_shorthand ({len(shorthands)}):")
+        for jf in shorthands[:10]:
+            locs = ", ".join(jf.locations[:3])
+            typer.echo(f"    [JARGON:internal_shorthand] '{jf.term}' x{jf.count} ({locs})")
+    if report.sm_notation_divergences:
+        typer.echo(f"  sm_notation_divergences ({len(report.sm_notation_divergences)}):")
+        for div in report.sm_notation_divergences[:10]:
+            locs = ", ".join(div.locations[:3])
+            typer.echo(
+                f"    [SM_NOTATION] {div.term} sm=x{div.count_sm} main={div.count_main} "
+                f"defined_in_sm={div.defined_in_sm} ({locs})"
+            )
 
     ss = report.structure_summary
     typer.echo(
@@ -809,11 +1088,15 @@ def check_skeleton_cmd(
 def draft(
     style: Annotated[
         str,
-        typer.Option("--style", "-s", help="Target journal style profile: prl (Comet-3.7-L-12B) or prb_prx (Comet-3.6-B-12B)."),
+        typer.Option("--style", "-s", help="Target journal style profile: prl (Comet-4.0-L-12B) or prb_prx (Comet-4.0-B-12B)."),
     ] = "prl",
     input_file: Annotated[
         Optional[Path],
         typer.Option("--input", "-i", help="Input Paragraph Skeleton IR file (default: stdin)."),
+    ] = None,
+    original_file: Annotated[
+        Optional[Path],
+        typer.Option("--original", help="Optional original raw LaTeX draft file for candidate drift evaluation."),
     ] = None,
     n: Annotated[
         Optional[int],
@@ -856,6 +1139,48 @@ def draft(
             help="Terminology preserved verbatim (repeatable; also supports inline [[...]] syntax).",
         ),
     ] = None,
+    must_preserve: Annotated[
+        Optional[list[str]],
+        typer.Option(
+            "--must-preserve",
+            help="Mandatory premise, math condition, or qualifier that must be preserved (repeatable).",
+        ),
+    ] = None,
+    forbidden_terms: Annotated[
+        Optional[list[str]],
+        typer.Option(
+            "--forbidden-term",
+            help="Deprecated or forbidden term that demotes candidates to Tier 2 (repeatable; auto-merged with rules/context).",
+        ),
+    ] = None,
+    max_words: Annotated[
+        Optional[int],
+        typer.Option(
+            "--max-words",
+            help="Optional maximum prose word budget for candidates.",
+        ),
+    ] = None,
+    adaptive_waves: Annotated[
+        bool,
+        typer.Option(
+            "--adaptive-waves/--no-adaptive-waves",
+            help="Sample wave_size=2 first and early-stop before wave 2 if a clean Tier-0 candidate lands.",
+        ),
+    ] = False,
+    auto_redraft: Annotated[
+        bool,
+        typer.Option(
+            "--auto-redraft/--no-auto-redraft",
+            help="Automatically run 1 guided premise-inlining redraft round if wave 1 produces 0 Tier-0 candidates (default: on).",
+        ),
+    ] = True,
+    auto_lock_premises: Annotated[
+        bool,
+        typer.Option(
+            "--auto-lock-premises/--no-auto-lock-premises",
+            help="Automatically lock mandatory high-precision qualifiers extracted from skeleton/original (default: on).",
+        ),
+    ] = True,
     top_k: Annotated[
         Optional[int],
         typer.Option(
@@ -863,13 +1188,27 @@ def draft(
             help="Optional maximum number of ranked candidates to return.",
         ),
     ] = None,
+    prev_paragraph: Annotated[
+        Optional[str],
+        typer.Option(
+            "--prev-paragraph",
+            help="Optional preceding paragraph text (inert-masked trailing 1–2 sentences injected as ### PREV_END for Comet 4.0 continuity).",
+        ),
+    ] = None,
+    prev_file: Annotated[
+        Optional[Path],
+        typer.Option(
+            "--prev-file",
+            help="Optional file containing the preceding paragraph text (mutually exclusive with --prev-paragraph).",
+        ),
+    ] = None,
     context_path: Annotated[
         Optional[Path],
-        typer.Option("--context", help="Optional paper_context.json from `stylus scan-paper --export-context` (advisory lint only)."),
+        typer.Option("--context", help="Optional paper_context.json from `stylus scan-paper --export-context` (feeds forbidden_terms & advisory lint)."),
     ] = None,
     rules_path: Annotated[
         Optional[Path],
-        typer.Option("--rules", help="Optional .asr-rules.yaml project rulebook (advisory lint only)."),
+        typer.Option("--rules", help="Optional .asr-rules.yaml project rulebook (feeds forbidden_terms & advisory lint)."),
     ] = None,
     config_path: Annotated[
         Optional[Path],
@@ -880,7 +1219,7 @@ def draft(
         typer.Option("--json/--no-json", help="Emit JSON report (default) or concise human-readable summary."),
     ] = True,
 ) -> None:
-    """Draft a journal-style LaTeX paragraph with Comet-3.7-L-12B (PRL) or Comet-3.6-B-12B (PRB/PRX) via Mask -> Best-of-N -> Gate -> Unmask."""
+    """Draft a journal-style LaTeX paragraph with Comet-4.0-L-12B (PRL) or Comet-4.0-B-12B (PRB/PRX) via Fidelity-Tiered Best-of-N."""
     _run_draft(
         style,
         input_file,
@@ -896,8 +1235,401 @@ def draft(
         mix=mix,
         locked_terms=locked_terms,
         top_k=top_k,
+        original_file=original_file,
+        must_preserve=must_preserve,
+        forbidden_terms=forbidden_terms,
+        max_words=max_words,
+        adaptive_waves=adaptive_waves,
+        auto_redraft=auto_redraft,
+        auto_lock_premises=auto_lock_premises,
+        prev_paragraph=prev_paragraph,
+        prev_file=prev_file,
         as_json=as_json,
     )
+
+
+@app.command("redraft", rich_help_panel=PANEL_DRAFT)
+def redraft_cmd(
+    input_file: Annotated[
+        Optional[Path],
+        typer.Option("--input", "-i", help="Input Paragraph Skeleton IR file (default: stdin)."),
+    ] = None,
+    missing_premises: Annotated[
+        Optional[list[str]],
+        typer.Option(
+            "--missing-premise",
+            help="Dropped premise, math condition, or qualifier to inline into [POINTS] (repeatable, required).",
+        ),
+    ] = None,
+    original_file: Annotated[
+        Optional[Path],
+        typer.Option("--original", help="Optional original raw LaTeX draft file for drift evaluation."),
+    ] = None,
+    forbidden_terms: Annotated[
+        Optional[list[str]],
+        typer.Option(
+            "--forbidden-term",
+            help="Deprecated or forbidden term that demotes candidates to Tier 2 (repeatable; auto-merged with rules/context).",
+        ),
+    ] = None,
+    locked_terms: Annotated[
+        Optional[list[str]],
+        typer.Option(
+            "--locked-term",
+            help="Terminology preserved verbatim (repeatable; also supports inline [[...]] syntax).",
+        ),
+    ] = None,
+    max_words: Annotated[
+        Optional[int],
+        typer.Option("--max-words", help="Optional maximum prose word budget for redrafted candidates."),
+    ] = None,
+    style: Annotated[
+        str,
+        typer.Option("--style", "-s", help="Target journal style profile: prl (Comet-4.0-L-12B) or prb_prx (Comet-4.0-B-12B)."),
+    ] = "prl",
+    n: Annotated[
+        Optional[int],
+        typer.Option("--n", "-n", help="Best-of-N candidate count (default: profile value in styles.yaml)."),
+    ] = None,
+    seed: Annotated[
+        int,
+        typer.Option("--seed", help="Base random seed for guided redraft sampling (default: 1042)."),
+    ] = 1042,
+    mix: Annotated[
+        Optional[str],
+        typer.Option("--mix", help="Optional multi-adapter mix spec, e.g. 'prb_prx:2,prl:2'."),
+    ] = None,
+    top_k: Annotated[
+        Optional[int],
+        typer.Option("--top-k", help="Optional maximum number of ranked candidates to return."),
+    ] = None,
+    prev_paragraph: Annotated[
+        Optional[str],
+        typer.Option(
+            "--prev-paragraph",
+            help="Optional preceding paragraph text (inert-masked trailing 1–2 sentences injected as ### PREV_END for Comet 4.0 continuity).",
+        ),
+    ] = None,
+    prev_file: Annotated[
+        Optional[Path],
+        typer.Option(
+            "--prev-file",
+            help="Optional file containing the preceding paragraph text (mutually exclusive with --prev-paragraph).",
+        ),
+    ] = None,
+    base_url: Annotated[
+        Optional[str],
+        typer.Option("--base-url", help="Override inference server endpoint URL."),
+    ] = None,
+    backend_type: Annotated[
+        Optional[str],
+        typer.Option("--backend", help="Override serving backend: llama_server | openai_compat | hf_space."),
+    ] = None,
+    mask_numbers: Annotated[
+        bool,
+        typer.Option("--mask-numbers/--no-mask-numbers", help="Mask numbers and units alongside LaTeX math/citations."),
+    ] = True,
+    context_path: Annotated[
+        Optional[Path],
+        typer.Option("--context", help="Optional paper_context.json from `stylus scan-paper --export-context`."),
+    ] = None,
+    rules_path: Annotated[
+        Optional[Path],
+        typer.Option("--rules", help="Optional .asr-rules.yaml project rulebook."),
+    ] = None,
+    config_path: Annotated[
+        Optional[Path],
+        typer.Option("--config", "-c", help="Path to styles.yaml config."),
+    ] = None,
+    as_json: Annotated[
+        bool,
+        typer.Option("--json/--no-json", help="Emit JSON report (default) or concise human-readable summary."),
+    ] = True,
+) -> None:
+    """Guided premise-preserving redraft (回炉重排) — inline missing premises into `[POINTS]` and re-flow natively through Comet 4.0 instead of manual `(...)` patches."""
+    clean_missing = [p.strip() for p in (missing_premises or []) if p and p.strip()]
+    if not clean_missing:
+        typer.echo("Error: at least one non-empty --missing-premise is required.", err=True)
+        raise typer.Exit(code=2)
+    if top_k is not None and top_k < 1:
+        typer.echo(f"Error: --top-k must be >= 1, got {top_k}.", err=True)
+        raise typer.Exit(code=2)
+    if max_words is not None and max_words < 1:
+        typer.echo(f"Error: --max-words must be >= 1, got {max_words}.", err=True)
+        raise typer.Exit(code=2)
+    if n is not None and n < 1:
+        typer.echo(f"Error: --n must be >= 1, got {n}.", err=True)
+        raise typer.Exit(code=2)
+    if prev_paragraph is not None and prev_file is not None:
+        typer.echo("Error: specify at most one of --prev-paragraph or --prev-file.", err=True)
+        raise typer.Exit(code=2)
+    resolved_prev: Optional[str] = prev_paragraph
+    if prev_file is not None:
+        resolved_prev = _read_text(prev_file)
+
+    cfg = _load_cfg(config_path)
+    _resolve_style(cfg, style)
+    loaded_rules, loaded_ctx = _load_optional_rules_and_context(
+        rules_path,
+        context_path,
+        auto_discover_from=input_file or original_file,
+    )
+    if base_url:
+        cfg.serving.base_url = base_url
+    if backend_type:
+        if backend_type not in {"llama_server", "openai_compat", "hf_space"}:
+            typer.echo(
+                f"Error: invalid --backend '{backend_type}'. "
+                "Expected 'llama_server', 'openai_compat', or 'hf_space'.",
+                err=True,
+            )
+            raise typer.Exit(code=2)
+        cfg.serving.backend = backend_type  # type: ignore[assignment]
+
+    skeleton = _read_text(input_file)
+    original_text = _read_text(original_file) if original_file is not None else None
+    eff_forbidden = _merge_forbidden_terms(forbidden_terms, loaded_rules, loaded_ctx)
+    try:
+        result = asyncio.run(
+            redraft_paragraph(
+                skeleton,
+                style,
+                cfg,
+                missing_premises=clean_missing,
+                original=original_text,
+                forbidden_terms=eff_forbidden,
+                locked_terms=locked_terms,
+                max_words=max_words,
+                n=n,
+                base_seed=seed,
+                mask_numbers=mask_numbers,
+                mix=mix,
+                top_k=top_k,
+                prev_paragraph=resolved_prev,
+            )
+        )
+    except httpx.ConnectError:
+        typer.echo(
+            f"Error: could not connect to inference server at {cfg.serving.base_url}.\n"
+            "Start llama-server first (run `stylus serve-cmd` or legacy `asr serve-cmd` to print the launch command) "
+            "or pass `--base-url http://<host>:<port>`.",
+            err=True,
+        )
+        raise typer.Exit(code=1)
+    except httpx.TimeoutException:
+        typer.echo(
+            f"Error: inference server at {cfg.serving.base_url} timed out after "
+            f"{cfg.serving.timeout_seconds:g}s.",
+            err=True,
+        )
+        raise typer.Exit(code=1)
+    except httpx.HTTPStatusError as exc:
+        detail = exc.response.text.strip()[:240]
+        typer.echo(
+            f"Error: inference server at {cfg.serving.base_url} returned HTTP "
+            f"{exc.response.status_code}" + (f": {detail}" if detail else "."),
+            err=True,
+        )
+        raise typer.Exit(code=1)
+    except KeyError as exc:
+        msg = exc.args[0] if exc.args else str(exc)
+        typer.echo(f"Error: {msg}", err=True)
+        raise typer.Exit(code=1)
+    except (RuntimeError, ValueError) as exc:
+        typer.echo(f"Error: {exc}", err=True)
+        raise typer.Exit(code=1)
+
+    context_lint: dict | None = None
+    if (loaded_rules is not None or loaded_ctx is not None) and result.best_text:
+        eff_rules, eff_acronyms, _ = merge_rules_and_context(rules=loaded_rules, context=loaded_ctx)
+        context_lint = lint_physics_prose(
+            result.best_text,
+            is_raw_latex=True,
+            known_acronyms=eff_acronyms or None,
+            rules=eff_rules,
+        ).to_dict()
+
+    if as_json:
+        payload = result.to_dict()
+        if context_lint is not None:
+            payload["context_lint"] = context_lint
+        typer.echo(json.dumps(payload, indent=2, ensure_ascii=False))
+    else:
+        typer.echo(_format_draft_human(result, context_lint=context_lint))
+
+    if result.passed_count == 0:
+        raise typer.Exit(code=3)
+
+
+@app.command("draft-batch", rich_help_panel=PANEL_DRAFT)
+def draft_batch_cmd(
+    input_file: Annotated[
+        Path,
+        typer.Option("--input", "-i", help="JSON array, {\"items\": [...]}, or JSONL file of batch draft items."),
+    ],
+    style: Annotated[
+        str,
+        typer.Option("--style", "-s", help="Default journal style profile for items omitting `style` (default: prb_prx)."),
+    ] = "prb_prx",
+    n: Annotated[
+        Optional[int],
+        typer.Option("--n", "-n", help="Best-of-N candidate count per item (default: profile value in styles.yaml)."),
+    ] = None,
+    seed: Annotated[
+        int,
+        typer.Option("--seed", help="Base random seed for deterministic batch sampling."),
+    ] = 42,
+    concurrency: Annotated[
+        Optional[int],
+        typer.Option("--concurrency", help="Maximum concurrent paragraph jobs (default: min(parallel_slots, 2))."),
+    ] = None,
+    adaptive_waves: Annotated[
+        bool,
+        typer.Option(
+            "--adaptive-waves/--no-adaptive-waves",
+            help="Enable 2 -> 4 adaptive wave early-stop per item (default: on).",
+        ),
+    ] = True,
+    wave_size: Annotated[
+        int,
+        typer.Option("--wave-size", help="Wave-1 candidate count when adaptive waves are enabled (default: 2)."),
+    ] = 2,
+    auto_redraft: Annotated[
+        bool,
+        typer.Option(
+            "--auto-redraft/--no-auto-redraft",
+            help="Automatically run 1 guided redraft round per item when wave 1 yields 0 Tier-0 candidates (default: on).",
+        ),
+    ] = True,
+    out_path: Annotated[
+        Optional[Path],
+        typer.Option("--out", "-o", help="Optional output file path to write the full batch JSON report."),
+    ] = None,
+    base_url: Annotated[
+        Optional[str],
+        typer.Option("--base-url", help="Override inference server endpoint URL."),
+    ] = None,
+    backend_type: Annotated[
+        Optional[str],
+        typer.Option("--backend", help="Override serving backend: llama_server | openai_compat | hf_space."),
+    ] = None,
+    mask_numbers: Annotated[
+        bool,
+        typer.Option("--mask-numbers/--no-mask-numbers", help="Mask numbers and units alongside LaTeX math/citations."),
+    ] = True,
+    context_path: Annotated[
+        Optional[Path],
+        typer.Option("--context", help="Optional paper_context.json from `stylus scan-paper --export-context`."),
+    ] = None,
+    rules_path: Annotated[
+        Optional[Path],
+        typer.Option("--rules", help="Optional .asr-rules.yaml project rulebook."),
+    ] = None,
+    config_path: Annotated[
+        Optional[Path],
+        typer.Option("--config", "-c", help="Path to styles.yaml config."),
+    ] = None,
+    as_json: Annotated[
+        bool,
+        typer.Option("--json/--no-json", help="Emit JSON report (default) or concise human-readable summary."),
+    ] = True,
+) -> None:
+    """Bounded-concurrency batch drafting for multi-paragraph sections / SM on 8 GB GPUs with adaptive waves and dynamic `n_predict`."""
+    if n is not None and n < 1:
+        typer.echo(f"Error: --n must be >= 1, got {n}.", err=True)
+        raise typer.Exit(code=2)
+    if concurrency is not None and concurrency < 1:
+        typer.echo(f"Error: --concurrency must be >= 1, got {concurrency}.", err=True)
+        raise typer.Exit(code=2)
+    if wave_size < 1:
+        typer.echo(f"Error: --wave-size must be >= 1, got {wave_size}.", err=True)
+        raise typer.Exit(code=2)
+
+    cfg = _load_cfg(config_path)
+    _resolve_style(cfg, style)
+    loaded_rules, loaded_ctx = _load_optional_rules_and_context(
+        rules_path,
+        context_path,
+        auto_discover_from=input_file,
+    )
+    if base_url:
+        cfg.serving.base_url = base_url
+    if backend_type:
+        if backend_type not in {"llama_server", "openai_compat", "hf_space"}:
+            typer.echo(
+                f"Error: invalid --backend '{backend_type}'. "
+                "Expected 'llama_server', 'openai_compat', or 'hf_space'.",
+                err=True,
+            )
+            raise typer.Exit(code=2)
+        cfg.serving.backend = backend_type  # type: ignore[assignment]
+
+    items = _parse_batch_items_file(input_file, cfg)
+    eff_forbidden = _merge_forbidden_terms(None, loaded_rules, loaded_ctx)
+
+    try:
+        result = asyncio.run(
+            draft_batch(
+                items,
+                style,
+                cfg,
+                n=n,
+                base_seed=seed,
+                concurrency=concurrency,
+                adaptive_waves=adaptive_waves,
+                wave_size=wave_size,
+                auto_redraft=auto_redraft,
+                mask_numbers=mask_numbers,
+                forbidden_terms=eff_forbidden,
+            )
+        )
+    except httpx.ConnectError:
+        typer.echo(
+            f"Error: could not connect to inference server at {cfg.serving.base_url}.\n"
+            "Start llama-server first (run `stylus serve-cmd` or legacy `asr serve-cmd` to print the launch command) "
+            "or pass `--base-url http://<host>:<port>`.",
+            err=True,
+        )
+        raise typer.Exit(code=1)
+    except httpx.TimeoutException:
+        typer.echo(
+            f"Error: inference server at {cfg.serving.base_url} timed out after "
+            f"{cfg.serving.timeout_seconds:g}s.",
+            err=True,
+        )
+        raise typer.Exit(code=1)
+    except httpx.HTTPStatusError as exc:
+        detail = exc.response.text.strip()[:240]
+        typer.echo(
+            f"Error: inference server at {cfg.serving.base_url} returned HTTP "
+            f"{exc.response.status_code}" + (f": {detail}" if detail else "."),
+            err=True,
+        )
+        raise typer.Exit(code=1)
+    except KeyError as exc:
+        msg = exc.args[0] if exc.args else str(exc)
+        typer.echo(f"Error: {msg}", err=True)
+        raise typer.Exit(code=1)
+    except (RuntimeError, ValueError) as exc:
+        typer.echo(f"Error: {exc}", err=True)
+        raise typer.Exit(code=1)
+
+    payload_text = json.dumps(result.to_dict(), indent=2, ensure_ascii=False)
+    if out_path is not None:
+        try:
+            out_path.parent.mkdir(parents=True, exist_ok=True)
+            out_path.write_text(payload_text + "\n", encoding="utf-8")
+        except OSError as exc:
+            typer.echo(f"Error: failed to write batch output ({out_path}): {exc}", err=True)
+            raise typer.Exit(code=1)
+
+    if as_json:
+        typer.echo(payload_text)
+    else:
+        typer.echo(_format_batch_draft_human(result, out_path=out_path))
+
+    if result.total_items > 0 and result.failed_items == result.total_items:
+        raise typer.Exit(code=1)
 
 
 @app.command("audit", rich_help_panel=PANEL_DRAFT)
@@ -947,7 +1679,7 @@ def audit_cmd(
     ] = True,
     strict_alerts: Annotated[
         bool,
-        typer.Option("--strict-alerts", help="Also exit with code 2 if any high-severity drift alerts exist."),
+        typer.Option("--strict-alerts", help="Also fail hard_passed and exit with code 2 if any high-severity drift alerts exist."),
     ] = False,
     config_path: Annotated[
         Optional[Path],
@@ -958,7 +1690,7 @@ def audit_cmd(
         typer.Option("--json/--no-json", help="Emit JSON report (default) or compact human-readable summary."),
     ] = True,
 ) -> None:
-    """Run deterministic cross-step audit (Original <-> Candidate) with entity conservation, locked terms, drift alerts, mentor lint, and claim checklist."""
+    """Run deterministic cross-step audit (Original <-> Candidate) with entity conservation, locked terms, 12 drift alert classes, fidelity_passed, mentor lint, and claim checklist."""
     cfg = _load_cfg(config_path)
     profile = _resolve_style(cfg, style)
     orig_text = _read_text(original)
@@ -982,18 +1714,25 @@ def audit_cmd(
         rules=loaded_rules,
         context=loaded_ctx,
         locked_terms=locked_terms,
+        strict_alerts=strict_alerts,
     )
     has_high_alert = any(a.severity == "high" for a in report.drift_alerts)
+    non_strict_hard_errors = [
+        err for err in report.hard_errors if not err.startswith("high_drift_alert:")
+    ]
     if as_json:
         typer.echo(json.dumps(report.to_dict(), indent=2, ensure_ascii=False))
     else:
-        if not report.hard_passed:
+        if non_strict_hard_errors or (not report.hard_passed and not (strict_alerts and has_high_alert)):
             verdict = "FAIL"
         elif strict_alerts and has_high_alert:
             verdict = "FAIL (strict-alerts)"
         else:
             verdict = "PASS"
-        typer.echo(f"audit verdict: {verdict} (word_ratio={report.word_ratio:.2f})")
+        typer.echo(
+            f"audit verdict: {verdict} (word_ratio={report.word_ratio:.2f} | "
+            f"fidelity_passed={report.fidelity_passed} | high_alert_count={report.high_alert_count})"
+        )
         if report.hard_errors:
             typer.echo("hard errors:")
             for err in report.hard_errors:
@@ -1002,6 +1741,16 @@ def audit_cmd(
             typer.echo(f"locked_terms: {', '.join(report.locked_terms)}")
         if report.missing_locked_terms:
             typer.echo(f"missing_locked_terms: {', '.join(report.missing_locked_terms)}")
+        if report.missing_premises:
+            typer.echo(
+                f"missing_premises ({len(report.missing_premises)}): "
+                f"{', '.join(report.missing_premises)}"
+            )
+        if not report.fidelity_passed:
+            typer.echo(
+                "next action: fidelity_passed is False — run `stylus redraft` with "
+                "`--missing-premise` (NEVER stuff dropped premises into manual `(...)` parentheses)."
+            )
         if report.drift_alerts:
             typer.echo(f"drift alerts ({len(report.drift_alerts)}):")
             for alert in report.drift_alerts:
@@ -1125,11 +1874,15 @@ def validate(
 def rewrite(
     style: Annotated[
         str,
-        typer.Option("--style", "-s", help="Target journal style profile: prl (Comet-3.7-L-12B) or prb_prx (Comet-3.6-B-12B)."),
+        typer.Option("--style", "-s", help="Target journal style profile: prl (Comet-4.0-L-12B) or prb_prx (Comet-4.0-B-12B)."),
     ] = "prl",
     input_file: Annotated[
         Optional[Path],
         typer.Option("--input", "-i", help="Input Paragraph Skeleton IR file (default: stdin)."),
+    ] = None,
+    original_file: Annotated[
+        Optional[Path],
+        typer.Option("--original", help="Optional original raw LaTeX draft file for candidate drift evaluation."),
     ] = None,
     n: Annotated[
         Optional[int],
@@ -1172,6 +1925,45 @@ def rewrite(
             help="Terminology preserved verbatim (repeatable; also supports inline [[...]] syntax).",
         ),
     ] = None,
+    must_preserve: Annotated[
+        Optional[list[str]],
+        typer.Option(
+            "--must-preserve",
+            help="Mandatory premise, math condition, or qualifier that must be preserved (repeatable).",
+        ),
+    ] = None,
+    forbidden_terms: Annotated[
+        Optional[list[str]],
+        typer.Option(
+            "--forbidden-term",
+            help="Deprecated or forbidden term that demotes candidates to Tier 2 (repeatable; auto-merged with rules/context).",
+        ),
+    ] = None,
+    max_words: Annotated[
+        Optional[int],
+        typer.Option("--max-words", help="Optional maximum prose word budget for candidates."),
+    ] = None,
+    adaptive_waves: Annotated[
+        bool,
+        typer.Option(
+            "--adaptive-waves/--no-adaptive-waves",
+            help="Sample wave_size=2 first and early-stop before wave 2 if a clean Tier-0 candidate lands.",
+        ),
+    ] = False,
+    auto_redraft: Annotated[
+        bool,
+        typer.Option(
+            "--auto-redraft/--no-auto-redraft",
+            help="Automatically run 1 guided premise-inlining redraft round if wave 1 produces 0 Tier-0 candidates (default: on).",
+        ),
+    ] = True,
+    auto_lock_premises: Annotated[
+        bool,
+        typer.Option(
+            "--auto-lock-premises/--no-auto-lock-premises",
+            help="Automatically lock mandatory high-precision qualifiers extracted from skeleton/original (default: on).",
+        ),
+    ] = True,
     top_k: Annotated[
         Optional[int],
         typer.Option(
@@ -1179,13 +1971,27 @@ def rewrite(
             help="Optional maximum number of ranked candidates to return.",
         ),
     ] = None,
+    prev_paragraph: Annotated[
+        Optional[str],
+        typer.Option(
+            "--prev-paragraph",
+            help="Optional preceding paragraph text (inert-masked trailing 1–2 sentences injected as ### PREV_END for Comet 4.0 continuity).",
+        ),
+    ] = None,
+    prev_file: Annotated[
+        Optional[Path],
+        typer.Option(
+            "--prev-file",
+            help="Optional file containing the preceding paragraph text (mutually exclusive with --prev-paragraph).",
+        ),
+    ] = None,
     context_path: Annotated[
         Optional[Path],
-        typer.Option("--context", help="Optional paper_context.json from `stylus scan-paper --export-context` (advisory lint only)."),
+        typer.Option("--context", help="Optional paper_context.json from `stylus scan-paper --export-context`."),
     ] = None,
     rules_path: Annotated[
         Optional[Path],
-        typer.Option("--rules", help="Optional .asr-rules.yaml project rulebook (advisory lint only)."),
+        typer.Option("--rules", help="Optional .asr-rules.yaml project rulebook."),
     ] = None,
     config_path: Annotated[
         Optional[Path],
@@ -1212,6 +2018,15 @@ def rewrite(
         mix=mix,
         locked_terms=locked_terms,
         top_k=top_k,
+        original_file=original_file,
+        must_preserve=must_preserve,
+        forbidden_terms=forbidden_terms,
+        max_words=max_words,
+        adaptive_waves=adaptive_waves,
+        auto_redraft=auto_redraft,
+        auto_lock_premises=auto_lock_premises,
+        prev_paragraph=prev_paragraph,
+        prev_file=prev_file,
         as_json=as_json,
     )
 
@@ -1232,7 +2047,7 @@ def styles(
         typer.Option("--json", help="Emit structured JSON instead of a summary table."),
     ] = False,
 ) -> None:
-    """List configured journal style profiles and Comet LoRA adapter metadata (`Comet-3.7-L-12B`, `Comet-3.6-B-12B`)."""
+    """List configured journal style profiles and Comet LoRA adapter metadata (`Comet-4.0-L-12B`, `Comet-4.0-B-12B`)."""
     cfg = _load_cfg(config_path)
     if as_json:
         payload = {
@@ -1427,7 +2242,7 @@ def serve_cmd(
         typer.Option("--model", "-m", help="Optional google/gemma-4-12B Base GGUF path override."),
     ] = None,
 ) -> None:
-    """Print the recommended `llama-server` multi-LoRA launch command for Comet-3.7-L-12B and Comet-3.6-B-12B."""
+    """Print the recommended `llama-server` multi-LoRA launch command for Comet-4.0-L-12B and Comet-4.0-B-12B."""
     if preset is not None and preset not in SERVE_PRESETS:
         valid = ", ".join(SERVE_PRESETS.keys())
         typer.echo(f"Error: invalid --preset '{preset}'. Expected one of: {valid}.", err=True)
@@ -1579,7 +2394,7 @@ def download_models_cmd(
         bool,
         typer.Option(
             "--loras/--no-loras",
-            help="Download and SHA-256-verify Comet-3.7-L-12B (PRL) and Comet-3.6-B-12B (PRB/PRX) LoRAs.",
+            help="Download and SHA-256-verify Comet-4.0-L-12B (PRL) and Comet-4.0-B-12B (PRB/PRX) LoRAs.",
         ),
     ] = True,
     include_base: Annotated[
@@ -1605,7 +2420,7 @@ def download_models_cmd(
         ),
     ] = False,
 ) -> None:
-    """Download & SHA-256-verify Comet-3.7-L-12B / Comet-3.6-B-12B LoRAs and `google/gemma-4-12B` Base GGUF (pure Python)."""
+    """Download & SHA-256-verify Comet-4.0-L-12B / Comet-4.0-B-12B LoRAs and `google/gemma-4-12B` Base GGUF (pure Python)."""
     valid_q_upper = {q.upper() for q in VALID_QUANTS}
     if quant.strip().upper() not in valid_q_upper:
         valid = ", ".join(VALID_QUANTS)
@@ -1847,9 +2662,9 @@ def setup_cmd(
 colab_app = typer.Typer(
     name="colab-serve",
     help=(
-        "On-demand Google Colab GPU serving via `google-colab-cli` for Comet-3.7-L-12B (PRL) and "
-        "Comet-3.6-B-12B (PRB/PRX) — zero local GPU or local weights required (downloads Stylus "
-        "v4.1.2 GitHub Release GGUFs directly on Colab by default)."
+        "On-demand Google Colab GPU serving via `google-colab-cli` for Comet-4.0-L-12B (PRL) and "
+        "Comet-4.0-B-12B (PRB/PRX) — zero local GPU or local weights required (downloads Stylus "
+        "v5.0.0 GitHub Release GGUFs directly on Colab by default)."
     ),
     no_args_is_help=True,
 )
@@ -1866,15 +2681,15 @@ def colab_serve_start_cmd(
     remote_port: Annotated[int, typer.Option("--remote-port", help="Remote port on Colab (18080 avoids Colab proxy on 8080).")] = DEFAULT_REMOTE_PORT,
     ctx_size: Annotated[int, typer.Option("--ctx-size", help="Total context size across parallel slots.")] = 4096,
     parallel: Annotated[int, typer.Option("--parallel", help="Concurrent Best-of-N slots.")] = 4,
-    prl_lora: Annotated[Optional[Path], typer.Option("--prl-lora", help="Custom local PRL LoRA GGUF to upload (omit to download official Comet-3.7-L-12B Release GGUF directly on Colab).")] = None,
-    prb_lora: Annotated[Optional[Path], typer.Option("--prb-lora", help="Custom local PRB/PRX LoRA GGUF to upload (omit to download official Comet-3.6-B-12B Release GGUF directly on Colab).")] = None,
-    prl_url: Annotated[Optional[str], typer.Option("--prl-url", help="Direct URL to fetch PRL LoRA on Colab (defaults to Stylus v4.1.2 GitHub Release unless --prl-lora is passed).")] = None,
-    prb_url: Annotated[Optional[str], typer.Option("--prb-url", help="Direct URL to fetch PRB/PRX LoRA on Colab (defaults to Stylus v4.1.2 GitHub Release unless --prb-lora is passed).")] = None,
+    prl_lora: Annotated[Optional[Path], typer.Option("--prl-lora", help="Custom local PRL LoRA GGUF to upload (omit to download official Comet-4.0-L-12B Release GGUF directly on Colab).")] = None,
+    prb_lora: Annotated[Optional[Path], typer.Option("--prb-lora", help="Custom local PRB/PRX LoRA GGUF to upload (omit to download official Comet-4.0-B-12B Release GGUF directly on Colab).")] = None,
+    prl_url: Annotated[Optional[str], typer.Option("--prl-url", help="Direct URL to fetch PRL LoRA on Colab (defaults to Stylus v5.0.0 GitHub Release unless --prl-lora is passed).")] = None,
+    prb_url: Annotated[Optional[str], typer.Option("--prb-url", help="Direct URL to fetch PRB/PRX LoRA on Colab (defaults to Stylus v5.0.0 GitHub Release unless --prb-lora is passed).")] = None,
     shell: Annotated[str, typer.Option("--shell", help="Shell syntax for tunnel command: auto | posix | powershell.")] = "auto",
     config_path: Annotated[Optional[Path], typer.Option("--config", "-c", help="Path to styles.yaml config.")] = None,
     as_json: Annotated[bool, typer.Option("--json/--no-json", help="Emit JSON report (default) or concise human-readable summary.")] = True,
 ) -> None:
-    """Start or reuse a Colab GPU runtime and boot multi-LoRA `llama-server` (Comet-3.7-L-12B + Comet-3.6-B-12B; downloads v4.1.2 Release GGUFs directly on Colab by default)."""
+    """Start or reuse a Colab GPU runtime and boot multi-LoRA `llama-server` (Comet-4.0-L-12B + Comet-4.0-B-12B; downloads v5.0.0 Release GGUFs directly on Colab by default)."""
     cfg = _load_cfg(config_path)
     try:
         res = start_colab_server(

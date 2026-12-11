@@ -2,7 +2,7 @@
 
 Allows users with a Google AI Pro / Ultra (Gemini) or Colab subscription to run
 Stylus's `google/gemma-4-12B` Base + hot-swapped Comet multi-LoRA `llama-server`
-(`Comet-3.7-L-12B` for PRL and `Comet-3.6-B-12B` for PRB/PRX) on an on-demand
+(`Comet-4.0-L-12B` for PRL and `Comet-4.0-B-12B` for PRB/PRX) on an on-demand
 Colab T4 (~1.3 CU/hr) or L4 (~2.7 CU/hr) GPU with ZERO local GPU or local weights
 required, bridged privately to `http://127.0.0.1:8080` via OpenSSH `ProxyCommand`
 (`colab ssh --proxy-mode`) or the automatic pure-stdlib `exec_bridge` HTTP forwarder.
@@ -15,8 +15,8 @@ Key live-verified Colab engineering guarantees baked in:
   `colab` / `ssh` / `scp` subprocesses and detects OAuth prompt cues cleanly.
 - Downloads official prebuilt `llama.cpp` Ubuntu CUDA binaries (~7s boot vs ~8 min CMake compile)
   with `/usr/lib64-nvidia` on `LD_LIBRARY_PATH` (falls back to CMake only if release fetch fails).
-- Defaults to the Stylus v4.1.2 GitHub Release GGUF URLs for `Comet-3.7-L-12B` and
-  `Comet-3.6-B-12B` (fast ~2s Colab datacenter fetch) even when local LoRA files exist,
+- Defaults to the Stylus v5.0.0 GitHub Release GGUF URLs for `Comet-4.0-L-12B` and
+  `Comet-4.0-B-12B` (fast ~2s Colab datacenter fetch) even when local LoRA files exist,
   uploading local LoRAs only when explicitly passed via `--prl-lora` / `--prb-lora`.
 - Auto-detects GPU compute capability: uses `--flash-attn off` (with fp16 KV cache) on SM < 8
   GPUs such as Turing T4 (SM 7.5) to avoid slow non-MMA Flash-Attention fallback on Gemma 4,
@@ -58,10 +58,10 @@ DEFAULT_REMOTE_PORT = 18080
 DEFAULT_LOCAL_PORT = 8080
 DEFAULT_BASE_GGUF_REPO = "Xylolabs/gemma-4-12B-GGUF"
 DEFAULT_PRL_LORA_URL = (
-    "https://github.com/Misaka16384/stylus/releases/download/v4.1.2/comet-3.7-L-12B-f16.gguf"
+    "https://github.com/Misaka16384/stylus/releases/download/v5.0.0/comet-4.0-L-12B-f16.gguf"
 )
 DEFAULT_PRB_LORA_URL = (
-    "https://github.com/Misaka16384/stylus/releases/download/v4.1.2/comet-3.6-B-12B-f16.gguf"
+    "https://github.com/Misaka16384/stylus/releases/download/v5.0.0/comet-4.0-B-12B-f16.gguf"
 )
 QUANT_GGUF_FILES: dict[str, str] = {
     "Q4_K_M": "gemma-4-12B-Q4_K_M.gguf",
@@ -959,7 +959,7 @@ def start_colab_server(
     if gpu_up not in VALID_COLAB_GPUS:
         raise ValueError(f"Unsupported Colab GPU '{gpu}'. Expected one of: {', '.join(VALID_COLAB_GPUS)}.")
 
-    # Default to fast Colab datacenter download of official v4.1.2 Release LoRAs even when
+    # Default to fast Colab datacenter download of official v5.0.0 Release LoRAs even when
     # local models/loras/*.gguf exist; only upload a local LoRA if explicitly passed by the user.
     upload_prl: Path | None = None
     if prl_url:

@@ -77,6 +77,64 @@ STRONG_CERTAINTY_WORDS: tuple[re.Pattern[str], ...] = (
     re.compile(r"\bnecessarily\b", re.IGNORECASE),
 )
 
+# Clause-local negation detection for certainty/escalation verbs (eliminates negated-certainty FPs)
+_CLAUSE_CONTRAST_RESET_RE = re.compile(
+    r"(?:,\s*|(?:---|--|—|–)\s*)\b(?:and|but|yet|whereas|while)\b",
+    re.IGNORECASE,
+)
+_NOT_ONLY_LOCAL_RE = re.compile(r"\bnot\s+only\b", re.IGNORECASE)
+_CLAUSE_NEG_MARKER_RE = re.compile(
+    r"\b(?:"
+    r"(?:does|do|did|will|would|can|could|may|might|must|should|is|are|was|were)\s+not|"
+    r"cannot|can\s+not|"
+    r"doesn't|don't|didn't|won't|wouldn't|can't|couldn't|isn't|aren't|wasn't|weren't|"
+    r"not|never|without|"
+    r"fail(?:s|ed|ing)?\s+to|"
+    r"(?:fall(?:s|ing)?|fell)\s+short\s+of|"
+    r"neither|nor|hardly|scarcely|"
+    r"rather\s+than|instead\s+of"
+    r")\b|(?<!-)\bno(?!-)\b",
+    re.IGNORECASE,
+)
+
+
+def is_negated_in_clause(text: str, pos: int) -> bool:
+    """Return True if a match at offset `pos` is governed by a clause-local negation.
+
+    Inspects the clause-local prefix before `pos` (stopping at `.!?;` or `\\n`, resetting
+    across explicit `, but` / `---but` / `, and` clause contrasts while keeping `does not`
+    inside `"suggests---but does not prove---that"`, neutralizing additive `"not only"`,
+    and scanning up to the last 6 word tokens for negation markers).
+    """
+    if pos <= 0:
+        return False
+    pos = min(pos, len(text))
+
+    # Immediate `non-` prefix right before the matched token (e.g. `non-exact`, `non-rigorous`)
+    if text[:pos].lower().endswith("non-"):
+        return True
+
+    clause_start = 0
+    for boundary in (".", "!", "?", ";", "\n"):
+        idx = text.rfind(boundary, 0, pos)
+        if idx != -1 and idx + 1 > clause_start:
+            clause_start = idx + 1
+    local = text[clause_start:pos]
+
+    last_reset = None
+    for m in _CLAUSE_CONTRAST_RESET_RE.finditer(local):
+        last_reset = m
+    if last_reset is not None:
+        local = local[last_reset.end() :]
+
+    local = _NOT_ONLY_LOCAL_RE.sub(" ", local)
+    words = re.findall(r"[A-Za-z0-9]+(?:[-'][A-Za-z0-9]+)*", local)
+    if not words:
+        return False
+    window = " ".join(words[-6:])
+    return bool(_CLAUSE_NEG_MARKER_RE.search(window))
+
+
 # Qualifying/hedging markers whose loss may signal dropped physical assumptions
 CONDITION_MARKERS: tuple[re.Pattern[str], ...] = (
     re.compile(r"\b(?:assuming|provided\s+that|provided|under\s+the\s+assumption|subject\s+to)\b", re.IGNORECASE),
@@ -280,17 +338,29 @@ def validate_candidate(
     if ai_isms:
         warnings.append(f"residual_ai_isms:{','.join(ai_isms)}")
 
-    # Check lexical certainty inflation (and catch `prove`/`rigorously` when skeleton has tentative rigor & no proof tag)
+    # Check lexical certainty inflation (and catch unnegated `prove`/`rigorously` when skeleton has tentative rigor & no proof tag)
     certainty_flags: list[str] = []
     src_content = IR_TAG_RE.sub(" ", src)
     has_proof_tag = bool(SKELETON_PROOF_TAG_RE.search(src))
     has_tentative_tag = bool(SKELETON_TENTATIVE_TAG_RE.search(src))
     for pat in STRONG_CERTAINTY_WORDS:
-        m = pat.search(cand)
-        if m and not pat.search(src_content):
-            certainty_flags.append(m.group(0).lower())
-        elif m and has_tentative_tag and not has_proof_tag and m.group(0).lower().startswith(("prov", "rigor")):
-            certainty_flags.append(m.group(0).lower())
+        cand_hits = [
+            m.group(0).lower()
+            for m in pat.finditer(cand)
+            if not is_negated_in_clause(cand, m.start())
+        ]
+        if not cand_hits:
+            continue
+        src_has_unnegated = any(
+            not is_negated_in_clause(src_content, m.start())
+            for m in pat.finditer(src_content)
+        )
+        if not src_has_unnegated:
+            certainty_flags.extend(cand_hits)
+        elif has_tentative_tag and not has_proof_tag:
+            for word in cand_hits:
+                if word.startswith(("prov", "rigor")):
+                    certainty_flags.append(word)
     if certainty_flags:
         warnings.append(f"certainty_inflation_check:{','.join(sorted(set(certainty_flags)))}")
 
@@ -410,9 +480,19 @@ def validate_skeleton(
 
     certainty_flags: list[str] = []
     for pat in STRONG_CERTAINTY_WORDS:
-        m_s = pat.search(s_content)
-        if m_s and not pat.search(h):
-            certainty_flags.append(m_s.group(0).lower())
+        skel_hits = [
+            m.group(0).lower()
+            for m in pat.finditer(s_content)
+            if not is_negated_in_clause(s_content, m.start())
+        ]
+        if not skel_hits:
+            continue
+        human_has_unnegated = any(
+            not is_negated_in_clause(h, m.start())
+            for m in pat.finditer(h)
+        )
+        if not human_has_unnegated:
+            certainty_flags.extend(skel_hits)
     if certainty_flags:
         warnings.append(f"certainty_inflation_check:{','.join(sorted(set(certainty_flags)))}")
 

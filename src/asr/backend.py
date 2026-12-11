@@ -11,6 +11,7 @@ Late-2026 best practice:
 from __future__ import annotations
 
 import asyncio
+import inspect
 import os
 import platform
 import re
@@ -22,7 +23,9 @@ from urllib.parse import urlparse
 import httpx
 
 from asr.config import AppConfig, ServingConfig, StyleProfile
+from asr.masker import extract_placeholders
 from asr.prompting import STOP_SEQUENCES, strip_completion_markers
+from asr.validator import prose_word_count
 
 if TYPE_CHECKING:
     from asr.user_config import UserConfig
@@ -45,7 +48,66 @@ class InferenceBackend(Protocol):
         *,
         n: int | None = None,
         base_seed: int = 42,
+        max_tokens_override: int | None = None,
     ) -> list[RawCandidate]: ...
+
+
+def compute_dynamic_max_tokens(masked_skeleton: str, style_max_tokens: int) -> int:
+    """Compute a safe dynamic `n_predict` ceiling from masked skeleton word & placeholder counts.
+
+    Prevents short paragraphs (e.g. SM bridges or brief derivations) from reserving a full
+    640-768 token decode slot while keeping generous headroom so prose never truncates.
+    """
+    words = prose_word_count(masked_skeleton)
+    placeholders = len(extract_placeholders(masked_skeleton))
+    est_tokens = words * 1.3 + placeholders * 4.5
+    dynamic_cap = max(192, int(est_tokens * 2.1 + 64))
+    return min(style_max_tokens, dynamic_cap)
+
+
+def _supports_kwarg(fn: object, kwarg: str) -> bool:
+    """Return True if callable `fn` accepts keyword argument `kwarg` (explicitly or via **kwargs)."""
+    try:
+        sig = inspect.signature(fn)  # type: ignore[arg-type]
+    except (TypeError, ValueError):
+        return False
+    for param in sig.parameters.values():
+        if param.kind == inspect.Parameter.VAR_KEYWORD:
+            return True
+        if param.name == kwarg and param.kind in (
+            inspect.Parameter.POSITIONAL_OR_KEYWORD,
+            inspect.Parameter.KEYWORD_ONLY,
+        ):
+            return True
+    return False
+
+
+async def call_generate_candidates(
+    backend: InferenceBackend,
+    prompt: str,
+    style: StyleProfile,
+    *,
+    n: int | None = None,
+    base_seed: int = 42,
+    max_tokens_override: int | None = None,
+) -> list[RawCandidate]:
+    """Invoke `backend.generate_candidates`, passing `max_tokens_override` only if accepted."""
+    if max_tokens_override is not None and _supports_kwarg(
+        backend.generate_candidates, "max_tokens_override"
+    ):
+        return await backend.generate_candidates(
+            prompt,
+            style,
+            n=n,
+            base_seed=base_seed,
+            max_tokens_override=max_tokens_override,
+        )
+    return await backend.generate_candidates(
+        prompt,
+        style,
+        n=n,
+        base_seed=base_seed,
+    )
 
 
 class LlamaServerBackend:
@@ -75,11 +137,15 @@ class LlamaServerBackend:
         seed: int,
         *,
         adapter_label: str | None = None,
+        max_tokens_override: int | None = None,
     ) -> RawCandidate:
         s = style.sampling
+        effective_max_tokens = (
+            max_tokens_override if max_tokens_override is not None else s.max_tokens
+        )
         payload = {
             "prompt": prompt,
-            "n_predict": s.max_tokens,
+            "n_predict": effective_max_tokens,
             "temperature": s.temperature,
             "top_p": s.top_p,
             "min_p": s.min_p,
@@ -109,11 +175,19 @@ class LlamaServerBackend:
         *,
         n: int | None = None,
         base_seed: int = 42,
+        max_tokens_override: int | None = None,
     ) -> list[RawCandidate]:
         count = n if n is not None else style.sampling.n
         async with self._make_client(timeout=self.serving.timeout_seconds) as client:
             tasks = [
-                self._sample_one(client, prompt, style, idx, base_seed + idx)
+                self._sample_one(
+                    client,
+                    prompt,
+                    style,
+                    idx,
+                    base_seed + idx,
+                    max_tokens_override=max_tokens_override,
+                )
                 for idx in range(count)
             ]
             return list(await asyncio.gather(*tasks))
@@ -134,10 +208,22 @@ class LlamaServerBackend:
 class OpenAICompatBackend:
     """OpenAI-compatible `/v1/completions` backend (vLLM, SGLang, or merged GGUF servers)."""
 
-    def __init__(self, serving: ServingConfig, *, api_key: str | None = None) -> None:
+    def __init__(
+        self,
+        serving: ServingConfig,
+        *,
+        api_key: str | None = None,
+        transport: httpx.AsyncBaseTransport | None = None,
+    ) -> None:
         self.serving = serving
         self.base_url = serving.base_url.rstrip("/")
         self.api_key = api_key
+        self._transport = transport
+
+    def _make_client(self, *, timeout: float) -> httpx.AsyncClient:
+        if self._transport is not None:
+            return httpx.AsyncClient(timeout=timeout, transport=self._transport)
+        return httpx.AsyncClient(timeout=timeout)
 
     async def _sample_one(
         self,
@@ -146,13 +232,18 @@ class OpenAICompatBackend:
         style: StyleProfile,
         index: int,
         seed: int,
+        *,
+        max_tokens_override: int | None = None,
     ) -> RawCandidate:
         s = style.sampling
+        effective_max_tokens = (
+            max_tokens_override if max_tokens_override is not None else s.max_tokens
+        )
         headers = {"Authorization": f"Bearer {self.api_key}"} if self.api_key else {}
         payload = {
             "model": style.model_name or style.lora_path,
             "prompt": prompt,
-            "max_tokens": s.max_tokens,
+            "max_tokens": effective_max_tokens,
             "temperature": s.temperature,
             "top_p": s.top_p,
             "seed": seed,
@@ -177,11 +268,19 @@ class OpenAICompatBackend:
         *,
         n: int | None = None,
         base_seed: int = 42,
+        max_tokens_override: int | None = None,
     ) -> list[RawCandidate]:
         count = n if n is not None else style.sampling.n
-        async with httpx.AsyncClient(timeout=self.serving.timeout_seconds) as client:
+        async with self._make_client(timeout=self.serving.timeout_seconds) as client:
             tasks = [
-                self._sample_one(client, prompt, style, idx, base_seed + idx)
+                self._sample_one(
+                    client,
+                    prompt,
+                    style,
+                    idx,
+                    base_seed + idx,
+                    max_tokens_override=max_tokens_override,
+                )
                 for idx in range(count)
             ]
             return list(await asyncio.gather(*tasks))
@@ -192,6 +291,8 @@ class MockBackend:
 
     def __init__(self, outputs: list[str]) -> None:
         self._outputs = outputs
+        self.last_max_tokens_override: int | None = None
+        self.calls: list[dict[str, object]] = []
 
     async def generate_candidates(
         self,
@@ -200,8 +301,19 @@ class MockBackend:
         *,
         n: int | None = None,
         base_seed: int = 42,
+        max_tokens_override: int | None = None,
     ) -> list[RawCandidate]:
         count = n if n is not None else style.sampling.n
+        self.last_max_tokens_override = max_tokens_override
+        self.calls.append(
+            {
+                "prompt": prompt,
+                "style": style.display_name,
+                "n": count,
+                "base_seed": base_seed,
+                "max_tokens_override": max_tokens_override,
+            }
+        )
         res: list[RawCandidate] = []
         for idx in range(count):
             raw = self._outputs[idx % len(self._outputs)]
@@ -306,6 +418,7 @@ async def generate_mixed_candidates(
     mix_plan: list[tuple[str, int]],
     *,
     base_seed: int = 42,
+    max_tokens_override: int | None = None,
 ) -> list[RawCandidate]:
     """Generate Best-of-N candidates concurrently across multiple style adapters.
 
@@ -342,7 +455,14 @@ async def generate_mixed_candidates(
         offset += count
 
     tasks = [
-        backend.generate_candidates(prompt, profile, n=count, base_seed=slice_seed)
+        call_generate_candidates(
+            backend,
+            prompt,
+            profile,
+            n=count,
+            base_seed=slice_seed,
+            max_tokens_override=max_tokens_override,
+        )
         for _style_name, prompt, profile, count, slice_seed in plan_entries
     ]
     groups = await asyncio.gather(*tasks)

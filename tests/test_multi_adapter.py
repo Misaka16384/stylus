@@ -470,7 +470,7 @@ def test_build_llama_server_command_handles_lora_adapters_cleanly() -> None:
     ]
     cmd_inline = build_llama_server_command(cfg_inline)
     assert cmd_inline[cmd_inline.index("--lora") + 1] == (
-        "models/loras/comet-3.7-L-12B-f16.gguf,models/loras/comet-3.6-B-12B-f16.gguf"
+        "models/loras/comet-4.0-L-12B-f16.gguf,models/loras/comet-4.0-B-12B-f16.gguf"
     )
 
     # 4. Three physical adapters + a virtual blend -> ordered strictly by lora_id (0, 1, 2)
@@ -491,3 +491,117 @@ def test_build_llama_server_command_handles_lora_adapters_cleanly() -> None:
         "models/loras/asr-prb_prx.gguf,"
         "models/loras/asr-prb_prx-v3_7.gguf"
     )
+
+
+def test_compute_dynamic_max_tokens_scales_safely_with_skeleton_length() -> None:
+    from asr.backend import compute_dynamic_max_tokens
+
+    short_skel = "[ROLE] setup\n[POINTS]\n- Define <MATH_1> on chain <MATH_2>."
+    short_budget = compute_dynamic_max_tokens(short_skel, 768)
+    assert short_budget == 192
+
+    med_skel = (
+        "[ROLE] derivation\n[POINTS]\n"
+        + "- "
+        + " ".join(["excitation"] * 75)
+        + " <MATH_1> <MATH_2> <MATH_3> <MATH_4> <CITE_1> <REF_1>.\n"
+    )
+    med_budget = compute_dynamic_max_tokens(med_skel, 768)
+    assert 250 < med_budget < 500
+
+    long_skel = (
+        "[ROLE] result\n[POINTS]\n"
+        + "- "
+        + " ".join(["symmetry"] * 220)
+        + " "
+        + " ".join(f"<MATH_{i}>" for i in range(1, 21))
+    )
+    assert compute_dynamic_max_tokens(long_skel, 640) == 640
+    assert compute_dynamic_max_tokens(long_skel, 768) == 768
+    # Respects small style cap below floor
+    assert compute_dynamic_max_tokens(short_skel, 128) == 128
+
+
+async def test_max_tokens_override_across_backends_and_legacy_signature_safety() -> None:
+    from asr.backend import OpenAICompatBackend, call_generate_candidates
+
+    cfg = _make_config_with_blend()
+
+    # 1. LlamaServerBackend sends overridden n_predict
+    llama_payloads: list[dict] = []
+
+    def llama_handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content.decode("utf-8"))
+        llama_payloads.append(body)
+        return httpx.Response(200, json={"content": "Ok.<|end_paragraph|>"})
+
+    llama_backend = LlamaServerBackend(cfg.serving, transport=httpx.MockTransport(llama_handler))
+    await llama_backend.generate_candidates(
+        "p", cfg.styles["prb_prx"], n=2, base_seed=1, max_tokens_override=256
+    )
+    assert [p["n_predict"] for p in llama_payloads] == [256, 256]
+
+    # Mixed candidates also forward max_tokens_override
+    llama_payloads.clear()
+    await generate_mixed_candidates(
+        llama_backend,
+        "shared",
+        cfg,
+        [("prl", 1), ("prb_prx", 1)],
+        base_seed=10,
+        max_tokens_override=224,
+    )
+    assert [p["n_predict"] for p in llama_payloads] == [224, 224]
+
+    # 2. OpenAICompatBackend sends overridden max_tokens
+    oai_payloads: list[dict] = []
+
+    def oai_handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content.decode("utf-8"))
+        oai_payloads.append(body)
+        return httpx.Response(200, json={"choices": [{"text": "Ok.<|end_paragraph|>"}]})
+
+    oai_backend = OpenAICompatBackend(cfg.serving, transport=httpx.MockTransport(oai_handler))
+    await oai_backend.generate_candidates(
+        "p", cfg.styles["prl"], n=2, base_seed=5, max_tokens_override=300
+    )
+    assert [p["max_tokens"] for p in oai_payloads] == [300, 300]
+
+    # 3. MockBackend records max_tokens_override
+    mock_b = MockBackend(["Draft."])
+    await mock_b.generate_candidates("p", cfg.styles["prl"], n=1, max_tokens_override=240)
+    assert mock_b.last_max_tokens_override == 240
+
+    # 4. Legacy backend (without max_tokens_override param, e.g. HfSpaceBackend) never breaks
+    called_legacy: list[tuple[int | None, int]] = []
+
+    class _LegacyBackend:
+        async def generate_candidates(
+            self,
+            prompt: str,
+            style: StyleProfile,
+            *,
+            n: int | None = None,
+            base_seed: int = 42,
+        ) -> list[RawCandidate]:
+            called_legacy.append((n, base_seed))
+            return [RawCandidate(0, base_seed, "Legacy.", "Legacy.")]
+
+    legacy_b = _LegacyBackend()
+    out = await call_generate_candidates(
+        legacy_b, "p", cfg.styles["prl"], n=1, base_seed=9, max_tokens_override=256
+    )
+    assert len(out) == 1 and out[0].cleaned_text == "Legacy."
+    assert called_legacy == [(1, 9)]
+
+    mixed_legacy = await generate_mixed_candidates(
+        legacy_b,
+        "p",
+        cfg,
+        [("prl", 1)],
+        base_seed=11,
+        max_tokens_override=256,
+    )
+    assert len(mixed_legacy) == 1
+    assert called_legacy[-1] == (1, 11)
+

@@ -1,8 +1,8 @@
 {
   "$schema": "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json",
   "name": "stylus",
-  "version": "4.2.0",
-  "description": "Whole-manuscript LaTeX readability reviewer & Style-First PRL/PRB drafting engine for theoretical physics, powered by Comet-3.7-L-12B & Comet-3.6-B-12B.",
+  "version": "5.0.0",
+  "description": "Whole-manuscript LaTeX readability reviewer & Style-First PRL/PRB drafting engine for theoretical physics, powered by Comet-4.0-L-12B & Comet-4.0-B-12B.",
   "author": {
     "name": "Misaka16384",
     "url": "https://github.com/Misaka16384"
@@ -25,7 +25,7 @@
       "interface": {
         "displayName": "Stylus",
         "shortDescription": "LaTeX readability reviewer & PRL/PRB drafting engine for physics manuscripts.",
-        "longDescription": "Stylus combines deterministic LaTeX scanning, multimodal figure and PDF typesetting checks, lossless math and citation masking, and Style-First theoretical physics drafting powered by Comet-3.7-L-12B (PRL) and Comet-3.6-B-12B (PRB/PRX) with 100% semantic and LaTeX conservation.",
+        "longDescription": "Stylus combines deterministic LaTeX scanning, multimodal figure and PDF typesetting checks, lossless math and citation masking, and Style-First theoretical physics drafting powered by Comet-4.0-L-12B (PRL) and Comet-4.0-B-12B (PRB/PRX) with 100% semantic and LaTeX conservation.",
         "developerName": "Misaka16384",
         "category": "Productivity",
         "capabilities": [
