@@ -1,7 +1,7 @@
 """Stylus — Hugging Face Spaces (ZeroGPU + Gradio 5) App.
 
 Standalone deployment serving `google/gemma-4-12B` Base + Comet champion PEFT LoRA
-adapters (`Comet-3.7-L-12B` for `prl` and `Comet-3.6-B-12B` for `prb_prx`) with dynamic
+adapters (`Comet-4.0-L-12B` for `prl` and `Comet-4.0-B-12B` for `prb_prx`) with dynamic
 per-request adapter switching via `peft` (`load_adapter` + `set_adapter`).
 
 Privacy & Architecture:
@@ -593,7 +593,7 @@ def build_gradio_app():
         gr.Markdown(
             f"""# Stylus — Comet (*COndensed Matter Exposition Transformer*) on ZeroGPU
 
-Draft **Physical Review Letters (`Comet-3.7-L-12B` / `prl`)** and **Physical Review B / X (`Comet-3.6-B-12B` / `prb_prx`)** LaTeX paragraphs from a Paragraph Skeleton IR using **`{cfg["base_model"]}`** (Base) + hot-swapped PEFT LoRAs (`{loaded_note}`).
+Draft **Physical Review Letters (`Comet-4.0-L-12B` / `prl`)** and **Physical Review B / X (`Comet-4.0-B-12B` / `prb_prx`)** LaTeX paragraphs from a Paragraph Skeleton IR using **`{cfg["base_model"]}`** (Base) + hot-swapped PEFT LoRAs (`{loaded_note}`).
 
 > **Privacy Notice:** Do **NOT** paste confidential or unpublished raw LaTeX equations into a public Space!
 > When calling this Space from the local CLI (`stylus draft --backend hf_space --base-url https://<user>-<space>.hf.space`, legacy alias `asr`), local `stylus` runs deterministic masking **first** so this Space only ever sees opaque placeholders (`<MATH_1>`, `<CITE_1>`, `<NUM_1>`), never your equations or BibTeX keys.

@@ -1,7 +1,7 @@
 """Pure-Python cross-platform model downloader for Stylus (`stylus download-models`).
 
-Streams Comet-3.7-L-12B (PRL) and Comet-3.6-B-12B (PRB/PRX) LoRA GGUF adapters from
-GitHub Releases `v4.1.2` plus the matching `google/gemma-4-12B` Base GGUF (never `-it`!)
+Streams Comet-4.0-L-12B (PRL) and Comet-4.0-B-12B (PRB/PRX) LoRA GGUF adapters from
+GitHub Releases `v5.0.0` plus the matching `google/gemma-4-12B` Base GGUF (never `-it`!)
 from Hugging Face using `httpx.stream`, writing atomically to `<target>.part` and
 computing SHA-256 on the fly.
 """
@@ -26,11 +26,11 @@ from asr.colab import (
 )
 from asr.env import EnvReport, detect_environment
 
-PRL_LORA_FILENAME = "comet-3.7-L-12B-f16.gguf"
-PRL_LORA_SHA256 = "63e1210c06f9a0b5823402829e832d2f867f8fc3538831da96bf1baa5a41edfa"
+PRL_LORA_FILENAME = "comet-4.0-L-12B-f16.gguf"
+PRL_LORA_SHA256 = "12125d9a930bf879c747a21c647f5f4d078e3df468de5dd761030d9ac802233a"
 
-PRB_LORA_FILENAME = "comet-3.6-B-12B-f16.gguf"
-PRB_LORA_SHA256 = "eebea89aa842485e1545c19821960600bd6cfb6e582c742afb234d678daa43ea"
+PRB_LORA_FILENAME = "comet-4.0-B-12B-f16.gguf"
+PRB_LORA_SHA256 = "cd424e627ccb3633a1f5a6bcfbe2f5c1f0e223c6deca71b72f13a0dac18bc6d0"
 
 BASE_MODEL_FILENAME = "base.gguf"
 
@@ -200,10 +200,10 @@ def download_models(
     transport: httpx.BaseTransport | None = None,
     timeout: float = 600.0,
 ) -> ModelDownloadReport:
-    """Download and verify Stylus v4.1.2 Comet LoRAs and `google/gemma-4-12B` Base GGUF.
+    """Download and verify Stylus v5.0.0 Comet 4.0 LoRAs and `google/gemma-4-12B` Base GGUF.
 
-    - Saves LoRAs to `<models_dir>/loras/comet-3.7-L-12B-f16.gguf` and
-      `<models_dir>/loras/comet-3.6-B-12B-f16.gguf` and verifies their SHA-256 digests.
+    - Saves LoRAs to `<models_dir>/loras/comet-4.0-L-12B-f16.gguf` and
+      `<models_dir>/loras/comet-4.0-B-12B-f16.gguf` and verifies their SHA-256 digests.
     - Saves the selected Base GGUF quant directly to `<models_dir>/base.gguf` so
       `configs/styles.yaml` works identically across Windows, macOS, and Linux with
       zero symlinks and zero duplicate multi-GB copies.

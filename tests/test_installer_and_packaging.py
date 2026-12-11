@@ -70,8 +70,8 @@ def test_resolve_default_config_path_env_overrides_and_wheel_fallback(
     assert resolved == fake_packaged
     loaded = load_config()
     assert "prl" in loaded.styles and "prb_prx" in loaded.styles
-    assert loaded.styles["prl"].lora_path == "models/loras/comet-3.7-L-12B-f16.gguf"
-    assert loaded.styles["prb_prx"].lora_path == "models/loras/comet-3.6-B-12B-f16.gguf"
+    assert loaded.styles["prl"].lora_path == "models/loras/comet-4.0-L-12B-f16.gguf"
+    assert loaded.styles["prb_prx"].lora_path == "models/loras/comet-4.0-B-12B-f16.gguf"
 
 
 def test_resolve_packaged_skill_path_repo_and_wheel_fallback(

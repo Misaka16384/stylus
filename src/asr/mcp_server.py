@@ -3,7 +3,7 @@
 Zero duplicated business logic: delegates directly to `asr.env`, `asr.audit`,
 `asr.build_check`, `asr.physanchor`, `asr.pipeline`, `asr.masker`, `asr.validator`,
 `asr.mentor_lint`, `asr.scanner`, `asr.pdf_render`, and `asr.config`, powered by
-Comet-3.7-L-12B (PRL) and Comet-3.6-B-12B (PRB/PRX). Requires optional dependency
+Comet-4.0-L-12B (PRL) and Comet-4.0-B-12B (PRB/PRX). Requires optional dependency
 group `.[mcp]`.
 """
 
@@ -158,8 +158,8 @@ def build_mcp_server(config_path: Path | None = None):
     init_params = inspect.signature(_ServerCls.__init__).parameters
     if "instructions" in init_params:
         server_kwargs["instructions"] = (
-            "Stylus v4.3 MCP server (13 deterministic tools) powered by Comet-3.7-L-12B (PRL) and "
-            "Comet-3.6-B-12B (PRB/PRX). Run Phase 1 whole-manuscript review across Main+Appendix+SM "
+            "Stylus v5.0.0 MCP server (13 deterministic tools) powered by Comet-4.0-L-12B (PRL) and "
+            "Comet-4.0-B-12B (PRB/PRX). Run Phase 1 whole-manuscript review across Main+Appendix+SM "
             "(detect_environment, list_styles, scan_latex_paper, render_pdf_for_visual_review, "
             "check_latex_build) and Phase 1.5 physics causality/register cleanup before Phase 2 "
             "Fidelity-Tiered Style-First drafting (physanchor_to_skeleton, check_skeleton_draft, "
@@ -195,7 +195,7 @@ def build_mcp_server(config_path: Path | None = None):
 
     @mcp.tool()
     async def list_styles() -> str:
-        """List configured Stylus journal style profiles (`prl` / Comet-3.7-L-12B, `prb_prx` / Comet-3.6-B-12B) and LoRA metadata."""
+        """List configured Stylus journal style profiles (`prl` / Comet-4.0-L-12B, `prb_prx` / Comet-4.0-B-12B) and LoRA metadata."""
         return json.dumps(
             {
                 name: {
@@ -341,16 +341,20 @@ def build_mcp_server(config_path: Path | None = None):
         adaptive_waves: bool = False,
         auto_redraft: bool = True,
         auto_lock_premises: bool = True,
+        prev_paragraph: str | None = None,
     ) -> str:
-        """Draft one journal-style LaTeX paragraph with Comet-3.7-L-12B (PRL) or Comet-3.6-B-12B (PRB/PRX) from Paragraph Skeleton IR.
+        """Draft one journal-style LaTeX paragraph with Comet-4.0-L-12B (PRL) or Comet-4.0-B-12B (PRB/PRX) from Paragraph Skeleton IR.
 
         Returns structured JSON with fidelity-tiered (`fidelity_tier` 0/1/2), losslessly unmasked
         candidates ranked by `(fidelity_tier, style_penalty, ...)`, drift alerts, repairability
-        metadata, and epistemic warnings. Automatically forwards `banned_phrases` and
-        `approved_rephrases` keys from `context_path`/`rules_path` into `forbidden_terms`, locks
-        mandatory premises (`auto_lock_premises=True`), and triggers 1 guided premise-inlining
-        redraft (`auto_redraft=True`) if round 1 yields zero Tier-0 candidates. Pick strictly from
-        Tier-0 candidates and NEVER stuff dropped premises into manual `(...)` parentheses.
+        metadata, and epistemic warnings. Supports optional `prev_paragraph` (inert-masked trailing
+        1–2 sentences injected as `### PREV_END` for Comet 4.0 cross-paragraph continuity, guarded
+        against inert token leaks and verbatim 5-gram `prev_bleed`). Automatically forwards
+        `banned_phrases` and `approved_rephrases` keys from `context_path`/`rules_path` into
+        `forbidden_terms`, locks mandatory premises (`auto_lock_premises=True`), and triggers 1
+        guided premise-inlining redraft (`auto_redraft=True`) if round 1 yields zero Tier-0
+        candidates. Pick strictly from Tier-0 candidates and NEVER stuff dropped premises into
+        manual `(...)` parentheses.
         """
         _get_style(style)
         if top_k is not None and top_k < 1:
@@ -360,6 +364,7 @@ def build_mcp_server(config_path: Path | None = None):
         loaded_rules, loaded_ctx = _load_rules_ctx(rules_path, context_path)
         norm_skel = _normalize_text_input(skeleton)
         norm_orig = _normalize_text_input(original) if original is not None else None
+        norm_prev = _normalize_text_input(prev_paragraph) if prev_paragraph else None
         eff_forbidden = _merge_forbidden_terms(forbidden_terms, loaded_rules, loaded_ctx)
         try:
             resp = await draft_paragraph(
@@ -379,6 +384,7 @@ def build_mcp_server(config_path: Path | None = None):
                 max_words=max_words,
                 adaptive_waves=adaptive_waves,
                 auto_redraft=auto_redraft,
+                prev_paragraph=norm_prev,
             )
         except httpx.ConnectError:
             _fail(
@@ -427,8 +433,9 @@ def build_mcp_server(config_path: Path | None = None):
         top_k: int | None = None,
         context_path: str | None = None,
         rules_path: str | None = None,
+        prev_paragraph: str | None = None,
     ) -> str:
-        """Guided premise-preserving redraft (回炉重排) — re-flows a paragraph natively through Comet with missing premises inlined into `[POINTS]` instead of stuffing manual `(...)` parenthetical patches."""
+        """Guided premise-preserving redraft (回炉重排) — re-flows a paragraph natively through Comet 4.0 with missing premises inlined into `[POINTS]` (and optional `### PREV_END` continuity) instead of stuffing manual `(...)` parenthetical patches."""
         _get_style(style)
         if n < 1:
             _fail(f"n must be >= 1, got {n}.")
@@ -442,6 +449,7 @@ def build_mcp_server(config_path: Path | None = None):
         loaded_rules, loaded_ctx = _load_rules_ctx(rules_path, context_path)
         norm_skel = _normalize_text_input(skeleton)
         norm_orig = _normalize_text_input(original) if original is not None else None
+        norm_prev = _normalize_text_input(prev_paragraph) if prev_paragraph else None
         eff_forbidden = _merge_forbidden_terms(forbidden_terms, loaded_rules, loaded_ctx)
         try:
             resp = await redraft_paragraph(
@@ -457,6 +465,7 @@ def build_mcp_server(config_path: Path | None = None):
                 base_seed=seed,
                 mix=mix,
                 top_k=top_k,
+                prev_paragraph=norm_prev,
             )
         except httpx.ConnectError:
             _fail(
@@ -533,6 +542,9 @@ def build_mcp_server(config_path: Path | None = None):
             item_orig = raw.get("original")
             if item_orig is not None and not isinstance(item_orig, str):
                 _fail(f"items[{idx}].original must be a string if provided.")
+            item_prev = raw.get("prev_paragraph")
+            if item_prev is not None and not isinstance(item_prev, str):
+                _fail(f"items[{idx}].prev_paragraph must be a string if provided.")
             item_max_words = raw.get("max_words")
             if item_max_words is not None:
                 if isinstance(item_max_words, bool) or not isinstance(item_max_words, int) or item_max_words < 1:
@@ -556,6 +568,7 @@ def build_mcp_server(config_path: Path | None = None):
                     must_preserve=_opt_str_list("must_preserve"),
                     forbidden_terms=_opt_str_list("forbidden_terms"),
                     max_words=item_max_words,
+                    prev_paragraph=_normalize_text_input(item_prev) if item_prev else None,
                 )
             )
 
@@ -743,7 +756,7 @@ def build_mcp_server(config_path: Path | None = None):
 def main() -> None:
     parser = argparse.ArgumentParser(
         description=(
-            "Stylus MCP server (stdio, 13 tools) — powered by Comet-3.7-L-12B / Comet-3.6-B-12B"
+            "Stylus MCP server (stdio, 13 tools) — powered by Comet-4.0-L-12B / Comet-4.0-B-12B"
         )
     )
     parser.add_argument(
@@ -757,7 +770,7 @@ def main() -> None:
         "--version",
         "-V",
         action="version",
-        version=f"Stylus {__version__} (Comet-3.7-L-12B / Comet-3.6-B-12B)",
+        version=f"Stylus {__version__} (Comet-4.0-L-12B / Comet-4.0-B-12B)",
     )
     args, _ = parser.parse_known_args()
     server = build_mcp_server(config_path=args.config)

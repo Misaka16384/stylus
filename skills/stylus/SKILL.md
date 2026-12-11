@@ -1,19 +1,19 @@
 ---
 name: stylus
 description: >-
-  Stylus (v4.3) — Review, restructure, and draft theoretical physics LaTeX manuscripts
+  Stylus (v5.0.0) — Review, restructure, and draft theoretical physics LaTeX manuscripts
   (Main+Appendix+SM notation/jargon/shorthand review, Phase 1.5 physics causality & register
   gate, figure/PDF readability, compile-loop verification, and fidelity-tiered PRL/PRB/PRX
-  journal prose with guided redraft & batch drafting powered by Comet-3.7-L-12B & Comet-3.6-B-12B)
-  via Stylus CLI (`stylus` / `asr`) and 13-tool MCP server (`stylus-mcp` / `asr-mcp`).
+  journal prose with ### PREV_END continuity, guided redraft & batch drafting powered by
+  Comet-4.0-L-12B & Comet-4.0-B-12B) via Stylus CLI (`stylus` / `asr`) and 13-tool MCP server (`stylus-mcp` / `asr-mcp`).
 license: Apache-2.0
 compatibility: Requires Python >=3.11 and uv (or pip) for stylus CLI / stylus-mcp.
 ---
-# Stylus (v4.3) — Upstream Agent Protocol (Comet-3.7-L-12B & Comet-3.6-B-12B)
+# Stylus (v5.0.0) — Upstream Agent Protocol (Comet-4.0-L-12B & Comet-4.0-B-12B)
 
 You are the **Brain** (environment detection, Main+Appendix+SM Layer A/B/C macro review, multimodal PDF/figure review, **Phase 1.5 pre-draft physics causality & register gate**, lossless Skeleton IR with `[[...]]` locks, Fidelity-Tiered Style-First selection, guided premise-preserving redraft, claim-by-claim auditing, and compile-loop verification).
 The deterministic `stylus` CLI / `stylus-mcp` server (**13 tools**; legacy aliases `asr` / `asr-mcp` work identically) is the **Guardrail**.
-Local `llama-server` (or Colab CLI / HF Space) + **Comet** (`google/gemma-4-12B` **Base — never `-it`!** — + **`Comet-3.7-L-12B`** [`prl`, `lora_id: 0`] & **`Comet-3.6-B-12B`** [`prb_prx`, `lora_id: 1`]) is the **Brush**.
+Local `llama-server` (or Colab CLI / HF Space) + **Comet 4.0** (`google/gemma-4-12B` **Base — never `-it`!** — + **`Comet-4.0-L-12B`** [`prl`, `lora_id: 0`] & **`Comet-4.0-B-12B`** [`prb_prx`, `lora_id: 1`]) is the **Brush**.
 
 *Full flags, JSON fields, multi-adapter YAML, `.asr-rules.yaml`, and PhysAnchor recipes: [references/cli_mcp_reference.md](references/cli_mcp_reference.md).*
 
@@ -132,23 +132,23 @@ Draft **one paragraph at a time** (~100–250 words), or batch multi-paragraph s
 ### Step 2: Fidelity-Tiered Drafting (`stylus draft`), Batch SM (`stylus draft-batch`) & Guided Redraft (`stylus redraft`)
 
 - **Single paragraph (`auto_redraft=True`, `auto_lock_premises=True` by default):**
-  - **CLI:** `stylus draft -s <prl|prb_prx> -i skeleton.txt [--original draft.tex] [--must-preserve "..."] [--forbidden-term "..."] [--max-words N] [--adaptive-waves] [--auto-redraft/--no-auto-redraft] [--mix prb_prx:2,prl:2] [--locked-term "..."] [--context paper_context.json] [--rules .asr-rules.yaml]`
-  - **MCP:** `draft_latex_paragraph(skeleton, style="prl", n=4, seed=42, original=None, must_preserve=None, forbidden_terms=None, max_words=None, adaptive_waves=False, auto_redraft=True, auto_lock_premises=True, context_path=..., rules_path=..., selection_mode="style_first", mix=None, locked_terms=None, top_k=None)`
-  - Providing `context_path` or `rules_path` automatically populates `forbidden_terms` from `banned_phrases` and `approved_rephrases` keys.
+  - **CLI:** `stylus draft -s <prl|prb_prx> -i skeleton.txt [--original draft.tex] [--prev-paragraph "..." | --prev-file prev.tex] [--must-preserve "..."] [--forbidden-term "..."] [--max-words N] [--adaptive-waves] [--auto-redraft/--no-auto-redraft] [--mix prb_prx:2,prl:2] [--locked-term "..."] [--context paper_context.json] [--rules .asr-rules.yaml]`
+  - **MCP:** `draft_latex_paragraph(skeleton, style="prl", n=4, seed=42, original=None, prev_paragraph=None, must_preserve=None, forbidden_terms=None, max_words=None, adaptive_waves=False, auto_redraft=True, auto_lock_premises=True, context_path=..., rules_path=..., selection_mode="style_first", mix=None, locked_terms=None, top_k=None)`
+  - Providing `context_path` or `rules_path` automatically populates `forbidden_terms` from `banned_phrases` and `approved_rephrases` keys. Passing `prev_paragraph` / `--prev-file` activates Comet 4.0's native `### PREV_END` continuity (inert `<EXPR>`/`<CITE>`/`<REF>`/`<TERM>`/`<NUM>` tags prevent cross-paragraph entity pollution).
 - **Multi-paragraph sections / SM on 8 GB GPUs (`adaptive_waves=True` default):**
   - **CLI:** `stylus draft-batch --input items.json [--style prb_prx] [--n 4] [--concurrency 2] [--adaptive-waves] [--auto-redraft] [--out results.json] [--context ...] [--rules ...]`
   - **MCP:** `draft_latex_batch(items, style="prb_prx", n=4, seed=42, concurrency=None, adaptive_waves=True, wave_size=2, auto_redraft=True, context_path=None, rules_path=None)`
-  - Uses bounded concurrency (`min(parallel_slots, 2)`), dynamic `n_predict` token caps, 1-wave routing for short bridge paragraphs, and `2 -> 4` adaptive early-stop (~40–60% faster on 8 GB single GPUs).
+  - Uses bounded concurrency (`min(parallel_slots, 2)`), dynamic `n_predict` token caps, optional per-item `prev_paragraph`, 1-wave routing for short bridge paragraphs, and `2 -> 4` adaptive early-stop (~40–60% faster on 8 GB single GPUs).
 
 **Selection, Guided Redraft (回炉重排) & Repair Rules:**
 1. **Fidelity-Tiered Ranking `(fidelity_tier, style_penalty, ...)`:**
-   - **Tier 0 (`fidelity_tier == 0`):** zero missing placeholders/locked terms, `high_drift_count == 0`, zero forbidden terms, zero syntax issues. Pick the best authentic physics voice **strictly from Tier 0** and preserve its rhythm verbatim.
+   - **Tier 0 (`fidelity_tier == 0`):** zero missing placeholders/locked terms, `high_drift_count == 0`, zero forbidden terms, zero `prev_bleed_overlap` / `inert_prev_token_leak`, zero syntax issues. Pick the best authentic physics voice **strictly from Tier 0** and preserve its rhythm verbatim.
    - **Tier 1 (`fidelity_tier == 1`):** syntax-only repair (`dmath_as_ref`, `bare_ref_parens`), zero drift/drops → apply ≤3-word syntax repair only.
-   - **Tier 2 (`fidelity_tier == 2`, `needs_redraft: true`):** missing placeholder/premise/locked term, high drift, or forbidden term → **NEVER patch with `(...)`!**
+   - **Tier 2 (`fidelity_tier == 2`, `needs_redraft: true`):** missing placeholder/premise/locked term, high drift, forbidden term, or `prev_bleed_overlap` / `inert_prev_token_leak` → **NEVER patch with `(...)`!**
 2. **Guided Premise-Preserving Redraft (`stylus redraft` / `redraft_latex_paragraph`):**
    - Whenever `tier0_count == 0`, `needs_redraft: true`, or `audit` flags `fidelity_passed: false` / non-empty `missing_premises`:
-     - **CLI:** `stylus redraft -i skeleton.txt --missing-premise "$N \mid L$" --missing-premise "multiplicity-free" [--original draft.tex] [--forbidden-term "bulk gap"] [--locked-term "..."] [--max-words N] [-s prl] [-n 4] [--seed 1042]`
-     - **MCP:** `redraft_latex_paragraph(skeleton, missing_premises=[...], style="prl", original=..., forbidden_terms=[...], locked_terms=..., max_words=..., n=4, seed=1042, mix=None, top_k=None, context_path=..., rules_path=...)`
+     - **CLI:** `stylus redraft -i skeleton.txt --missing-premise "$N \mid L$" --missing-premise "multiplicity-free" [--original draft.tex] [--prev-file prev.tex] [--forbidden-term "bulk gap"] [--locked-term "..."] [--max-words N] [-s prl] [-n 4] [--seed 1042]`
+     - **MCP:** `redraft_latex_paragraph(skeleton, missing_premises=[...], style="prl", original=..., prev_paragraph=..., forbidden_terms=[...], locked_terms=..., max_words=..., n=4, seed=1042, mix=None, top_k=None, context_path=..., rules_path=...)`
    - Inlines `missing_premises` directly into `[POINTS]` (zero OOD tokens) and re-flows natively through Comet.
 3. **Minimal-Span Surgical Repair (STRICT LIMIT):** Punctuation, ref wrappers, or typos ONLY (**≤3 words, ZERO new `(...)` parentheticals**).
 

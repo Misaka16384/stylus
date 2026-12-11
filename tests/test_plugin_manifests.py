@@ -132,7 +132,7 @@ def test_all_manifest_json_files_exist_and_parse(rel_path: str) -> None:
 
 def test_all_manifest_versions_match_package_and_pyproject() -> None:
     expected_version = asr.__version__
-    assert expected_version == "4.2.0"
+    assert expected_version == "5.0.0"
 
     pyproject = tomllib.loads((REPO_ROOT / "pyproject.toml").read_text(encoding="utf-8"))
     assert pyproject["project"]["version"] == expected_version
@@ -175,8 +175,8 @@ def test_antigravity_plugin_manifest_strict_schema() -> None:
     assert 120 <= len(description) <= 160, (
         f"Antigravity description should be 120-160 chars, got {len(description)}"
     )
-    assert "Comet-3.7-L-12B" in description
-    assert "Comet-3.6-B-12B" in description
+    assert "Comet-4.0-L-12B" in description
+    assert "Comet-4.0-B-12B" in description
 
     assert data["logo"] == "assets/logo.svg"
     _assert_safe_repo_asset(data["logo"])

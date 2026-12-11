@@ -176,7 +176,7 @@ def test_detect_environment_local_models_and_human_format(
     # Create base_gguf and prl_lora inside workspace, leave prb_lora missing
     (tmp_path / "models" / "loras").mkdir(parents=True)
     (tmp_path / "models" / "base.gguf").write_bytes(b"base")
-    (tmp_path / "models" / "loras" / "comet-3.7-L-12B-f16.gguf").write_bytes(b"prl")
+    (tmp_path / "models" / "loras" / "comet-4.0-L-12B-f16.gguf").write_bytes(b"prl")
 
     monkeypatch.chdir(tmp_path)
     monkeypatch.setattr("asr.env._probe_nvidia_gpu", lambda timeout=3.0: ("RTX 4070", 12.0))
@@ -418,12 +418,12 @@ def test_download_models_dry_run_auto_quant_and_canonical_assets(tmp_path: Path)
     by_asset = {item.asset: item for item in rep.items}
     assert by_asset["prl"].status == "dry_run"
     assert by_asset["prl"].expected_sha256 == PRL_LORA_SHA256
-    assert by_asset["prl"].url.endswith("/v4.1.2/comet-3.7-L-12B-f16.gguf")
-    assert Path(by_asset["prl"].target_path) == models_dir / "loras" / "comet-3.7-L-12B-f16.gguf"
+    assert by_asset["prl"].url.endswith("/v5.0.0/comet-4.0-L-12B-f16.gguf")
+    assert Path(by_asset["prl"].target_path) == models_dir / "loras" / "comet-4.0-L-12B-f16.gguf"
 
     assert by_asset["prb_prx"].expected_sha256 == PRB_LORA_SHA256
-    assert by_asset["prb_prx"].url.endswith("/v4.1.2/comet-3.6-B-12B-f16.gguf")
-    assert Path(by_asset["prb_prx"].target_path) == models_dir / "loras" / "comet-3.6-B-12B-f16.gguf"
+    assert by_asset["prb_prx"].url.endswith("/v5.0.0/comet-4.0-B-12B-f16.gguf")
+    assert Path(by_asset["prb_prx"].target_path) == models_dir / "loras" / "comet-4.0-B-12B-f16.gguf"
 
     assert by_asset["base"].quant == "IQ4_XS"
     assert by_asset["base"].url == "https://huggingface.co/Xylolabs/gemma-4-12B-GGUF/resolve/main/gemma-4-12B-IQ4_XS.gguf"
@@ -434,8 +434,8 @@ def test_download_models_dry_run_auto_quant_and_canonical_assets(tmp_path: Path)
 def test_download_models_streaming_sha256_skip_force_and_mismatch_cleanup(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    prl_bytes = b"GGUF-COMET-3.7-L-12B-PAYLOAD"
-    prb_bytes = b"GGUF-COMET-3.6-B-12B-PAYLOAD"
+    prl_bytes = b"GGUF-COMET-4.0-L-12B-PAYLOAD"
+    prb_bytes = b"GGUF-COMET-4.0-B-12B-PAYLOAD"
     base_bytes = b"GGUF-GEMMA-4-12B-BASE-PAYLOAD-Q4_K_M"
     prl_sha = hashlib.sha256(prl_bytes).hexdigest()
     prb_sha = hashlib.sha256(prb_bytes).hexdigest()
@@ -446,14 +446,14 @@ def test_download_models_streaming_sha256_skip_force_and_mismatch_cleanup(
         (
             {
                 "asset": "prl",
-                "filename": "comet-3.7-L-12B-f16.gguf",
-                "url": "https://example.test/comet-3.7-L-12B-f16.gguf",
+                "filename": "comet-4.0-L-12B-f16.gguf",
+                "url": "https://example.test/comet-4.0-L-12B-f16.gguf",
                 "sha256": prl_sha,
             },
             {
                 "asset": "prb_prx",
-                "filename": "comet-3.6-B-12B-f16.gguf",
-                "url": "https://example.test/comet-3.6-B-12B-f16.gguf",
+                "filename": "comet-4.0-B-12B-f16.gguf",
+                "url": "https://example.test/comet-4.0-B-12B-f16.gguf",
                 "sha256": prb_sha,
             },
         ),
@@ -465,10 +465,10 @@ def test_download_models_streaming_sha256_skip_force_and_mismatch_cleanup(
     def _handler(request: httpx.Request) -> httpx.Response:
         url = str(request.url)
         requests_seen.append(url)
-        if url.endswith("comet-3.7-L-12B-f16.gguf"):
+        if url.endswith("comet-4.0-L-12B-f16.gguf"):
             body = b"CORRUPTED-BYTES" if corrupt_prl["flag"] else prl_bytes
             return httpx.Response(200, content=body, headers={"Content-Length": str(len(body))})
-        if url.endswith("comet-3.6-B-12B-f16.gguf"):
+        if url.endswith("comet-4.0-B-12B-f16.gguf"):
             return httpx.Response(200, content=prb_bytes, headers={"Content-Length": str(len(prb_bytes))})
         if url.endswith("gemma-4-12B-Q4_K_M.gguf"):
             return httpx.Response(200, content=base_bytes, headers={"Content-Length": str(len(base_bytes))})
@@ -486,8 +486,8 @@ def test_download_models_streaming_sha256_skip_force_and_mismatch_cleanup(
     )
     assert len(requests_seen) == 3
     assert all(item.status == "downloaded" for item in rep1.items)
-    assert (models_dir / "loras" / "comet-3.7-L-12B-f16.gguf").read_bytes() == prl_bytes
-    assert (models_dir / "loras" / "comet-3.6-B-12B-f16.gguf").read_bytes() == prb_bytes
+    assert (models_dir / "loras" / "comet-4.0-L-12B-f16.gguf").read_bytes() == prl_bytes
+    assert (models_dir / "loras" / "comet-4.0-B-12B-f16.gguf").read_bytes() == prb_bytes
     assert (models_dir / "base.gguf").read_bytes() == base_bytes
     # No stray .part files left behind
     assert list(models_dir.rglob("*.part")) == []
@@ -514,7 +514,7 @@ def test_download_models_streaming_sha256_skip_force_and_mismatch_cleanup(
     corrupt_prl["flag"] = True
     with pytest.raises(ValueError, match="SHA-256 mismatch"):
         download_models(bad_dir, quant="Q4_K_M", include_base=False, transport=transport)
-    assert not (bad_dir / "loras" / "comet-3.7-L-12B-f16.gguf").exists()
+    assert not (bad_dir / "loras" / "comet-4.0-L-12B-f16.gguf").exists()
     assert list(bad_dir.rglob("*.part")) == []
 
 
@@ -591,13 +591,13 @@ def test_setup_wizard_interactive_local_gpu_with_mocked_download(
         (
             {
                 "asset": "prl",
-                "filename": "comet-3.7-L-12B-f16.gguf",
+                "filename": "comet-4.0-L-12B-f16.gguf",
                 "url": "https://example.test/prl.gguf",
                 "sha256": hashlib.sha256(prl_bytes).hexdigest(),
             },
             {
                 "asset": "prb_prx",
-                "filename": "comet-3.6-B-12B-f16.gguf",
+                "filename": "comet-4.0-B-12B-f16.gguf",
                 "url": "https://example.test/prb.gguf",
                 "sha256": hashlib.sha256(prb_bytes).hexdigest(),
             },
@@ -675,7 +675,7 @@ def test_setup_wizard_interactive_local_gpu_with_mocked_download(
     assert (ws / ".mcp.json").is_file()
     assert (ws / ".agents" / "mcp_config.json").is_file()
     assert (models_dir / "base.gguf").read_bytes() == base_bytes
-    assert (models_dir / "loras" / "comet-3.7-L-12B-f16.gguf").read_bytes() == prl_bytes
+    assert (models_dir / "loras" / "comet-4.0-L-12B-f16.gguf").read_bytes() == prl_bytes
     assert any("stylus serve" in s for s in report.next_steps)
     assert any("stylus serve-cmd --preset 12gb" in s for s in report.next_steps)
     assert report.user_config_path is not None
@@ -861,7 +861,7 @@ def test_setup_skips_duplicate_when_antigravity_native_plugin_installed(
     # Simulate an existing Antigravity native plugin installation at user scope
     native_plugin_dir = fake_home / ".gemini" / "config" / "plugins" / "stylus"
     native_plugin_dir.mkdir(parents=True)
-    (native_plugin_dir / "plugin.json").write_text('{"name":"stylus","version":"4.2.0"}\n', encoding="utf-8")
+    (native_plugin_dir / "plugin.json").write_text('{"name":"stylus","version":"5.0.0"}\n', encoding="utf-8")
 
     # 1. Interactive setup wizard displays native plugin status in Step 1 & Step 3 recap,
     #    skips duplicate loose skill/MCP, and proceeds cleanly to Phase-2 AMD Vulkan setup

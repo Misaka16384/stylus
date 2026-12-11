@@ -37,8 +37,8 @@ USER_CONFIG_FILENAME = "config.json"
 WORKSPACE_OVERRIDE_FILENAMES: tuple[str, ...] = (".stylus.yaml", ".stylus.yml", ".stylus.json")
 
 _DEFAULT_BASE_FILENAME = "base.gguf"
-_DEFAULT_PRL_LORA_REL = Path("loras") / "comet-3.7-L-12B-f16.gguf"
-_DEFAULT_PRB_LORA_REL = Path("loras") / "comet-3.6-B-12B-f16.gguf"
+_DEFAULT_PRL_LORA_REL = Path("loras") / "comet-4.0-L-12B-f16.gguf"
+_DEFAULT_PRB_LORA_REL = Path("loras") / "comet-4.0-B-12B-f16.gguf"
 
 
 class CalibratedServingProfile(BaseModel):

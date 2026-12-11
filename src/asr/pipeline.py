@@ -1,6 +1,7 @@
-"""End-to-end deterministic guardrail pipeline (v4.3):
-Extract Locks -> Auto-Lock Premises -> Mask -> Adaptive Best-of-N -> Safe Auto-Repair ->
-Drift & Forbidden Audit -> Fidelity-Tiered Style-First Rank -> Guided Auto-Redraft -> Unmask.
+"""End-to-end deterministic guardrail pipeline (v5.0):
+Extract Locks -> Auto-Lock Premises -> Inert PREV_END -> Mask -> Adaptive Best-of-N ->
+Safe Auto-Repair -> Drift / Prev-Bleed / Forbidden Audit -> Fidelity-Tiered Style-First Rank ->
+Guided Auto-Redraft -> Unmask.
 """
 
 from __future__ import annotations
@@ -34,11 +35,12 @@ from asr.postprocess import (
     check_forbidden_terms,
     classify_candidate_repairability,
     compute_style_score,
+    count_prev_5gram_overlap,
     detect_placeholder_syntax_issues,
     extract_locked_terms,
     inline_missing_premises_into_skeleton,
 )
-from asr.prompting import format_completion_prompt
+from asr.prompting import extract_prev_end, format_completion_prompt
 from asr.validator import ValidationReport, prose_word_count, validate_candidate
 
 _VALID_SELECTION_MODES: frozenset[str] = frozenset({"style_first", "clean_first"})
@@ -122,6 +124,7 @@ class DraftResponse:
     redraft_reason: str = ""
     auto_locked_premises: list[str] = field(default_factory=list)
     missing_premises_summary: list[str] = field(default_factory=list)
+    prev_end: str = ""
 
     # Backward-compatible attribute aliases
     @property
@@ -150,6 +153,7 @@ class BatchDraftItem:
     must_preserve: list[str] | None = None
     forbidden_terms: list[str] | None = None
     max_words: int | None = None
+    prev_paragraph: str | None = None
 
 
 @dataclass
@@ -347,10 +351,11 @@ def _evaluate_raw_candidates(
     max_words: int | None,
     selection_mode: str,
     mask_numbers: bool,
+    prev_end: str = "",
     round_index: int = 1,
     index_offset: int = 0,
 ) -> tuple[list[PassedCandidate], list[RejectedCandidate]]:
-    """Run safe auto-repair, validation, drift audit, forbidden-term check, and tiering."""
+    """Run safe auto-repair, validation, drift & prev_bleed audit, forbidden-term check, and tiering."""
     passed: list[PassedCandidate] = []
     rejected: list[RejectedCandidate] = []
 
@@ -417,8 +422,22 @@ def _evaluate_raw_candidates(
             forbidden_hits=forbidden_hits,
         )
         style_pen, adj_rep, long_par = compute_style_score(
-            repaired_masked, restored_text, report
+            repaired_masked, restored_text, report, prev_end=prev_end or None
         )
+
+        # Deterministic 5-gram verbatim `prev_bleed` guard (when `### PREV_END` is active)
+        has_prev_bleed = False
+        if prev_end:
+            bleed_ov = count_prev_5gram_overlap(repaired_masked, prev_end, mask_res.masked)
+            if bleed_ov >= 4:
+                has_prev_bleed = True
+                bleed_tag = f"prev_bleed_overlap:{bleed_ov}"
+                if bleed_tag not in repair_needed:
+                    repair_needed.append(bleed_tag)
+                is_clean = False
+                style_pen = round(style_pen + 2.0 + 0.15 * bleed_ov, 3)
+
+        has_inert_leak = any(s.startswith("inert_prev_token_leak:") for s in syntax_issues)
 
         word_budget_exceeded = False
         if max_words is not None and max_words > 0 and report.candidate_word_count > max_words:
@@ -435,6 +454,8 @@ def _evaluate_raw_candidates(
             or bool(all_locked_missing)
             or high_drift_count > 0
             or bool(forbidden_hits)
+            or has_prev_bleed
+            or has_inert_leak
         )
         if has_fidelity_defect:
             fidelity_tier = 2
@@ -518,10 +539,11 @@ async def _sample_and_evaluate_round(
     max_words: int | None,
     selection_mode: str,
     mask_numbers: bool,
+    prev_end: str = "",
     round_index: int,
     index_offset: int = 0,
 ) -> tuple[list[PassedCandidate], list[RejectedCandidate], bool]:
-    """Run one generation + evaluation round (supporting mix_plan, dynamic n_predict, and adaptive waves)."""
+    """Run one generation + evaluation round (supporting mix_plan, PREV_END, dynamic n_predict, and adaptive waves)."""
     if dynamic_max_tokens:
         if mix_plan:
             style_cap = min(config.get_style(sname).sampling.max_tokens for sname, _ in mix_plan)
@@ -533,7 +555,7 @@ async def _sample_and_evaluate_round(
 
     if mix_plan:
         prompt_by_style = {
-            sname: format_completion_prompt(sname, mask_res.masked)
+            sname: format_completion_prompt(sname, mask_res.masked, prev_end=prev_end or None)
             for sname, _ in mix_plan
         }
         raw_candidates = await generate_mixed_candidates(
@@ -558,12 +580,13 @@ async def _sample_and_evaluate_round(
             max_words=max_words,
             selection_mode=selection_mode,
             mask_numbers=mask_numbers,
+            prev_end=prev_end,
             round_index=round_index,
             index_offset=index_offset,
         )
         return passed, rejected, False
 
-    prompt = format_completion_prompt(style, mask_res.masked)
+    prompt = format_completion_prompt(style, mask_res.masked, prev_end=prev_end or None)
     eff_wave_size = max(1, wave_size)
 
     if adaptive_waves and requested_n > eff_wave_size:
@@ -590,6 +613,7 @@ async def _sample_and_evaluate_round(
             max_words=max_words,
             selection_mode=selection_mode,
             mask_numbers=mask_numbers,
+            prev_end=prev_end,
             round_index=round_index,
             index_offset=index_offset,
         )
@@ -626,6 +650,7 @@ async def _sample_and_evaluate_round(
             max_words=max_words,
             selection_mode=selection_mode,
             mask_numbers=mask_numbers,
+            prev_end=prev_end,
             round_index=round_index,
             index_offset=index_offset + eff_wave_size,
         )
@@ -653,6 +678,7 @@ async def _sample_and_evaluate_round(
         max_words=max_words,
         selection_mode=selection_mode,
         mask_numbers=mask_numbers,
+        prev_end=prev_end,
         round_index=round_index,
         index_offset=index_offset,
     )
@@ -682,8 +708,9 @@ async def draft_paragraph(
     auto_redraft: bool = False,
     max_redraft_rounds: int = 1,
     dynamic_max_tokens: bool = True,
+    prev_paragraph: str | None = None,
 ) -> DraftResponse:
-    """Run Extract Locks -> Auto-Lock Premises -> Mask -> Best-of-N -> Drift Audit -> Fidelity-Tiered Rank -> Optional Guided Auto-Redraft."""
+    """Run Extract Locks -> Auto-Lock Premises -> Inert PREV_END -> Mask -> Best-of-N -> Drift/Bleed Audit -> Fidelity-Tiered Rank -> Optional Guided Auto-Redraft."""
     if selection_mode not in _VALID_SELECTION_MODES:
         valid = ", ".join(sorted(_VALID_SELECTION_MODES))
         raise ValueError(
@@ -701,6 +728,9 @@ async def draft_paragraph(
     structured_must_preserve = _merge_locked_terms(explicit_structured_locked, must_preserve)
 
     reference_text = original.strip() if (original is not None and original.strip()) else clean_skeleton
+
+    # 1a. Optional zero-pollution preceding-paragraph tail (`### PREV_END`, inert unnumbered tokens only)
+    prev_end = extract_prev_end(prev_paragraph) if prev_paragraph and prev_paragraph.strip() else ""
 
     # 1b. Auto-extract mandatory premises from `original or clean_skeleton`; lock prose qualifiers
     # ONLY when they actually appear in `clean_skeleton`.
@@ -773,6 +803,7 @@ async def draft_paragraph(
         max_words=max_words,
         selection_mode=selection_mode,
         mask_numbers=mask_numbers,
+        prev_end=prev_end,
         round_index=1,
         index_offset=0,
     )
@@ -839,6 +870,7 @@ async def draft_paragraph(
                 max_words=max_words,
                 selection_mode=selection_mode,
                 mask_numbers=mask_numbers,
+                prev_end=prev_end,
                 round_index=round_num,
                 index_offset=next_index_offset,
             )
@@ -915,6 +947,7 @@ async def draft_paragraph(
         redraft_reason=redraft_reason,
         auto_locked_premises=auto_locked_premises,
         missing_premises_summary=missing_premises_summary,
+        prev_end=prev_end,
     )
 
 
@@ -934,6 +967,7 @@ async def redraft_paragraph(
     mask_numbers: bool = True,
     mix: str | list[tuple[str, int]] | None = None,
     top_k: int | None = None,
+    prev_paragraph: str | None = None,
 ) -> DraftResponse:
     """Guided premise-preserving redraft ("带必保前提列表的回炉重排").
 
@@ -967,6 +1001,7 @@ async def redraft_paragraph(
         max_words=max_words,
         adaptive_waves=False,
         auto_redraft=False,
+        prev_paragraph=prev_paragraph,
     )
     resp.redraft_rounds_run = max(1, resp.redraft_rounds_run)
     resp.redraft_reason = (
@@ -1052,6 +1087,7 @@ async def draft_batch(
                     wave_size=eff_wave_size,
                     auto_redraft=auto_redraft,
                     dynamic_max_tokens=True,
+                    prev_paragraph=item.prev_paragraph,
                 )
                 return BatchDraftResult(
                     item_id=item.item_id,

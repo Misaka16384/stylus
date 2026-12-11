@@ -1,4 +1,4 @@
-# Stylus v4.3 — Extended CLI, MCP & Protocol Reference
+# Stylus v5.0.0 — Extended CLI, MCP & Protocol Reference
 
 Companion reference for [`../SKILL.md`](../SKILL.md) (kept external so `SKILL.md` stays well under agent 24 KB context limits). Every `stylus` / `stylus-mcp` invocation also works identically under the legacy `asr` / `asr-mcp` aliases.
 
@@ -45,7 +45,7 @@ Key returned JSON fields:
 ### Colab Serving (`stylus colab-serve`) — `0.7.5` & `0.8.1+` + Loopback `exec_bridge`
 
 - Uses `colab new` + `colab exec` (compatible with both `google-colab-cli 0.7.5` and `0.8.1+`) with `stdin=DEVNULL` to prevent interactive OAuth hangs; preflight checks via `colab usage` bill `0.00 CU`.
-- Defaults to fast datacenter download of SHA-256-verified official `v4.1.2` Comet LoRAs on Colab (local upload only when `--prl-lora` / `--prb-lora` are explicitly passed).
+- Defaults to fast datacenter download of SHA-256-verified official `v5.0.0` Comet 4.0 LoRAs on Colab (local upload only when `--prl-lora` / `--prb-lora` are explicitly passed).
 - `stylus colab-serve tunnel --transport auto|ssh|exec_bridge`: in `auto` mode probes OpenSSH `ProxyCommand` (`colab ssh --proxy-mode`) and automatically falls back to a private loopback `exec_bridge` HTTP forwarder (`127.0.0.1:8080` → Colab `127.0.0.1:18080`) when SSH returns HTTP 403.
 
 ### Native Plugin Awareness & Windows Antigravity Safe Upgrade
@@ -60,7 +60,7 @@ When running `stylus setup` or `stylus install-agent`, Stylus checks for existin
 
 ### Layer A — Main + Appendix + SM Notation, Definitions, Acronyms, Jargon & Shorthand (`scan-paper`)
 
-In Stylus v4.3, Layer A scans **Abstract, Main Text, Appendix, AND Supplemental Material (`--sm`)** uniformly (closing the SM/Appendix blind spot):
+In Stylus v5.0.0, Layer A scans **Abstract, Main Text, Appendix, AND Supplemental Material (`--sm`)** uniformly (closing the SM/Appendix blind spot):
 
 - **`suspect_undefined_symbols`**: symbols used without nearby definition cues, or first introduced inside a parenthetical or figure caption before being defined in the main text.
 - **`acronym_issues`**: acronyms defined only in the Abstract and never re-expanded on first Main-Text use (from Introduction onward), one-off acronyms, plus unexpanded Appendix/SM acronyms.
@@ -170,13 +170,14 @@ Exported by `stylus scan-paper main.tex [--sm supplement.tex] --export-context p
 - **Forbidden Terms (`--forbidden-term` / `forbidden_terms`):** Automatically populated from `banned_phrases` and `approved_rephrases` keys whenever `--context` or `--rules` is supplied; any hit demotes the candidate to Tier 2 (`forbidden_term:<term>`).
 - **Pre-Brush stripping & Post-Brush canonical restoration:** Stylus strips `[[...]]` to plain English before masking/prompting (zero OOD bracket tokens), restores canonical spelling/dashes post-generation (`canonical_restorations`), flags absences in `repair_needed` (`missing_locked_term:<term>`), and hard-enforces them in `audit` (`MISSING_LOCKED_TERM`).
 
-### Fidelity-Tiered Style-First Ranking (`stylus draft`)
+### Fidelity-Tiered Style-First Ranking & Native `### PREV_END` Continuity (`stylus draft`)
 
-Under Stylus v4.3, candidates are sorted by **`(fidelity_tier, style_penalty, adjacent_4gram_repeats, len(warnings), not is_clean, candidate_index)`**:
-- **Tier 0 (`fidelity_tier == 0`)**: zero missing/extra placeholders, zero missing locked terms, `high_drift_count == 0`, zero forbidden term hits, zero syntax repairs needed. Within Tier 0, pure PRL/PRB voice (`style_penalty`, which now applies a **`1.50×`** penalty per long parenthetical) ALWAYS wins.
-- **Tier 1 (`fidelity_tier == 1`)**: syntax-only repair (`dmath_as_ref`, `bare_ref_parens`) with `high_drift_count == 0` and zero dropped placeholders/locked terms/forbidden hits.
-- **Tier 2 (`fidelity_tier == 2`, `needs_redraft: true`)**: any missing placeholder, missing locked term, high-severity drift alert (`drift:<code>`), or forbidden term hit (`forbidden_term:<term>`). A smoother Tier-2 candidate NEVER outranks a Tier-0 candidate.
-- **Response metadata**: `tier0_count`, `early_stopped`, `redraft_rounds_run`, `redraft_reason`, `auto_locked_premises`, `missing_premises_summary`, plus per-candidate `fidelity_tier`, `high_drift_count`, `drift_alerts`, `needs_redraft`, `round_index`.
+Under Stylus v5.0.0, candidates are sorted by **`(fidelity_tier, style_penalty, adjacent_4gram_repeats, len(warnings), not is_clean, candidate_index)`**:
+- **Tier 0 (`fidelity_tier == 0`)**: zero missing/extra placeholders, zero missing locked terms, `high_drift_count == 0`, zero forbidden term hits, zero `prev_bleed_overlap` / `inert_prev_token_leak`, zero syntax repairs needed. Within Tier 0, pure PRL/PRB voice (`style_penalty`, which applies a **`1.50×`** penalty per long parenthetical and `+0.35×` per cross-paragraph boundary collision) ALWAYS wins.
+- **Tier 1 (`fidelity_tier == 1`)**: syntax-only repair (`dmath_as_ref`, `bare_ref_parens`) with `high_drift_count == 0` and zero dropped placeholders/locked terms/forbidden hits/prev bleed.
+- **Tier 2 (`fidelity_tier == 2`, `needs_redraft: true`)**: any missing placeholder, missing locked term, high-severity drift alert (`drift:<code>`), forbidden term hit (`forbidden_term:<term>`), verbatim preceding-paragraph bleed (`prev_bleed_overlap:<N>` for ≥4 overlapping non-skeleton 5-grams), or leaked inert continuity tag (`inert_prev_token_leak:<TOK>`). A smoother Tier-2 candidate NEVER outranks a Tier-0 candidate.
+- **Native Comet 4.0 `### PREV_END` Continuity (`--prev-paragraph` / `--prev-file` / `prev_paragraph`):** Extracts the trailing 1–2 sentences (up to 65 words) of the preceding paragraph and replaces its math/citations/refs/macros/numbers with inert unnumbered tokens (`<EXPR>`, `<CITE>`, `<REF>`, `<TERM>`, `<NUM>`) inside a `### PREV_END` header so Comet 4.0 writes natural paragraph-to-paragraph transitions with zero entity-ID pollution.
+- **Response metadata**: `prev_end`, `tier0_count`, `early_stopped`, `redraft_rounds_run`, `redraft_reason`, `auto_locked_premises`, `missing_premises_summary`, plus per-candidate `fidelity_tier`, `high_drift_count`, `drift_alerts`, `needs_redraft`, `round_index`.
 
 ### HARD BAN on Parenthetical Patching & Guided Redraft (`stylus redraft` / `redraft_latex_paragraph`)
 
@@ -188,6 +189,7 @@ Under Stylus v4.3, candidates are sorted by **`(fidelity_tier, style_penalty, ad
     --missing-premise '$N \mid L$' \
     --missing-premise 'multiplicity-free' \
     --original draft.tex \
+    --prev-file prev.tex \
     --forbidden-term 'bulk gap' \
     --style prl --n 4 --seed 1042
   ```
@@ -203,6 +205,7 @@ Under Stylus v4.3, candidates are sorted by **`(fidelity_tier, style_penalty, ad
     "item_id": "sm_sec2_p1",
     "skeleton": "[ROLE] derivation\n[POINTS]\n- ...",
     "original": "Optional raw LaTeX paragraph...",
+    "prev_paragraph": "Optional preceding LaTeX paragraph for ### PREV_END continuity...",
     "style": "prb_prx",
     "locked_terms": ["multiplicity-free"],
     "must_preserve": ["$N \\mid L$"],
@@ -214,12 +217,12 @@ Under Stylus v4.3, candidates are sorted by **`(fidelity_tier, style_penalty, ad
 
 ### Multi-Adapter Serving (No Retraining Required)
 
-- **Mixed-Adapter Best-of-N (`--mix`)**: pass `--mix prb_prx:2,prl:2` (or `--mix prb_prx,prl` to split `--n` evenly, or configure `mix_styles:` in `configs/styles.yaml`) to sample concurrently across **`Comet-3.7-L-12B`** (`prl`) and **`Comet-3.6-B-12B`** (`prb_prx`) in one call; `adapter_label` marks each candidate's source adapter.
+- **Mixed-Adapter Best-of-N (`--mix`)**: pass `--mix prb_prx:2,prl:2` (or `--mix prb_prx,prl` to split `--n` evenly, or configure `mix_styles:` in `configs/styles.yaml`) to sample concurrently across **`Comet-4.0-L-12B`** (`prl`) and **`Comet-4.0-B-12B`** (`prb_prx`) in one call; `adapter_label` marks each candidate's source adapter.
 - **Runtime Additive Multi-LoRA (`lora_adapters`)**: define a virtual profile under `styles:` in `configs/styles.yaml`:
   ```yaml
   prl_prb_blend:
     display_name: "PRL + PRB/PRX Additive Blend"
-    description: "Runtime additive LoRA blend combining Comet-3.7-L-12B and Comet-3.6-B-12B."
+    description: "Runtime additive LoRA blend combining Comet-4.0-L-12B and Comet-4.0-B-12B."
     lora_adapters:
       - { id: 0, scale: 0.5 }
       - { id: 1, scale: 0.5 }
@@ -291,7 +294,8 @@ stylus from-physanchor path/to/physanchor.toml [--list-nodes] [--eval-json front
   [--nodes C-1,S-2] [--role derivation] [--transition "..."] [--allow-refuted]
 stylus check-skeleton --original draft.tex --skeleton skeleton.txt \
   [--variant auto|physanchor_ir|plain_bullets] [--context paper_context.json] [--rules .asr-rules.yaml]
-stylus draft --style <prl|prb_prx> --n 4 --input skeleton.txt [--original draft.tex] [--seed 42] \
+stylus draft --style <prl|prb_prx> --n 4 --input skeleton.txt [--original draft.tex] \
+  [--prev-paragraph "..." | --prev-file prev.tex] [--seed 42] \
   [--selection-mode style_first|clean_first] [--mix prb_prx:2,prl:2] \
   [--locked-term "TERM"] [--must-preserve "PREMISE"] [--forbidden-term "TERM"] [--max-words N] \
   [--adaptive-waves | --no-adaptive-waves] [--auto-redraft | --no-auto-redraft] \
@@ -299,7 +303,8 @@ stylus draft --style <prl|prb_prx> --n 4 --input skeleton.txt [--original draft.
   [--context paper_context.json] [--rules .asr-rules.yaml] \
   [--backend llama_server|openai_compat|hf_space] [--base-url URL] [--json | --no-json]
 stylus redraft --input skeleton.txt --missing-premise "PREMISE" [--missing-premise "PREMISE2"] \
-  [--original draft.tex] [--forbidden-term "TERM"] [--locked-term "TERM"] [--max-words N] \
+  [--original draft.tex] [--prev-paragraph "..." | --prev-file prev.tex] \
+  [--forbidden-term "TERM"] [--locked-term "TERM"] [--max-words N] \
   [--style <prl|prb_prx>] [--n 4] [--seed 1042] [--mix prb_prx:2,prl:2] \
   [--context paper_context.json] [--rules .asr-rules.yaml] [--json | --no-json]
 stylus draft-batch --input items.json [--style prb_prx] [--n 4] [--seed 42] \
@@ -325,8 +330,8 @@ stylus lint [FILE] [--masked] [--context paper_context.json] [--rules .asr-rules
 5. `check_latex_build(tex_path, run_build=False, engine="auto", overfull_threshold_pt=5.0, page_limit=None, timeout_seconds=120)`
 6. `physanchor_to_skeleton(toml_path, node_ids=None, role="derivation", transition="", include_closure=True, eval_json=None, allow_refuted=False)`
 7. `check_skeleton_draft(original, skeleton, variant="auto", context_path=None, rules_path=None)`
-8. `draft_latex_paragraph(skeleton, style="prl", n=4, seed=42, context_path=None, rules_path=None, selection_mode="style_first", mix=None, locked_terms=None, top_k=None, original=None, must_preserve=None, forbidden_terms=None, max_words=None, adaptive_waves=False, auto_redraft=True, auto_lock_premises=True)`
-9. `redraft_latex_paragraph(skeleton, missing_premises, style="prl", original=None, forbidden_terms=None, locked_terms=None, max_words=None, n=4, seed=1042, mix=None, top_k=None, context_path=None, rules_path=None)`
+8. `draft_latex_paragraph(skeleton, style="prl", n=4, seed=42, context_path=None, rules_path=None, selection_mode="style_first", mix=None, locked_terms=None, top_k=None, original=None, must_preserve=None, forbidden_terms=None, max_words=None, adaptive_waves=False, auto_redraft=True, auto_lock_premises=True, prev_paragraph=None)`
+9. `redraft_latex_paragraph(skeleton, missing_premises, style="prl", original=None, forbidden_terms=None, locked_terms=None, max_words=None, n=4, seed=1042, mix=None, top_k=None, context_path=None, rules_path=None, prev_paragraph=None)`
 10. `draft_latex_batch(items, style="prb_prx", n=4, seed=42, concurrency=None, adaptive_waves=True, wave_size=2, auto_redraft=True, context_path=None, rules_path=None)`
 11. `validate_latex_draft(skeleton, candidate, style="prl")`
 12. `audit_latex_rewrite(original, candidate, skeleton=None, style="prl", physanchor_toml=None, known_acronyms=None, context_path=None, rules_path=None, locked_terms=None, strict_alerts=True)`

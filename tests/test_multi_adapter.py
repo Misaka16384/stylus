@@ -470,7 +470,7 @@ def test_build_llama_server_command_handles_lora_adapters_cleanly() -> None:
     ]
     cmd_inline = build_llama_server_command(cfg_inline)
     assert cmd_inline[cmd_inline.index("--lora") + 1] == (
-        "models/loras/comet-3.7-L-12B-f16.gguf,models/loras/comet-3.6-B-12B-f16.gguf"
+        "models/loras/comet-4.0-L-12B-f16.gguf,models/loras/comet-4.0-B-12B-f16.gguf"
     )
 
     # 4. Three physical adapters + a virtual blend -> ordered strictly by lora_id (0, 1, 2)

@@ -10,19 +10,19 @@ suggested_hardware: zero-a10g
 python_version: 3.11
 pinned: false
 license: apache-2.0
-short_description: Stylus + Comet-3.7-L-12B (PRL) & Comet-3.6-B-12B (PRB/PRX) LoRAs on ZeroGPU
+short_description: Stylus + Comet-4.0-L-12B (PRL) & Comet-4.0-B-12B (PRB/PRX) LoRAs on ZeroGPU
 ---
 
 # Stylus — Comet on Hugging Face Spaces (ZeroGPU)
 
-Run **Stylus**'s **Comet** (*COndensed Matter Exposition Transformer*) champion LoRAs — **`google/gemma-4-12B` Base** (Apache-2.0, never `-it`) + hot-swapped **`Comet-3.7-L-12B`** (`prl`) and **`Comet-3.6-B-12B`** (`prb_prx`) PEFT adapters — on **Hugging Face Spaces ZeroGPU** with no local GPU required.
+Run **Stylus**'s **Comet** (*COndensed Matter Exposition Transformer*) champion LoRAs — **`google/gemma-4-12B` Base** (Apache-2.0, never `-it`) + hot-swapped **`Comet-4.0-L-12B`** (`prl`) and **`Comet-4.0-B-12B`** (`prb_prx`) PEFT adapters — on **Hugging Face Spaces ZeroGPU** with no local GPU required.
 
 ## Privacy-First Architecture
 
 When called from your local machine via `stylus draft --backend hf_space` *(backward-compatible alias: `asr draft --backend hf_space`)*, **local `stylus` runs deterministic LaTeX masking (`mask_text`) BEFORE any HTTP request leaves your computer**:
 
 1. **Local machine (`stylus` CLI / `stylus-mcp`):** replaces every equation (`<MATH_k>`, `<DMATH_k>`), BibTeX citation (`<CITE_k>`), reference (`<REF_k>`), macro (`<MACRO_k>`), and numeric value (`<NUM_k>`) with opaque placeholders.
-2. **Hugging Face ZeroGPU Space (`app.py`):** only receives the placeholder-masked skeleton prompt, switches the PEFT adapter (`prl` for `Comet-3.7-L-12B` or `prb_prx` for `Comet-3.6-B-12B`), and generates Best-of-N masked prose candidates in a single GPU batch.
+2. **Hugging Face ZeroGPU Space (`app.py`):** only receives the placeholder-masked skeleton prompt, switches the PEFT adapter (`prl` for `Comet-4.0-L-12B` or `prb_prx` for `Comet-4.0-B-12B`), and generates Best-of-N masked prose candidates in a single GPU batch.
 3. **Local machine (`stylus` CLI / `stylus-mcp`):** runs hard-gate validation, lossless unmasking, and cross-step drift audit (`stylus audit`).
 
 > **Important:** Never paste unpublished, confidential raw LaTeX equations directly into the public Web UI tab. Use the local `stylus draft --backend hf_space` client (or deploy a **Private** Space with `HF_TOKEN`).
@@ -35,8 +35,8 @@ When called from your local machine via `stylus draft --backend hf_space` *(back
 
 Hugging Face Spaces runs PyTorch + `transformers` + `peft`, so upload the **PEFT safetensors adapters** (not the `.gguf` LoRAs used by local `llama-server` or `stylus colab-serve`):
 
-- **`Comet-3.7-L-12B` (PRL Short Letter Champion):** PEFT safetensors adapter tarball `adapter_prl_dpo_v3_7`
-- **`Comet-3.6-B-12B` (PRB / PRX Long Paper Champion):** PEFT safetensors adapter tarball `adapter_prb_prx_dpo_v3_6_2x`
+- **`Comet-4.0-L-12B` (PRL Short Letter Champion):** PEFT safetensors adapter tarball `adapter_prl_dpo_v3_7`
+- **`Comet-4.0-B-12B` (PRB / PRX Long Paper Champion):** PEFT safetensors adapter tarball `adapter_prb_prx_dpo_v3_6_2x`
 
 Extract each tarball locally (`--strip-components=1` strips the top-level `adapter/` folder inside the tarballs) and verify `adapter_config.json` + `adapter_model.safetensors` sit directly inside each directory:
 
@@ -65,10 +65,10 @@ huggingface-cli upload <your-hf-user>/comet-12b-champion-loras ./comet_adapters/
 **Option B (Two Separate HF Model Repos):**
 
 ```bash
-huggingface-cli repo create comet-3.7-L-12B --type model
-huggingface-cli repo create comet-3.6-B-12B --type model
-huggingface-cli upload <your-hf-user>/comet-3.7-L-12B ./comet_adapters/prl .
-huggingface-cli upload <your-hf-user>/comet-3.6-B-12B ./comet_adapters/prb_prx .
+huggingface-cli repo create comet-4.0-L-12B --type model
+huggingface-cli repo create comet-4.0-B-12B --type model
+huggingface-cli upload <your-hf-user>/comet-4.0-L-12B ./comet_adapters/prl .
+huggingface-cli upload <your-hf-user>/comet-4.0-B-12B ./comet_adapters/prb_prx .
 ```
 
 ### Step 2: Create the ZeroGPU Space & Upload `deploy/hf_space/`
@@ -93,8 +93,8 @@ Configure the following Space **Variables** (or **Secrets** for `HF_TOKEN`). All
 | Variable | Required | Default | Example Value |
 |---|---|---|---|
 | `ASR_BASE_MODEL` | No | `google/gemma-4-12B` | `google/gemma-4-12B` *(Base ONLY — never `-it`!)* |
-| `ASR_PRL_LORA` | **Yes** | *(empty)* | `<your-hf-user>/comet-12b-champion-loras::prl` *(or separate repo ID for `Comet-3.7-L-12B`)* |
-| `ASR_PRB_LORA` | **Yes** | *(empty)* | `<your-hf-user>/comet-12b-champion-loras::prb_prx` *(or separate repo ID for `Comet-3.6-B-12B`)* |
+| `ASR_PRL_LORA` | **Yes** | *(empty)* | `<your-hf-user>/comet-12b-champion-loras::prl` *(or separate repo ID for `Comet-4.0-L-12B`)* |
+| `ASR_PRB_LORA` | **Yes** | *(empty)* | `<your-hf-user>/comet-12b-champion-loras::prb_prx` *(or separate repo ID for `Comet-4.0-B-12B`)* |
 | `ASR_LOAD_IN_4BIT` | No | `0` | Keep `0` on ZeroGPU (runs native `bf16` on 48 GB+ ZeroGPU). `1` (4-bit NF4 + uncomment `bitsandbytes` in `requirements.txt`) is **only for dedicated CUDA Spaces** (e.g., 24 GB L4/A10G), not ZeroGPU |
 | `ASR_GPU_DURATION` | No | `60` | Per-call `@spaces.GPU` duration limit in seconds (`15`–`300`) |
 | `ASR_SEQUENTIAL_SEED` | No | `0` | `0` for fast batched Best-of-N; `1` for strict per-candidate sequential seeding |
@@ -114,7 +114,7 @@ Your Space's direct API base URL is `https://<user>-<space>.hf.space` (lowercase
 # Optional: pass your own HF token for private Spaces or HF PRO 8x ZeroGPU quota
 export HF_TOKEN="hf_..."
 
-# Draft PRL Short Letter prose with Comet-3.7-L-12B (local masking + remote ZeroGPU + local hard-gate & unmasking)
+# Draft PRL Short Letter prose with Comet-4.0-L-12B (local masking + remote ZeroGPU + local hard-gate & unmasking)
 stylus draft \
   --backend hf_space \
   --base-url https://<user>-<space>.hf.space \
@@ -122,7 +122,7 @@ stylus draft \
   --n 4 \
   --input skeleton.txt
 
-# Switch to Comet-3.6-B-12B (PRB / PRX Long Paper) on the same Space
+# Switch to Comet-4.0-B-12B (PRB / PRX Long Paper) on the same Space
 stylus draft \
   --backend hf_space \
   --base-url https://<user>-<space>.hf.space \

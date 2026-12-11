@@ -109,7 +109,7 @@ def test_cli_styles_and_serve_cmd() -> None:
     assert res_serve.exit_code == 0, res_serve.output
     assert "llama-server" in res_serve.output
     assert "--lora-init-without-apply" in res_serve.output
-    assert "models/loras/comet-3.7-L-12B-f16.gguf,models/loras/comet-3.6-B-12B-f16.gguf" in res_serve.output
+    assert "models/loras/comet-4.0-L-12B-f16.gguf,models/loras/comet-4.0-B-12B-f16.gguf" in res_serve.output
 
 
 @pytest.mark.parametrize(
@@ -145,7 +145,7 @@ def test_cli_serve_cmd_presets_and_shells(
     assert " `\n  " in res_ps.output
     assert " \\\n  " not in res_ps.output
     # Comma-separated --lora MUST be double-quoted in PowerShell to prevent array splitting
-    assert '"models/loras/comet-3.7-L-12B-f16.gguf,models/loras/comet-3.6-B-12B-f16.gguf"' in res_ps.output
+    assert '"models/loras/comet-4.0-L-12B-f16.gguf,models/loras/comet-4.0-B-12B-f16.gguf"' in res_ps.output
 
 
 def test_cli_serve_cmd_auto_shell_and_model_quoting(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -1670,8 +1670,8 @@ def test_cli_version_help_panels_and_mcp_help() -> None:
 
     from asr import __version__
 
-    assert __version__ == "4.2.0"
-    expected_version = f"Stylus {__version__} (Comet-3.7-L-12B / Comet-3.6-B-12B)"
+    assert __version__ == "5.0.0"
+    expected_version = f"Stylus {__version__} (Comet-4.0-L-12B / Comet-4.0-B-12B)"
 
     for flag in ("--version", "-V"):
         res_ver = runner.invoke(app, [flag])
@@ -1692,8 +1692,8 @@ def test_cli_version_help_panels_and_mcp_help() -> None:
     assert "serve" in clean_help
     assert "redraft" in clean_help
     assert "draft-batch" in clean_help
-    assert "Comet-3.7-L-12B" in clean_help
-    assert "Comet-3.6-B-12B" in clean_help
+    assert "Comet-4.0-L-12B" in clean_help
+    assert "Comet-4.0-B-12B" in clean_help
 
     proc_mcp = subprocess.run(
         [sys.executable, "-m", "asr.mcp_server", "--help"],
@@ -1704,7 +1704,7 @@ def test_cli_version_help_panels_and_mcp_help() -> None:
     )
     assert proc_mcp.returncode == 0, proc_mcp.stderr
     mcp_help_flat = " ".join(proc_mcp.stdout.split())
-    assert "Stylus MCP server (stdio, 13 tools) — powered by Comet-3.7-L-12B / Comet-3.6-B-12B" in mcp_help_flat
+    assert "Stylus MCP server (stdio, 13 tools) — powered by Comet-4.0-L-12B / Comet-4.0-B-12B" in mcp_help_flat
 
 
 def test_cli_colab_serve_tunnel_transport_delegates_to_run_colab_tunnel(

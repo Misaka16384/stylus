@@ -33,6 +33,7 @@ from asr.masker import (
     unmask_text,
 )
 from asr.mentor_lint import lint_physics_prose
+from asr.prompting import INERT_PREV_TOKEN_RE
 from asr.validator import ABBR_DOT_RE, ValidationReport
 
 # Inline locked-term annotation outside math: `[[term]]` (no nested brackets or line breaks)
@@ -626,6 +627,10 @@ def detect_placeholder_syntax_issues(
             if not is_parenthesized:
                 _add(f"bare_ref_parens:{ref_tok}")
 
+    # 3. Inert context tokens leaked from `### PREV_END` (`<EXPR>`, `<CITE>`, `<REF>`, `<TERM>`, `<NUM>`)
+    for m_inert in INERT_PREV_TOKEN_RE.finditer(masked_candidate):
+        _add(f"inert_prev_token_leak:{m_inert.group(0)}")
+
     return issues
 
 
@@ -888,25 +893,163 @@ def _strip_ref_parentheses_for_lint(text: str) -> str:
     return unmask_text(stripped_masked, masked_res.mapping, strict=False)
 
 
+_SINGLE_WORD_OPENERS: frozenset[str] = frozenset(
+    {
+        "furthermore",
+        "moreover",
+        "however",
+        "additionally",
+        "consequently",
+        "meanwhile",
+        "finally",
+        "similarly",
+        "notably",
+        "specifically",
+        "alternatively",
+        "nevertheless",
+        "nonetheless",
+    }
+)
+_TWO_WORD_OPENERS: frozenset[tuple[str, str]] = frozenset(
+    {
+        ("in", "addition"),
+        ("in", "contrast"),
+        ("in", "particular"),
+        ("in", "summary"),
+        ("in", "this"),
+        ("in", "the"),
+        ("here", "we"),
+        ("we", "also"),
+        ("we", "now"),
+        ("we", "show"),
+        ("we", "find"),
+        ("we", "note"),
+        ("we", "study"),
+        ("we", "consider"),
+        ("to", "this"),
+        ("as", "a"),
+        ("on", "the"),
+        ("at", "the"),
+        ("for", "a"),
+        ("for", "the"),
+        ("this", "result"),
+        ("these", "results"),
+        ("building", "on"),
+    }
+)
+
+
+def _extract_alpha_words(sentence: str) -> list[str]:
+    cleaned = sentence.replace("__PH__", " ")
+    cleaned = PLACEHOLDER_RE.sub(" ", cleaned)
+    cleaned = INERT_PREV_TOKEN_RE.sub(" ", cleaned)
+    cleaned = _LATEX_CMD_NAME_RE.sub(" ", cleaned)
+    return re.findall(r"[a-z]+", cleaned.lower())
+
+
+def count_prev_boundary_collisions(text: str, prev_end: str | None) -> int:
+    """Count cross-paragraph opening collisions between ``prev_end`` and the opening sentence of ``text``.
+
+    Detects two soft discourse flaws (returning 0, 1, or 2):
+    1. **Opening-frame collision**: candidate's opening sentence starts with the exact same
+       discourse opener (e.g. ``Furthermore, ...``, ``In addition, ...``, ``Here, we ...``)
+       or identical leading 3-word prefix as a sentence in ``prev_end``.
+    2. **Cross-boundary 4-gram echo**: candidate's opening sentence shares an identical
+       alphabetic 4-gram with the final sentence of ``prev_end``.
+    """
+    if not prev_end or not prev_end.strip() or not text or not text.strip():
+        return 0
+
+    cand_sents = _split_sentences_for_ngrams(text)
+    prev_sents = _split_sentences_for_ngrams(prev_end)
+    if not cand_sents or not prev_sents:
+        return 0
+
+    cand_words = _extract_alpha_words(cand_sents[0])
+    prev_word_lists = [_extract_alpha_words(ps) for ps in prev_sents]
+    prev_word_lists = [wl for wl in prev_word_lists if wl]
+    if not cand_words or not prev_word_lists:
+        return 0
+
+    opener_collision = 0
+    for pw in prev_word_lists:
+        if cand_words[0] in _SINGLE_WORD_OPENERS and pw[0] == cand_words[0]:
+            opener_collision = 1
+            break
+        if (
+            len(cand_words) >= 2
+            and len(pw) >= 2
+            and (cand_words[0], cand_words[1]) in _TWO_WORD_OPENERS
+            and pw[:2] == cand_words[:2]
+        ):
+            opener_collision = 1
+            break
+        if len(cand_words) >= 3 and len(pw) >= 3 and cand_words[:3] == pw[:3]:
+            opener_collision = 1
+            break
+
+    ngram_collision = 0
+    last_prev = prev_word_lists[-1]
+    if len(cand_words) >= 4 and len(last_prev) >= 4:
+        cand_4g = {
+            (cand_words[i], cand_words[i + 1], cand_words[i + 2], cand_words[i + 3])
+            for i in range(len(cand_words) - 3)
+        }
+        prev_4g = {
+            (last_prev[i], last_prev[i + 1], last_prev[i + 2], last_prev[i + 3])
+            for i in range(len(last_prev) - 3)
+        }
+        if cand_4g & prev_4g:
+            ngram_collision = 1
+
+    return opener_collision + ngram_collision
+
+
+def count_prev_5gram_overlap(text: str, prev_end: str | None, skeleton: str = "") -> int:
+    """Count 5-word content shingles copied verbatim from ``prev_end`` (excluding ``skeleton`` shingles).
+
+    Deterministically catches residual cross-paragraph verbatim ``prev_bleed`` in ``with_prev``
+    mode while ignoring shared domain terminology already requested in ``skeleton``.
+    Values ``>= 4`` indicate verbatim copying from ``prev_end``.
+    """
+    if not prev_end or not prev_end.strip() or not text or not text.strip():
+        return 0
+    pw = [w for w in _extract_alpha_words(prev_end) if len(w) >= 3]
+    if len(pw) < 8:
+        return 0
+    sw = [w for w in _extract_alpha_words(skeleton) if len(w) >= 3] if skeleton else []
+    s5 = {tuple(sw[i : i + 5]) for i in range(max(0, len(sw) - 4))}
+    p5 = {tuple(pw[i : i + 5]) for i in range(max(0, len(pw) - 4))} - s5
+    if len(p5) < 4:
+        return 0
+    cw = [w for w in _extract_alpha_words(text) if len(w) >= 3]
+    c5 = {tuple(cw[i : i + 5]) for i in range(max(0, len(cw) - 4))}
+    return len(c5 & p5)
+
+
 def compute_style_score(
     masked_text: str,
     unmasked_text: str,
     report: ValidationReport,
+    *,
+    prev_end: str | None = None,
 ) -> tuple[float, int, int]:
     """Compute pure prose style penalty for Style-First Best-of-N reranking (lower is better).
 
     Formula:
-        ``report.prose_penalty + 0.35 * adj_4gram_repeats + 0.60 * ai_ism_count + 1.50 * long_paren_count``
+        ``report.prose_penalty + 0.35 * adj_4gram_repeats + 0.60 * ai_ism_count
+          + 1.50 * long_paren_count + 0.35 * prev_boundary_collisions``
 
-    where ``ai_ism_count`` counts ``residual_ai_isms`` warnings in ``report.warnings`` and
+    where ``ai_ism_count`` counts ``residual_ai_isms`` warnings in ``report.warnings``,
     ``long_paren_count`` counts ``R7_long_parenthetical`` / ``R7_parenthetical_clutter``
     from ``asr.mentor_lint.lint_physics_prose(unmasked_text)`` excluding ``<REF_k>``
-    equation references.
+    equation references, and ``prev_boundary_collisions`` is 0 unless ``prev_end`` is given.
 
     Returns ``(style_penalty_rounded_3, adj_4gram_repeats, long_paren_count)``.
     """
     adj_4gram_repeats = count_adjacent_4gram_repeats(masked_text or unmasked_text)
     ai_ism_count = _count_ai_ism_warnings(report.warnings)
+    prev_collisions = count_prev_boundary_collisions(masked_text or unmasked_text, prev_end)
 
     lint_input = _strip_ref_parentheses_for_lint(unmasked_text)
     lint_report = lint_physics_prose(lint_input)
@@ -920,7 +1063,8 @@ def compute_style_score(
         report.prose_penalty
         + 0.35 * adj_4gram_repeats
         + 0.60 * ai_ism_count
-        + 1.50 * long_paren_count,
+        + 1.50 * long_paren_count
+        + 0.35 * prev_collisions,
         3,
     )
     return style_penalty, adj_4gram_repeats, long_paren_count
@@ -1081,7 +1225,7 @@ def inline_missing_premises_into_skeleton(
 ) -> str:
     """Deterministically fold missing premises/conditions/math items into ``[POINTS]``.
 
-    Ensures Comet-3.7-L / Comet-3.6-B natively weaves every dropped premise into prose
+    Ensures Comet-4.0-L / Comet-4.0-B natively weaves every dropped premise into prose
     without OOD tags or duplicate LaTeX placeholders:
     - If a missing item sits in ``[CONDITIONS]`` or ``[CAVEATS]``, that bullet is promoted
       directly into ``[POINTS]`` (and an empty ``[CONDITIONS]``/``[CAVEATS]`` header is

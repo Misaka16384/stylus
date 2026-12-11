@@ -971,7 +971,7 @@ wheels = [
 
 [[package]]
 name = "stylus-asr"
-version = "4.2.0"
+version = "5.0.0"
 source = { editable = "." }
 dependencies = [
     { name = "httpx" },

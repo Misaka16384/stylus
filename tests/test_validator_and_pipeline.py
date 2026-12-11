@@ -133,7 +133,7 @@ def test_serve_cmd_builds_multi_lora_llama_server_args() -> None:
     assert "--lora-init-without-apply" in cmd
     assert "--parallel" in cmd
     assert cmd.count("--lora") == 1
-    assert "models/loras/comet-3.7-L-12B-f16.gguf,models/loras/comet-3.6-B-12B-f16.gguf" in cmd
+    assert "models/loras/comet-4.0-L-12B-f16.gguf,models/loras/comet-4.0-B-12B-f16.gguf" in cmd
 
 
 def test_prose_reranker_penalizes_nested_long_clauses_and_stem_repetition() -> None:
