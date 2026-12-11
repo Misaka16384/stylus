@@ -220,6 +220,12 @@ Zero-clone MCP JSON config (paste into **Claude Code, Cursor, Antigravity, Codex
 cd424e627ccb3633a1f5a6bcfbe2f5c1f0e223c6deca71b72f13a0dac18bc6d0  comet-4.0-B-12B-f16.gguf
 ```
 
+### Benchmark Comparison (`Comet 4.0` vs. `Comet 3.x` & Frontier Thinking Models)
+
+Evaluated identically across all 4 Stylus `blind_eval` APS physics splits (`PRL` & `PRB/PRX`, `no_prev` & `with_prev`; `N = 279` paragraphs × `n = 4` = `1,116` drafts per model):
+
+![Comet 4.0 Benchmark Table](assets/comet_4_0_benchmark_table.png)
+
 ### Download & Verify Comet 4.0 LoRA Weights
 
 **Option 0 (Recommended — Built-In Cross-Platform Downloader, Windows / macOS / Linux):**
