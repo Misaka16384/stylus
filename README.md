@@ -3,7 +3,7 @@
 > **Whole-Manuscript LaTeX Readability Reviewer & Fidelity-Tiered Style-First Drafting Engine for Theoretical Physics**
 > Powered by **Comet 4.0** (*COndensed Matter Exposition Transformer*) — **`Comet-4.0-L-12B`** (PRL) & **`Comet-4.0-B-12B`** (PRB/PRX)
 
-[![Release](https://img.shields.io/badge/release-v5.0.0-blue)](https://github.com/Misaka16384/stylus/releases)
+[![Release](https://img.shields.io/badge/release-v5.1.0-blue)](https://github.com/Misaka16384/stylus/releases)
 [![License](https://img.shields.io/badge/license-Apache--2.0-green)](LICENSE)
 [![Python](https://img.shields.io/badge/python-%3E%3D3.11-blue)](#installation--agent-plugin-setup)
 [![Platforms](https://img.shields.io/badge/platform-Windows%20%7C%20macOS%20%7C%20Linux-lightgrey)](#local-serving-quickstart-llama-server-multi-lora)
@@ -57,14 +57,14 @@ Or follow the **2-Step Decision Matrix**:
    - Runs **Phase 2 Micro Prose** paragraph-by-paragraph or in SM batches (`draft-batch`): distills raw drafts into a lossless Paragraph Skeleton IR with transparent `[[...]]` + auto-extracted premise locks, selects the strongest authentic journal voice under **Fidelity-Tiered Style-First Best-of-4 + Guided Premise-Preserving Redraft (`stylus redraft`)** (with a hard ban on manual `(...)` parenthetical patching), passes optional preceding-paragraph context via Comet 4.0's native `### PREV_END` continuity protocol, verifies 100% `ENTAILED` claim fidelity against the deterministic 12-alert audit checklist, and closes the compile loop via `stylus check-build` → `stylus render-pages`.
 2. **Deterministic Guardrail Layer (`stylus` CLI + `stylus-mcp` server, 13 tools)** — Zero LLM guesswork on structure, math, or citations:
    - **Auto-Environment, Hardware & Persistent Config Detection (`stylus detect-env`)**: detects workspace mode (`draft_only`, `physanchor_static`, `physanchor_full`), `.asr-rules.yaml`, PDF renderers (`pdftoppm` / `mutool` / `pypdfium2` / `fitz`), OS/architecture, GPU vendor & VRAM (**NVIDIA CUDA** via `nvidia-smi`, **AMD/Intel Vulkan** discrete GPUs via Windows DXGI / `vulkaninfo` / Linux DRM sysfs, or **Apple Silicon** Metal RAM), `llama-server` & `--list-devices` enumeration (`llama_devices`), persistent user/plugin config (`user_config_path`, `calibrated_device`, `calibrated_ngl`, cross-workspace `local_models` resolution), recommended backend/quant/preset, and live `llama-server`, Google Colab CLI, or Hugging Face Spaces endpoints.
-   - **Multi-File Whole-Manuscript Scanner (`stylus scan-paper`)**: recursively resolves `\input`/`\include` + custom preamble macros uniformly across Main Text, Appendix, and Supplemental Material (`--sm`) for **Layer A** (symbol first-use definitions, main-text acronym reset independent of Abstract, 4-category jargon triage including R12 non-academic engineering wording & R13 internal shorthand IDs, Main↔SM notation divergence checks, optional `.asr-rules.yaml`), **Layer B** (section/`\letterhead` tree, buried main results, formalism walls, SM bloat/dependence), and **Layer C** (figure captions, missing assets, subfigure label consistency, PDF readiness), exporting `paper_context.json`.
-   - **PDF Page Renderer (`stylus render-pages`)**: renders compiled PDF pages to PNGs for multimodal equation-overflow, table-clipping, and figure-legibility inspection (zero color policing).
+   - **Multi-File Whole-Manuscript Scanner (`stylus scan-paper --profile auto|prl_main|sm_appendix`)**: recursively resolves `\input`/`\include` + custom preamble macros uniformly across Main Text, Appendix, and Supplemental Material (`--sm`) for **Layer A** (symbol first-use definitions, `ONCE_USED_SYMBOL_OR_TERM`, `ABSTRACT_SYMBOL_BUDGET`, main-text acronym reset independent of Abstract, 5-category jargon triage including R12 non-academic wording, R13 internal shorthand IDs, and `COINED_PHYSICS_TERM`, Main↔SM notation divergence checks, optional `.asr-rules.yaml`), **Layer B** (section/`\letterhead` tree, buried main results, formalism walls, `CONCEPT_DENSITY_ALERT`, `SENTENCE_LOAD_METRICS`, `CORE_SYMBOL_ANCHOR_AUDIT` / `BURIED_CORE_SYMBOL`, `INTER_PARAGRAPH_COHESION_CHECK`, dual-mode `UNSPECIFIC_SM_CITE` & SM readability rules), and **Layer C** (figure captions, missing assets, subfigure label consistency, PyMuPDF `PDF_TEXT_VS_CAPTION_SYNC`), exporting `paper_context.json`.
+   - **PDF Page Renderer (`stylus render-pages`)**: renders compiled PDF pages to PNGs with optional PyMuPDF text extraction (`--extract-text`) and **Layer V1 + V2** visual architecture review protocol (`VISUAL_HIERARCHY`, `SELF_EVIDENCE_AND_LEGEND_TAX`, `MINIMAL_DATA_FOCUS`, `CROSS_PANEL_ENCODING_CONSISTENCY`; zero color policing).
    - **Lossless LaTeX/Markdown Masker (`stylus mask` / `unmask`)**: brace-balanced placeholders (`<DMATH_k>`, `<MATH_k>`, `<CITE_k>`, `<REF_k>`, `<LABEL_k>`, `<MACRO_k>`, `<NUM_k>`, `<COMMENT_k>`) shared identically between training preprocessing and inference (UTF-8 and LF/CRLF safe).
    - **Transparent Term & Auto-Premise Locking (`[[...]]` / `[LOCKED_TERMS]` / `--auto-lock-premises`)**: locks exact proper nouns and precision physics qualifiers (e.g., `[[Lieb--Schultz--Mattis]]`, `multiplicity-free`, `variational`, `upper bound`, `whenever`), strips markers to plain English *before* the 12B Brush (zero OOD tokens), canonically restores exact spelling/hyphens post-generation (`canonical_restorations`), and hard-enforces presence via `MISSING_LOCKED_TERM` in `stylus audit`.
-   - **Step-1 Skeleton Gate (`stylus check-skeleton`)**: blocks Original → Skeleton drift (100% entity conservation, transparent `[[...]]` extraction, drift alerts, input vague-phrase surfacing).
+   - **Step-1 Skeleton Gate (`stylus check-skeleton`)**: blocks Original → Skeleton drift (100% entity conservation, transparent `[[...]]` extraction, Phase 1.5 `(b)/(d)` structural flags & `[weight: core|context|cut_candidate]` two-step pruning support, drift alerts, input vague-phrase surfacing).
    - **Fidelity-Tiered Style-First Drafting, Guided Redraft & 8 GB Batch SM (`stylus draft` / `redraft` / `draft-batch`)**: ranks candidates strictly by `(fidelity_tier, style_penalty, ...)` so Tier-0 zero-drift candidates always beat smoother drifting Tier-2 candidates; enforces `1.50×` long-parenthetical penalty, deterministic 5-gram `prev_bleed_overlap` + `inert_prev_token_leak` Tier-2 guards for Comet 4.0's native `### PREV_END` continuity (`--prev-paragraph` / `--prev-file`), automatic or explicit guided redraft (`stylus redraft --missing-premise ... --forbidden-term ...`), dynamic `n_predict` + adaptive `2 → 4` waves + bounded-concurrency `stylus draft-batch`, Mixed-Adapter Best-of-N (`--mix prb_prx:2,prl:2`), and `llama-server` runtime additive multi-LoRA (`lora_adapters`).
    - **Context-Aware Cross-Step Audit (`stylus audit --context`)**: order-independent LaTeX/BibTeX/ref/label/macro/number conservation, **12 deterministic drift alerts (9 high-risk hard-blockers)** (`NEGATION_SHIFT`, `QUANTIFIER_SHIFT`, `DROPPED_CONDITION`, negation-aware `CERTAINTY_INFLATION`, `SIGN_OR_BOUND_SHIFT`, `MISSING_LOCKED_TERM`, `MISSING_MATH_QUALIFIER`, `CONCEPT_SUBSTITUTION`, `ENTITY_BINDING_SHIFT`, plus `PAREN_PATCH_REGRESSION`, `MISSING_TERMS`, `DEPRECATED_TERM_RETAINED`), `fidelity_passed` + actionable `missing_premises` output, advisory readability + `.asr-rules.yaml` lint, optional `physanchor lint`, and structured sentence/bullet `claim_checklist`.
-   - **Compile-Loop LaTeX Regression Checker (`stylus check-build`)**: deterministic `.log` parser (`--log-only` default) and optional local compiler (`--run-build` via `latexmk`/`pdflatex`/`xelatex`/`lualatex`) catching TeX errors, undefined refs/citations, multiply-defined labels, overfull `\hbox` (`>=5` pt default), and journal page limits (`--page-limit 4` for PRL), emitting `suggested_render_pages` for targeted `stylus render-pages` verification.
+   - **Compile-Loop LaTeX Regression Checker (`stylus check-build`)**: deterministic `.log` parser (`--log-only` default) and optional local compiler (`--run-build` via `latexmk`/`pdflatex`/`xelatex`/`lualatex`) catching TeX errors, undefined refs/citations, multiply-defined labels, overfull `\hbox` (`>=5` pt default), journal page limits (`--page-limit 4` for PRL), and `EXTREF_BINDING_AND_BUNDLE_FRESHNESS` (`\declareexternalref` vs partner `.aux`, stale `submission/*_arxiv.tex`), emitting `suggested_render_pages` for targeted `stylus render-pages` verification.
 3. **Small Local or Cloud Model (Brush — Comet 4.0)** — 1 shared **`google/gemma-4-12B` Base** model (Apache-2.0, **never `-it`**) + lightweight `r=16` f16 GGUF LoRA adapters (**`Comet-4.0-L-12B`** & **`Comet-4.0-B-12B`**) configured in [`configs/styles.yaml`](configs/styles.yaml).
 
 ---
@@ -133,7 +133,7 @@ Install globally as a `uv` tool (works from any manuscript directory out of the 
 
 ```bash
 uv tool install git+https://github.com/Misaka16384/stylus.git
-stylus --version   # Stylus 5.0.0 (Comet-4.0-L-12B / Comet-4.0-B-12B)
+stylus --version   # Stylus 5.1.0 (Comet-4.0-L-12B / Comet-4.0-B-12B)
 stylus --help
 ```
 
@@ -486,11 +486,11 @@ stylus install-agent [--agent auto|claude|antigravity|codex|cursor|copilot|winds
 ### Phase 1 — Whole-Manuscript Macro Review (Layers A + B + C, Main + Appendix + SM)
 
 ```bash
-# Multi-file LaTeX scan (+ optional Supplemental Material & .asr-rules.yaml) and paper_context.json export
-stylus scan-paper main.tex [--sm supplement.tex] [--rules .asr-rules.yaml] --export-context paper_context.json [--json | --no-json]
+# Multi-file LaTeX scan (+ optional Supplemental Material, dual-mode profile & .asr-rules.yaml) and paper_context.json export
+stylus scan-paper main.tex [--sm supplement.tex] [--rules .asr-rules.yaml] [--profile auto|prl_main|sm_appendix] --export-context paper_context.json [--json | --no-json]
 
-# Render compiled PDF pages to PNGs for multimodal layout, equation-overflow & figure legibility review (zero color policing)
-stylus render-pages main.pdf --out ./_asr_pages [--pages 1-8] [--dpi 150] [--max-pages 20] [--json | --no-json]
+# Render compiled PDF pages to PNGs (+ PyMuPDF text extraction & Layer V2 checklist) for multimodal layout & figure readability review
+stylus render-pages main.pdf --out ./_asr_pages [--pages 1-8] [--dpi 150] [--max-pages 20] [--extract-text | --no-extract-text] [--json | --no-json]
 ```
 
 > **Optional Group / Project Rulebook (`.asr-rules.yaml`):** Copy [`configs/rules/group_rules.example.yaml`](configs/rules/group_rules.example.yaml) to `.asr-rules.yaml` in your manuscript directory (or a parent folder) to add optional group-specific conventions (`banned_phrases`, `preferred_terms`, `known_acronyms`, `known_symbols`, `allowed_compounds`, `allowed_jargon`, `notation_rules.uppercase_dimension_d`, `notation_rules.max_chained_equalities`). Without `.asr-rules.yaml`, only universal scientific readability defaults apply.
@@ -536,7 +536,7 @@ stylus audit --original draft.tex --candidate cand.tex --skeleton skeleton.txt -
 
 # Standalone masked hard-gate check (exit 2 on fail) & advisory universal readability + `.asr-rules.yaml` lint
 stylus validate --source skeleton_masked.txt --candidate cand_masked.txt --style prl
-stylus lint cand.tex [--masked] [--context paper_context.json] [--rules .asr-rules.yaml] [--known-acronyms "MPS,DMRG"]
+stylus lint cand.tex [--masked] [--context paper_context.json] [--rules .asr-rules.yaml] [--known-acronyms "MPS,DMRG"] [--profile auto|prl_main|sm_appendix] [--role abstract|intro|setup|derivation|result|discussion] [--abstract | --no-abstract]
 ```
 
 ### Compile-Loop Gate & Post-Section Refresh (`stylus check-build`)
@@ -601,9 +601,9 @@ stylus-mcp [--config path/to/styles.yaml]   # or set STYLUS_CONFIG / ASR_CONFIG=
 |---|---|---|
 | `detect_environment` | `(workspace_dir=".", check_server=True)` | Detect workspace mode, `.asr-rules.yaml`, PDF renderer, OS/backend context & server health/LoRAs |
 | `list_styles` | `()` | List configured journal styles (`prl`, `prb_prx`) and `lora_id` metadata |
-| `scan_latex_paper` | `(main_tex, sm_tex=None, rules_path=None, export_context=None)` | Whole-manuscript multi-file Layer A+B+C diagnostic scan across Main + Appendix + SM (incl. R12/R13 & SM notation divergence) + `paper_context.json` export |
-| `render_pdf_for_visual_review` | `(pdf_path, out_dir, pages=None, dpi=150, max_pages=20)` | Render compiled PDF pages to PNGs for multimodal layout, typesetting & figure readability inspection |
-| `check_latex_build` | `(tex_path, run_build=False, engine="auto", overfull_threshold_pt=5.0, page_limit=None, timeout_seconds=120)` | Compile-loop & `.log` regression check (TeX errors, undefined refs/citations, overfull `\hbox`, page limits & `suggested_render_pages`) |
+| `scan_latex_paper` | `(main_tex, sm_tex=None, rules_path=None, export_context=None, profile="auto")` | Whole-manuscript multi-file Layer A+B+C diagnostic scan across Main + Appendix + SM (incl. cognitive density, abstract symbol budget, coined terms, cohesion, dual-mode SM rules, `PDF_TEXT_VS_CAPTION_SYNC`) + `paper_context.json` export |
+| `render_pdf_for_visual_review` | `(pdf_path, out_dir, pages=None, dpi=150, max_pages=20, extract_text=True)` | Render compiled PDF pages to PNGs with PyMuPDF text extraction and Layer V1 + V2 visual architecture review protocol |
+| `check_latex_build` | `(tex_path, run_build=False, engine="auto", overfull_threshold_pt=5.0, page_limit=None, timeout_seconds=120)` | Compile-loop & `.log` regression check (TeX errors, undefined refs/citations, overfull `\hbox`, page limits, external-ref binding & submission bundle freshness, `suggested_render_pages`) |
 | `physanchor_to_skeleton` | `(toml_path, node_ids=None, role="derivation", transition="", include_closure=True, eval_json=None, allow_refuted=False)` | *(Optional)* Project a PhysAnchor subgraph into Paragraph Skeleton IR |
 | `check_skeleton_draft` | `(original, skeleton, variant="auto", context_path=None, rules_path=None)` | Step-1 gate: verify Original → Skeleton entity conservation, transparent `[[...]]` locks, drift alerts & input vague phrases |
 | `draft_latex_paragraph` | `(skeleton, style="prl", n=4, seed=42, context_path=None, rules_path=None, selection_mode="style_first", mix=None, locked_terms=None, top_k=None, original=None, must_preserve=None, forbidden_terms=None, max_words=None, adaptive_waves=False, auto_redraft=True, auto_lock_premises=True, prev_paragraph=None)` | Step-2 Brush: Extract Locks & Auto-Premises → Mask (+ Comet 4.0 `### PREV_END`) → Single/Mixed Best-of-N (+ Adaptive Waves & Auto-Redraft) → Fidelity-Tiered Style-First Rank (incl. 5-gram `prev_bleed` Tier-2 guard) → Canonical Restoration & Unmask |
@@ -611,7 +611,7 @@ stylus-mcp [--config path/to/styles.yaml]   # or set STYLUS_CONFIG / ASR_CONFIG=
 | `draft_latex_batch` | `(items, style="prb_prx", n=4, seed=42, concurrency=None, adaptive_waves=True, wave_size=2, auto_redraft=True, context_path=None, rules_path=None)` | Bounded-concurrency batch drafting for multi-paragraph sections & SM on 8 GB GPUs (with per-item `prev_paragraph`, dynamic `n_predict`, and adaptive early-stop) |
 | `validate_latex_draft` | `(skeleton, candidate, style="prl")` | Single-pair deterministic hard-gate & epistemic warning check |
 | `audit_latex_rewrite` | `(original, candidate, skeleton=None, style="prl", physanchor_toml=None, known_acronyms=None, context_path=None, rules_path=None, locked_terms=None, strict_alerts=True)` | Step-3 cross-step audit: entity conservation, 12 drift alerts (9 high-risk hard-blockers), `fidelity_passed`, actionable `missing_premises`, readability + rules lint, optional `physanchor lint`, `claim_checklist` |
-| `mentor_lint_draft` | `(text, known_acronyms=None, context_path=None, rules_path=None)` | Standalone advisory universal readability (incl. R12/R13) & optional `.asr-rules.yaml` lint |
+| `mentor_lint_draft` | `(text, known_acronyms=None, context_path=None, rules_path=None, profile="prl_main", role=None, is_abstract=False)` | Standalone advisory universal readability (incl. R12/R13, cognitive density, sentence load, coined terms, Phase 1.5 scope/hedge checks) & optional `.asr-rules.yaml` lint |
 
 ---
 

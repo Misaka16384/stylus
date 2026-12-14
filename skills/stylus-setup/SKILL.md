@@ -1,7 +1,7 @@
 ---
 name: stylus-setup
 description: >-
-  First-time onboarding and hardware triage for Stylus (v5.0.0): detect OS,
+  First-time onboarding and hardware triage for Stylus (v5.1.0): detect OS,
   GPU vendor/VRAM (NVIDIA CUDA, AMD/Intel Vulkan) or Apple Silicon RAM, llama-server
   devices & persistent calibrated config, Colab CLI, and installed coding agents; clarify
   that Phase 1 whole-manuscript review needs zero GPU; and guide the user step-by-step to
@@ -10,7 +10,7 @@ description: >-
 license: Apache-2.0
 compatibility: Requires Python >=3.11 and uv (or pip) for stylus CLI / stylus-mcp.
 ---
-# Stylus Setup (v5.0.0) — First-Time Onboarding & Hardware Triage
+# Stylus Setup (v5.1.0) — First-Time Onboarding & Hardware Triage
 
 Guide a first-time Stylus user from zero to productive in under a minute. Always detect the local environment first, lead with zero-GPU immediate value, and recommend the single best compute path for their hardware without dumping every backend at once.
 

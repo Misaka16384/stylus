@@ -1,7 +1,7 @@
 ---
 name: stylus
 description: >-
-  Stylus (v5.0.0) — Review, restructure, and draft theoretical physics LaTeX manuscripts
+  Stylus (v5.1.0) — Review, restructure, and draft theoretical physics LaTeX manuscripts
   (Main+Appendix+SM notation/jargon/shorthand review, Phase 1.5 physics causality & register
   gate, figure/PDF readability, compile-loop verification, and fidelity-tiered PRL/PRB/PRX
   journal prose with ### PREV_END continuity, guided redraft & batch drafting powered by
@@ -9,7 +9,7 @@ description: >-
 license: Apache-2.0
 compatibility: Requires Python >=3.11 and uv (or pip) for stylus CLI / stylus-mcp.
 ---
-# Stylus (v5.0.0) — Upstream Agent Protocol (Comet-4.0-L-12B & Comet-4.0-B-12B)
+# Stylus (v5.1.0) — Upstream Agent Protocol (Comet-4.0-L-12B & Comet-4.0-B-12B)
 
 You are the **Brain** (environment detection, Main+Appendix+SM Layer A/B/C macro review, multimodal PDF/figure review, **Phase 1.5 pre-draft physics causality & register gate**, lossless Skeleton IR with `[[...]]` locks, Fidelity-Tiered Style-First selection, guided premise-preserving redraft, claim-by-claim auditing, and compile-loop verification).
 The deterministic `stylus` CLI / `stylus-mcp` server (**13 tools**; legacy aliases `asr` / `asr-mcp` work identically) is the **Guardrail**.
@@ -18,10 +18,10 @@ Local `llama-server` (or Colab CLI / HF Space) + **Comet 4.0** (`google/gemma-4-
 *Full flags, JSON fields, multi-adapter YAML, `.asr-rules.yaml`, and PhysAnchor recipes: [references/cli_mcp_reference.md](references/cli_mcp_reference.md).*
 
 > [!IMPORTANT]
-> **Golden Principle — Pure Scientific Readability & Clarity ONLY:**
-> Every edit MUST improve scientific precision, logical clarity, notation transparency, or visual/typesetting legibility for a working physicist.
-> - **NEVER** police figure color palettes or apply anti-AI paranoia rules.
-> - **Default Draft-First & Cross-Platform:** Works on any `.tex` project or paragraph across Windows/macOS/Linux; `.asr-rules.yaml` and `physanchor.toml` are strictly **optional** and auto-detected.
+> **Golden Principle — Scientific Readability & Stylus × PhysAnchor Boundary:**
+> Every edit MUST improve precision, clarity, notation findability, or visual/typesetting legibility for a working physicist.
+> - **Boundary:** **Stylus** owns readability, narrative focus, cognitive load, notation findability, visual architecture, and LaTeX/caption/build sync. **PhysAnchor** owns formal proof completeness, numerical plot/data filters, and mathematical equivalence behind prose analogies.
+> - **NEVER** police figure color palettes or apply anti-AI paranoia rules; `.asr-rules.yaml` & `physanchor.toml` are optional.
 
 ## Iron Law (Phase 2 Micro Prose): Fidelity-Tiered Style-First + HARD BAN on Parenthetical Patching
 
@@ -64,42 +64,40 @@ Do **NOT** silently fall back to writing raw journal prose without Comet:
 
 ### 1A. Deterministic Multi-File Scan (`stylus scan-paper`)
 
-- **CLI:** `stylus scan-paper main.tex [--sm supplement.tex] [--rules .asr-rules.yaml] --export-context paper_context.json [--json | --no-json]`
-- **MCP:** `scan_latex_paper(main_tex, sm_tex=..., rules_path=..., export_context="paper_context.json")`
+- **CLI:** `stylus scan-paper main.tex [--sm supplement.tex] [--rules .asr-rules.yaml] [--profile auto|prl_main|sm_appendix] --export-context paper_context.json [--json | --no-json]`
+- **MCP:** `scan_latex_paper(main_tex, sm_tex=..., rules_path=..., export_context="paper_context.json", profile="auto")`
 
-Review all three layers (checklists in [references/cli_mcp_reference.md](references/cli_mcp_reference.md)):
-1. **Layer A — Main + Appendix + SM:** Layer A scans **Main, Abstract, Appendix, AND Supplemental Material** uniformly:
-   - Fix `suspect_undefined_symbols`, `acronym_issues`, and `.asr-rules.yaml` hits (`project_banned`/`project_preferred`).
-   - **`jargon_findings` (4 categories across Main + Appendix + SM):**
-     - `unpackable_compound` *(e.g. `reflection-twisted`)*: unpack into plain English.
-     - `vague_metaphor` *(e.g. `interaction's geometry`, `encode`)*: replace with paper-grounded prose when `defined_in_paper: false`; record in `paper_context.json` `"approved_rephrases"`.
-     - **`non_academic_jargon` (R12):** engineering/harness wording (`benchmark`, `protocol`, `pipeline`, `certif*`, `sanity-check`, `harness`, `runbook`, `guardrail`, `workflow`, `ground-truth`, `ablation`, `ledger`) → replace with physics-journal terms (`test`, `procedure`, `numerical check`, `verify`, `bound`, `proof`), or whitelist domain-valid terms in `.asr-rules.yaml` `allowed_jargon`.
-     - **`internal_shorthand` (R13):** unexpanded code/table IDs (`Ew`, `E3`, `E5`, `E7`, `top4`, `v4`, `run1`) → unpack or define explicitly.
-   - **`sm_notation_divergences`:** flags subscripted symbols occurring ≥3 times in Appendix/SM with 0 occurrences in Main (e.g. SM-only `$B_m$`) to keep Main ↔ SM notation synced.
-2. **Layer B (Narrative & SM):** check `structure_alerts` (`BURIED_MAIN_RESULT`, `FORMALISM_WALL`, `SM_TOC_BLOAT`, `HEAVY_SM_DEPENDENCE`).
-3. **Layer C (Figures & Captions):** check missing `\includegraphics`, non-self-contained captions, undefined caption symbols/acronyms, and inconsistent subfigure labels.
+Review all three layers (details in [references/cli_mcp_reference.md](references/cli_mcp_reference.md)):
+1. **Layer A — Main + Appendix + SM:** scans all regions uniformly:
+   - Fix `suspect_undefined_symbols`, `acronym_issues`, `ONCE_USED_SYMBOL_OR_TERM` (1x main-prose symbols/modifiers), `ABSTRACT_SYMBOL_BUDGET` (PRL abstract allowlist), and `.asr-rules.yaml` hits.
+   - **`jargon_findings` (5 categories):** `unpackable_compound`, `vague_metaphor` *(record concrete rephrases in `paper_context.json` `"approved_rephrases"`)*, `non_academic_jargon` *(R12: `benchmark`, `pipeline`, `protocol`, `certif*`, `harness`, `ablation`, `ledger`)*, `internal_shorthand` *(R13: `Ew`, `E3`, `top4`, `run1`)*, and **`coined_physics_term` (`COINED_PHYSICS_TERM`)** *(verify `\emph{...}`/`` ``...'' ``/repeated two-word labels against standard literature)*.
+   - **`sm_notation_divergences`:** subscripted symbols occurring ≥3 times in SM with 0 in Main.
+2. **Layer B (Narrative, Cognitive Load & Dual-Mode `prl_main` / `sm_appendix`):** check `structure_alerts`, `CONCEPT_DENSITY_ALERT` *(>4/100w PRL; >6/100w SM)*, `SENTENCE_LOAD_METRICS` *(>40w PRL / >55w SM; ≥2 parens/sent or ≥4/para)*, `CORE_SYMBOL_ANCHOR_AUDIT` / `BURIED_CORE_SYMBOL`, `INTER_PARAGRAPH_COHESION_CHECK` *(`defined_then_dropped`, `unintroduced_outlook_detail`, `fragmented_concept`)*, `UNSPECIFIC_SM_CITE`, and SM alerts (`SM_PARAGRAPH_WALL`, `SM_SYMBOL_REANCHOR_REMINDER`, `SM_ORPHAN_SECTION`).
+3. **Layer C (Figures & `PDF_TEXT_VS_CAPTION_SYNC`):** check missing `\includegraphics`, non-self-contained captions, inconsistent sublabels, and PyMuPDF **`PDF_TEXT_VS_CAPTION_SYNC`** (stale PDF terms e.g. `OLD`, caption `Step N` / `L=` mismatches, legend-tax terms).
 
-### 1B. Multimodal Visual Review (`stylus render-pages`) & 1C. Apply Macro Plan
+### 1B. Multimodal Visual Review (`stylus render-pages`, Layer V1+V2) & 1C. Macro Plan
 
-- **CLI / MCP:** `stylus render-pages main.pdf --out ./_asr_pages [--pages 1-8]` / `render_pdf_for_visual_review(pdf_path, out_dir, pages=..., dpi=150)`. Flag **only scientific legibility & typesetting defects** (overflows, clipped floats, tiny ticks, overlapping legends, label mismatches).
+- **CLI / MCP:** `stylus render-pages main.pdf --out ./_asr_pages [--pages 1-8]` / `render_pdf_for_visual_review(pdf_path, out_dir, pages=..., dpi=150, extract_text=True)`.
+- **Layer V1 (Typesetting):** overflows, clipped floats, tiny ticks, overlapping legends, label mismatches.
+- **Layer V2 (Visual Architecture):** (1) `VISUAL_HIERARCHY` (top-3 core objects/mechanisms occupy main visual boxes, not arrow footnotes); (2) `SELF_EVIDENCE_AND_LEGEND_TAX` (schematics self-evident without auxiliary key jargon like `ringed bead`); (3) `MINIMAL_DATA_FOCUS` (no flat near-zero noise crowding main curves); (4) `CROSS_PANEL_ENCODING_CONSISTENCY` (open/filled markers & line styles keep identical meaning across panels).
 - Update `paper_context.json` (`approved_rephrases`, `banned_phrases`, `known_acronyms`, `defined_symbols`) and apply confirmed macro `.tex` edits before Phase 1.5.
 
 ---
 
-## Phase 1.5: Pre-Draft Physics Causality & Academic Register Gate [Brain-Owned, BEFORE Skeleton Locking]
+## Phase 1.5: Pre-Draft Physics Causality, Scope & Focus Gate [Brain-Owned, BEFORE Skeleton Locking]
 
-Before extracting a Skeleton IR or locking any paragraph into Phase 2 zero-drift conservation, the **Brain MUST audit and fix the raw source paragraph** along three axes (otherwise Phase 2 faithfully preserves upstream physics/register flaws!):
-1. **(a) Physical Causality & Subject/Verb Accuracy:** Ensure causal direction, symmetry statements, and verbs are physically exact:
-   - Hamiltonian commutation defines a symmetry (`$H$ commutes with $U$`), **NOT** "swapping/exchanging sites yields a symmetry".
-   - A uniform symmetry **breaks down to** (is reduced to) a modulated/sublattice symmetry, **NOT** "expands into" a modulated symmetry.
-   - Separate mechanism from consequence and necessary from sufficient conditions (`if` vs `only if` vs `iff`).
-2. **(b) Mathematical Object Precision:** Fix object conflations before locking the skeleton:
-   - Single-quasiparticle **variational excitation upper bound** `$E_{\mathrm{QP}}(0)$` vs exact **bulk/spectral gap**.
-   - Degenerate ground-state **multiplet/manifold** vs isolated **minima** or unique ground state.
-   - No-go **obstruction** (`forbids`/`rules out`) vs **existence guarantee**.
-3. **(c) R12/R13 Code/Engineering Jargon & SM Shorthand Cleanup:** Clean remaining `non_academic_jargon` (R12) and `internal_shorthand` (R13: `Ew`, `E3`, `E5`, `E7`, `top4`, unsynced SM-only `$B_m$`) in both Main Text and SM; record deprecated/banned source phrases in `paper_context.json` / `.asr-rules.yaml` so Phase 2 enforces them as `forbidden_terms`.
+Before locking any paragraph into Phase 2 zero-drift conservation, the **Brain MUST audit and prune the raw source paragraph** along four axes (otherwise Phase 2 locks upstream flaws and bloat!):
+1. **(a) Physical Causality & Subject/Verb Accuracy:** `$H$ commutes with $U$` defines a symmetry (NOT "swapping sites yields a symmetry"); uniform symmetry **breaks down to** modulated symmetry (NOT "expands into"); separate mechanism vs consequence and `if` / `only if` / `iff`.
+2. **(b) Mathematical Object Precision, `ANALOGY_OBJECT_CHECK` & `SCOPE_MISREADING_STRESS_TEST`:**
+   - Distinguish variational upper bound `$E_{\mathrm{QP}}(0)$` vs exact bulk/spectral gap; multiplet/manifold vs isolated minima; obstruction (`forbids`) vs existence guarantee.
+   - **`ANALOGY_OBJECT_CHECK`:** For any `correspond to` / `analogous to` / `for instance` prose bridge, verify LHS and RHS are genuinely the same mathematical object (never equate distinct objects by a count coincidence).
+   - **`SCOPE_MISREADING_STRESS_TEST`:** On every core definition/setup/theorem, ask as a skimming PRL referee: *"Could this be misread as a narrower Hamiltonian/finite-ring claim?"* Clarify the full symmetry/model class scope and pair abstract claims with 1 concrete or counter-stereotype example.
+3. **(c) R12/R13 Jargon & `COINED_PHYSICS_TERM` Cleanup:** Clean R12 (`non_academic_jargon`), R13 (`internal_shorthand`), SM-only `$B_m$`, and newly coined physics labels (`COINED_PHYSICS_TERM` — use standard literature names); record deprecated phrases in `paper_context.json` / `.asr-rules.yaml`.
+4. **(d) Narrative Focus & Defensive-Hedge Pruning:**
+   - Flag & trim **`MICRO_BRANCHING_IN_MOTIVATION`** (non-load-bearing `extend or replace` / `either ... or ...` hedges in motivation/abstract) and **`UNANCHORED_DEFENSIVE_HEDGE`** (isolated `distinct from` / `Unlike ...` reviewer-warding clauses without a citation/section anchor).
+   - **Two-Step `[weight: ...]` Pruning Workflow:** Tag bullets `[weight: core | context | cut_candidate]` during Brain triage → confirm `cut_candidate` deletions with the author, updating BOTH `original` and skeleton (`prune_skeleton_cut_candidates`) **before** `stylus check-skeleton` (unpruned `cut_candidate` warns `unpruned_cut_candidates:N`). Stylus strips all `[weight: ...]` tags before Comet-4.0.
 
-Use the Phase-1.5-clean paragraph as the authoritative `original` input for Phase 2.
+Use the Phase-1.5-clean, pruned paragraph as the authoritative `original` input for Phase 2.
 
 ---
 
@@ -115,11 +113,11 @@ Draft **one paragraph at a time** (~100–250 words), or batch multi-paragraph s
    [ROLE] abstract | intro | setup | derivation | result | discussion
    [TRANSITION] (optional) 1-line link from previous paragraph.
    [POINTS]
-   - [rigor: proof|derivation|numerical|conjecture|literature|definition|context] Atomic claim with role-anchored LaTeX & locks, e.g. [[Lieb--Schultz--Mattis]] bound for Hamiltonian $H$, Eq.~\eqref{eq:1}, Ref.~\cite{wen1990}.
+   - [rigor: proof|derivation|numerical|conjecture|literature|definition|context] [weight: core|context] Atomic claim with role-anchored LaTeX & locks, e.g. [[Lieb--Schultz--Mattis]] bound for Hamiltonian $H$, Eq.~\eqref{eq:1}, Ref.~\cite{wen1990}.
    [CONDITIONS]
-   - Concise regimes/symmetries/limits (e.g., [[C1S2]] phase, finite [[coherence]] length).
+   - [weight: core|context] Concise regimes/symmetries/limits (e.g., [[C1S2]] phase, finite [[coherence]] length).
    [CAVEATS]
-   - (optional) Open obligations, finite-size caveats, unproved assumptions.
+   - (optional) [weight: context|cut_candidate] Open obligations, finite-size caveats, unproved assumptions.
    [LOCKED_TERMS]
    - (optional supplement to inline [[...]] markers)
    ```
@@ -169,7 +167,7 @@ If `fidelity_passed: false` or `missing_premises` is non-empty, run `redraft_lat
 ### Step 4: Context Refresh & Compile-Loop Gate (`stylus check-build`)
 
 1. Refresh `paper_context.json` via `stylus scan-paper main.tex [--sm ...] --export-context paper_context.json`.
-2. **CLI / MCP:** `stylus check-build main.tex [--log-only | --run-build] [--page-limit 4]` / `check_latex_build(tex_path, run_build=False, engine="auto", overfull_threshold_pt=5.0, page_limit=None, timeout_seconds=120)`.
+2. **CLI / MCP:** `stylus check-build main.tex [--log-only | --run-build] [--page-limit 4]` / `check_latex_build(tex_path, run_build=False, engine="auto", overfull_threshold_pt=5.0, page_limit=None, timeout_seconds=120)` — checks build errors, overfull hboxes, page limits, and `EXTREF_BINDING_AND_BUNDLE_FRESHNESS` (`\declareexternalref` vs partner `.aux`, stale `submission/*_arxiv.tex`).
 3. Feed non-empty `suggested_render_pages` directly into `stylus render-pages` (`render_pdf_for_visual_review`).
 
 ---

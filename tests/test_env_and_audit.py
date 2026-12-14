@@ -32,9 +32,13 @@ from asr.validator import is_negated_in_clause, validate_candidate
 # ---------------------------------------------------------------------------
 
 
-def _make_executable(path: Path, script: str) -> Path:
+def _make_executable(path: Path, script: str, *, win_script: str | None = None) -> Path:
     path.write_text(script, encoding="utf-8")
     path.chmod(path.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
+    if os.name == "nt" and win_script is not None:
+        cmd_path = path.with_suffix(".cmd")
+        cmd_path.write_text(win_script.replace("\r\n", "\n"), encoding="utf-8")
+        return cmd_path
     return path
 
 
@@ -128,10 +132,12 @@ def test_detect_env_physanchor_full_with_stub_cli(
     stub = _make_executable(
         bin_dir / "physanchor",
         "#!/bin/sh\necho 'physanchor 0.4.2'\n",
+        win_script="@echo off\necho physanchor 0.4.2\n",
     )
     llama_stub = _make_executable(
         bin_dir / "llama-server",
         "#!/bin/sh\necho 'llama-server stub'\n",
+        win_script="@echo off\necho llama-server stub\n",
     )
 
     monkeypatch.setenv("PATH", f"{bin_dir}{os.pathsep}{os.environ.get('PATH', '')}")
@@ -140,9 +146,11 @@ def test_detect_env_physanchor_full_with_stub_cli(
     assert rep.mode == "physanchor_full"
     assert rep.physanchor_toml == str(toml.resolve())
     assert rep.physanchor_cli_installed is True
-    assert rep.physanchor_cli_path == str(stub)
+    assert rep.physanchor_cli_path is not None
+    assert Path(rep.physanchor_cli_path).resolve() == stub.resolve()
     assert rep.physanchor_version == "physanchor 0.4.2"
-    assert rep.llama_server_path == str(llama_stub)
+    assert rep.llama_server_path is not None
+    assert Path(rep.llama_server_path).resolve() == llama_stub.resolve()
     assert any("frontier" in step for step in rep.recommended_workflow)
     assert any("--physanchor" in step for step in rep.recommended_workflow)
     assert any("asr draft --style prl|prb_prx --input " in step for step in rep.recommended_workflow)
@@ -166,7 +174,11 @@ def test_detect_env_broken_physanchor_version_never_raises(
     (tmp_path / "physanchor.toml").write_text('project = "demo"\n', encoding="utf-8")
     bin_dir = tmp_path / "bin"
     bin_dir.mkdir()
-    _make_executable(bin_dir / "physanchor", "#!/bin/sh\nexit 1\n")
+    _make_executable(
+        bin_dir / "physanchor",
+        "#!/bin/sh\nexit 1\n",
+        win_script="@echo off\nexit /b 1\n",
+    )
 
     monkeypatch.setenv("PATH", str(bin_dir))
     rep = detect_environment(tmp_path, check_server=False)
@@ -710,6 +722,7 @@ def test_audit_draft_physanchor_lint_fallback_and_stub_execution(
     _make_executable(
         bin_dir / "physanchor",
         "#!/bin/sh\necho \"lint-ok:$*\"\nexit 0\n",
+        win_script="@echo off\necho lint-ok:%*\nexit /b 0\n",
     )
     monkeypatch.setenv("PATH", str(bin_dir))
     r_run = audit_draft(text, text, physanchor_toml=toml)
@@ -1586,6 +1599,71 @@ def test_v43_mandatory_premises_evaluate_drift_and_audit_report_fields() -> None
     assert rep_ok.fidelity_passed is True
     assert rep_ok.high_alert_count == 0
     assert rep_ok.missing_premises == []
+
+
+def test_check_skeleton_drift_extracts_weights_warns_unpruned_and_populates_phase15_flags() -> None:
+    from asr.postprocess import prune_skeleton_cut_candidates
+
+    original = (
+        "We extend or replace uniform symmetry with a modulated symmetry class for $H = H_0 + V$. "
+        "This bosonic modulo-8 law is distinct from the fermionic classification. "
+        "Here the three lifts correspond to three SPTs with an \\emph{edge twist}."
+    )
+    skeleton = (
+        "[ROLE] intro\n"
+        "[POINTS]\n"
+        "- [rigor: derivation] [weight: core] Extend or replace uniform symmetry with a modulated "
+        "symmetry class of $H = H_0 + V$ and its [[edge twist]] lifts.\n"
+        "- [weight: context] [rigor: literature] Three lifts correspond to three SPTs.\n"
+        "[CAVEATS]\n"
+        "- [weight: cut_candidate] This bosonic modulo-8 law is distinct from the fermionic classification.\n"
+    )
+
+    rep = check_skeleton_drift(original, skeleton)
+    assert rep.passed is True
+    assert rep.locked_terms == ["edge twist"]
+    assert rep.weight_summary["core"] == [
+        "Extend or replace uniform symmetry with a modulated symmetry class of $H = H_0 + V$ and its edge twist lifts."
+    ]
+    assert rep.weight_summary["context"] == ["Three lifts correspond to three SPTs."]
+    assert rep.weight_summary["cut_candidate"] == [
+        "This bosonic modulo-8 law is distinct from the fermionic classification."
+    ]
+    assert rep.cut_candidates == rep.weight_summary["cut_candidate"]
+    assert "unpruned_cut_candidates:1" in rep.warnings
+
+    flag_ids = {f["rule_id"] for f in rep.phase15_flags}
+    assert "MICRO_BRANCHING_IN_MOTIVATION" in flag_ids
+    assert "UNANCHORED_DEFENSIVE_HEDGE" in flag_ids
+    assert "ANALOGY_OBJECT_CHECK" in flag_ids
+    assert "COINED_PHYSICS_TERM" in flag_ids
+
+    # Result/setup role triggers SCOPE_MISREADING_STRESS_TEST when no concrete example cue is present
+    rep_result = check_skeleton_drift(
+        "Our theorem holds across the entire symmetry class for $H = H_0 + V$.",
+        "[ROLE] result\n[POINTS]\n- [weight: core] Theorem holds across the entire symmetry class for $H = H_0 + V$.\n",
+    )
+    assert any(f["rule_id"] == "SCOPE_MISREADING_STRESS_TEST" for f in rep_result.phase15_flags)
+
+    # JSON serialization includes weight_summary, cut_candidates, and phase15_flags
+    serialized = json.loads(json.dumps(rep.to_dict()))
+    assert serialized["cut_candidates"] == rep.cut_candidates
+    assert serialized["weight_summary"] == rep.weight_summary
+    assert len(serialized["phase15_flags"]) == len(rep.phase15_flags)
+
+    # Two-step pruning: prune skeleton and update original before locking
+    pruned_skel = prune_skeleton_cut_candidates(skeleton)
+    pruned_orig = (
+        "We generalize uniform symmetry to a modulated symmetry class for $H = H_0 + V$, "
+        "for instance on a mixed chain. Here the three lifts form the \\emph{edge twist} sector."
+    )
+    rep_pruned = check_skeleton_drift(pruned_orig, pruned_skel)
+    assert rep_pruned.passed is True
+    assert rep_pruned.cut_candidates == []
+    assert not any(w.startswith("unpruned_cut_candidates:") for w in rep_pruned.warnings)
+    assert "[CAVEATS]" not in pruned_skel
+    assert "[weight:" not in pruned_skel
+
 
 
 

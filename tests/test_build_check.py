@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 import subprocess
 from pathlib import Path
 from typing import Any
@@ -560,3 +561,235 @@ def test_standalone_fatal_error_without_bang_and_oserror_and_missing_log_after_z
     assert rep_missing.compiled_ok is False
     assert rep_missing.engine == "lualatex"
     assert rep_missing.return_code == 0
+
+
+def test_extref_balanced_aux_macro_def_skip_and_dual_base_input_ok(tmp_path: Path) -> None:
+    (tmp_path / "macros.tex").write_text(
+        r"""
+\makeatletter
+\newcommand{\declareexternalref}[2]{%
+  \@ifundefined{extref@val@#1}{\@namedef{extref@val@#1}{#2}}{}%
+}
+\newcommand{\extref}[1]{%
+  \@ifundefined{r@#1}{\csname extref@val@#1\endcsname}{\ref*{#1}}%
+}
+\newcommand{\wrapext}[1]{\extref{#1}}
+\makeatother
+% \declareexternalref{fig:commented_out}{99}
+% \extref{ghost_in_comment}
+\declareexternalref{thm:main}{1}
+\declareexternalref{fig:fig1}{1}
+\declareexternalref{sm:setup}{S1}
+""",
+        encoding="utf-8",
+    )
+    sec_dir = tmp_path / "sections"
+    sec_dir.mkdir()
+    # Dual-base: sec1 is loaded from root without .tex, and sec1 loads helper relative to sections/
+    # and macros relative to root, plus a benign cycle back to sec1.
+    (sec_dir / "sec1.tex").write_text(
+        "\\input{macros}\n\\input{sub_helper}\n"
+        "See Thm.~\\extref{thm:main} and SM Sec.~\\extref{sm:setup}.\n",
+        encoding="utf-8",
+    )
+    (sec_dir / "sub_helper.tex").write_text(
+        "\\input{sections/sec1.tex}\n"
+        "Also Fig.~\\extref{fig:fig1} (100\\% valid).\n",
+        encoding="utf-8",
+    )
+    main_tex = tmp_path / "main.tex"
+    main_tex.write_text(
+        "\\documentclass{revtex4-2}\n\\input{macros.tex}\n\\begin{document}\n"
+        "\\input{sections/sec1}\n\\end{document}\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "main.log").write_text(CLEAN_PRL_LOG, encoding="utf-8")
+
+    # Nested braces inside the 3rd caption group (`\ref {thm:main}`, `\extref {sm:setup}`)
+    (tmp_path / "main.aux").write_text(
+        r"\newlabel{thm:main}{{1}{3}{Main Theorem}{theorem.1}{}}" "\n"
+        r"\newlabel{fig:fig1}{{1}{2}{Diagram (Theorem~\ref {thm:main}, SM Sec.~\extref {sm:setup})}{figure.1}{}}" "\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "supplement.tex").write_text(
+        "\\documentclass{revtex4-2}\n\\begin{document}\nSM\\end{document}\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "supplement.aux").write_text(
+        r"\newlabel{sm:setup}{{S1}{1}{Setup}{section*.1}{}}" "\n",
+        encoding="utf-8",
+    )
+
+    report = check_latex_build(main_tex, run_build=False, page_limit=4)
+    assert report.status == "ok"
+    assert report.external_ref_issues == []
+    assert report.stale_submission_bundles == []
+    payload = report.to_dict()
+    assert payload["external_ref_issues"] == []
+    assert payload["stale_submission_bundles"] == []
+
+
+def test_extref_orphan_mismatch_and_undeclared_escalate_to_warnings(tmp_path: Path) -> None:
+    (tmp_path / "macros.tex").write_text(
+        r"""
+\declareexternalref{fig:flowchart}{1}
+\declareexternalref{fig:mod8}{99}
+\declareexternalref{sm:setup}{S1}
+""",
+        encoding="utf-8",
+    )
+    main_tex = tmp_path / "main.tex"
+    main_tex.write_text(
+        "\\documentclass{revtex4-2}\n\\input{macros.tex}\n\\begin{document}\n"
+        "Use \\extref{fig:flowchart} and \\extref{sec:never_declared}.\n\\end{document}\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "main.log").write_text(CLEAN_PRL_LOG, encoding="utf-8")
+    (tmp_path / "main.aux").write_text(
+        r"\newlabel{fig:mod8}{{2}{4}{Composite \textbf{clusters} (\ref {thm:main})}{figure.2}{}}" "\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "supplement.tex").write_text(
+        "\\documentclass{revtex4-2}\n\\begin{document}SM\\end{document}\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "supplement.aux").write_text(
+        r"\newlabel{sm:setup}{{S1}{1}{Setup}{section*.1}{}}" "\n",
+        encoding="utf-8",
+    )
+
+    report = check_latex_build(main_tex, run_build=False, page_limit=4)
+    assert report.status == "warnings"
+    kinds = {issue["kind"]: issue for issue in report.external_ref_issues}
+    assert "orphan_external_ref" in kinds
+    assert kinds["orphan_external_ref"]["label"] == "fig:flowchart"
+    assert kinds["orphan_external_ref"]["declared_value"] == "1"
+
+    assert "external_ref_value_mismatch" in kinds
+    assert kinds["external_ref_value_mismatch"]["label"] == "fig:mod8"
+    assert kinds["external_ref_value_mismatch"]["declared_value"] == "99"
+    assert kinds["external_ref_value_mismatch"]["aux_value"] == "2"
+
+    assert "undeclared_extref" in kinds
+    assert kinds["undeclared_extref"]["label"] == "sec:never_declared"
+
+
+def test_partner_aux_missing_guardrail_avoids_false_orphans(tmp_path: Path) -> None:
+    (tmp_path / "macros.tex").write_text(
+        "\\declareexternalref{thm:main}{1}\n"
+        "\\declareexternalref{sm:setup}{S1}\n"
+        "\\declareexternalref{sm:defect}{S4}\n",
+        encoding="utf-8",
+    )
+    main_tex = tmp_path / "main.tex"
+    main_tex.write_text(
+        "\\documentclass{revtex4-2}\n\\input{macros.tex}\n\\begin{document}\n"
+        "See \\extref{sm:setup} and \\extref{sm:defect}.\n\\end{document}\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "main.log").write_text(CLEAN_PRL_LOG, encoding="utf-8")
+    (tmp_path / "main.aux").write_text(
+        r"\newlabel{thm:main}{{1}{3}{Main Theorem}{theorem.1}{}}" "\n",
+        encoding="utf-8",
+    )
+    # Partner supplement.tex exists, but supplement.aux has not been compiled yet
+    (tmp_path / "supplement.tex").write_text(
+        "\\documentclass{revtex4-2}\n\\begin{document}\n"
+        "\\section{Setup}\\label{sm:setup}\n\\section{Defect}\\label{sm:defect}\n"
+        "\\end{document}\n",
+        encoding="utf-8",
+    )
+
+    report = check_latex_build(main_tex, run_build=False, page_limit=4)
+    assert report.status == "warnings"
+    assert all(issue["kind"] != "orphan_external_ref" for issue in report.external_ref_issues)
+    partner_issues = [i for i in report.external_ref_issues if i["kind"] == "partner_aux_missing"]
+    assert len(partner_issues) == 1
+    assert partner_issues[0]["partner_tex"] == "supplement.tex"
+    assert partner_issues[0]["labels"] == ["sm:setup", "sm:defect"]
+
+
+def test_stale_submission_bundles_detected_with_utime(tmp_path: Path) -> None:
+    sec_dir = tmp_path / "sections"
+    fig_dir = tmp_path / "figures"
+    sub_dir = tmp_path / "submission"
+    sub_fig_dir = sub_dir / "figures"
+    sec_dir.mkdir()
+    fig_dir.mkdir()
+    sub_dir.mkdir()
+    sub_fig_dir.mkdir()
+
+    macros_tex = tmp_path / "macros.tex"
+    macros_tex.write_text("% macros\n", encoding="utf-8")
+    sec1_tex = sec_dir / "sec1.tex"
+    sec1_tex.write_text("\\includegraphics{figures/fig1.pdf}\n", encoding="utf-8")
+    supp1_tex = sec_dir / "supp1.tex"
+    supp1_tex.write_text("SM body\n", encoding="utf-8")
+
+    main_tex = tmp_path / "main.tex"
+    main_tex.write_text(
+        "\\documentclass{revtex4-2}\n\\input{macros.tex}\n\\begin{document}\n"
+        "\\input{sections/sec1.tex}\n\\end{document}\n",
+        encoding="utf-8",
+    )
+    supp_tex = tmp_path / "supplement.tex"
+    supp_tex.write_text(
+        "\\documentclass{revtex4-2}\n\\input{macros.tex}\n\\begin{document}\n"
+        "\\input{sections/supp1.tex}\n\\end{document}\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "main.log").write_text(CLEAN_PRL_LOG, encoding="utf-8")
+
+    src_fig1 = fig_dir / "fig1.pdf"
+    src_fig1.write_bytes(b"%PDF-1.4\n")
+    src_fig2 = fig_dir / "fig2.pdf"
+    src_fig2.write_bytes(b"%PDF-1.4\n")
+
+    sub_main = sub_dir / "main_arxiv.tex"
+    sub_main.write_text("% bundled main\n", encoding="utf-8")
+    sub_supp = sub_dir / "supplement_arxiv.tex"
+    sub_supp.write_text("% bundled supp\n", encoding="utf-8")
+    sub_fig1 = sub_fig_dir / "fig1.pdf"
+    sub_fig1.write_bytes(b"%PDF-1.4\n")
+    sub_fig2 = sub_fig_dir / "fig2.pdf"
+    sub_fig2.write_bytes(b"%PDF-1.4\n")
+
+    # Baseline all at t=1000 -> fresh
+    t0 = 1_700_000_000.0
+    for path in (
+        macros_tex,
+        sec1_tex,
+        supp1_tex,
+        main_tex,
+        supp_tex,
+        src_fig1,
+        src_fig2,
+        sub_main,
+        sub_supp,
+        sub_fig1,
+        sub_fig2,
+    ):
+        os.utime(path, (t0, t0))
+
+    fresh_report = check_latex_build(main_tex, run_build=False, page_limit=4)
+    assert fresh_report.status == "ok"
+    assert fresh_report.stale_submission_bundles == []
+
+    # Make figures/fig1.pdf (+120s), sections/supp1.tex (+60s), and figures/fig2.pdf (+90s) newer
+    os.utime(src_fig1, (t0 + 120.0, t0 + 120.0))
+    os.utime(supp1_tex, (t0 + 60.0, t0 + 60.0))
+    os.utime(src_fig2, (t0 + 90.0, t0 + 90.0))
+
+    stale_report = check_latex_build(main_tex, run_build=False, page_limit=4)
+    assert stale_report.status == "warnings"
+    by_bundle = {item["bundle_file"]: item for item in stale_report.stale_submission_bundles}
+
+    assert by_bundle["submission/main_arxiv.tex"]["newer_source"] == "figures/fig1.pdf"
+    assert by_bundle["submission/main_arxiv.tex"]["lag_seconds"] == pytest.approx(120.0, abs=0.1)
+
+    assert by_bundle["submission/supplement_arxiv.tex"]["newer_source"] == "sections/supp1.tex"
+    assert by_bundle["submission/supplement_arxiv.tex"]["lag_seconds"] == pytest.approx(60.0, abs=0.1)
+
+    assert by_bundle["submission/figures/fig1.pdf"]["newer_source"] == "figures/fig1.pdf"
+    assert by_bundle["submission/figures/fig2.pdf"]["newer_source"] == "figures/fig2.pdf"
+    assert by_bundle["submission/figures/fig2.pdf"]["lag_seconds"] == pytest.approx(90.0, abs=0.1)

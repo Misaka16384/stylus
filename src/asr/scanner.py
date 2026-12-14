@@ -42,13 +42,33 @@ from asr.mentor_lint import (
     COMMON_PHYSICS_ACRONYMS,
     NON_ACADEMIC_JARGON_PATTERNS,
     UNIVERSAL_VAGUE_PATTERNS,
+    VALID_LINT_PROFILES,
     _is_jargon_exempt,
     _phrase_pattern,
+    analyze_sentence_load,
+    compute_concept_density,
     find_coined_compounds,
     find_internal_shorthands,
 )
-from asr.pdf_render import detect_pdf_renderer
-from asr.rules import PaperContext, ProjectRules, find_project_rules, load_project_rules
+from asr.pdf_render import (
+    check_pdf_caption_sync,
+    detect_pdf_renderer,
+    expand_symbol_aliases,
+    extract_pdf_text_info,
+)
+from asr.rules import (
+    STANDARD_HYPHEN_TERMS,
+    STANDARD_PHYSICS_PHRASES,
+    TRACKED_GREEK_MACROS,
+    PaperContext,
+    ProjectRules,
+    _symbol_base_stem,
+    check_abstract_symbol_budget,
+    detect_coined_physics_terms,
+    extract_local_symbol_tokens,
+    find_project_rules,
+    load_project_rules,
+)
 
 # ---------------------------------------------------------------------------
 # Regexes & LaTeX primitives
@@ -177,6 +197,18 @@ _LABEL_RE = re.compile(r"\\label\{([^}]+)\}")
 _SUBFIG_PAREN_RE = re.compile(r"\(([a-h])\)")
 _SUBFIG_HALF_RE = re.compile(r"(?<!\()\b([a-h])\)")
 
+_PAR_CMD_RE = re.compile(r"\\par(?![A-Za-z])")
+_PARA_BOUNDARY_BEGIN_RE = re.compile(
+    r"\\begin\{(?:equation|align|alignat|gather|multline|flalign|eqnarray|displaymath|"
+    r"theorem|proposition|lemma|corollary|claim|mainresult|result|definition|notation|"
+    r"convention|example|remark|figure|table|center|abstract)\*?\}|\\\[|\$\$"
+)
+_PARA_BOUNDARY_END_RE = re.compile(
+    r"\\end\{(?:equation|align|alignat|gather|multline|flalign|eqnarray|displaymath|"
+    r"theorem|proposition|lemma|corollary|claim|mainresult|result|definition|notation|"
+    r"convention|example|remark|figure|table|center|abstract)\*?\}|\\\]|\$\$"
+)
+
 
 # ---------------------------------------------------------------------------
 # Dataclasses
@@ -189,6 +221,7 @@ class SourceLine:
     line_no: int
     text: str
     region: str  # "preamble" | "abstract" | "main" | "appendix" | "supplement"
+    paragraph_id: int = 0
 
 
 @dataclass
@@ -234,11 +267,42 @@ class AcronymFinding:
 @dataclass
 class JargonFinding:
     term: str
-    category: str  # "vague_metaphor" | "unpackable_compound" | "non_academic_jargon" | "internal_shorthand" | "project_banned" | "project_preferred"
+    category: str  # "vague_metaphor" | "unpackable_compound" | "non_academic_jargon" | "internal_shorthand" | "coined_physics_term" | "project_banned" | "project_preferred"
     count: int
     defined_in_paper: bool
     locations: list[str] = field(default_factory=list)
     suggestion: str = ""
+
+
+@dataclass
+class OnceUsedFinding:
+    term: str
+    kind: str  # "symbol" | "term"
+    location: str
+    context_snippet: str
+    suggestion: str = (
+        "Appears only once in main prose — replace with plain physical wording "
+        "or move notation to Supplemental Material."
+    )
+
+
+@dataclass
+class CoreSymbolAuditItem:
+    symbol: str
+    occurrences_main: int
+    first_main: str
+    paragraph_word_count: int
+    has_high_visibility_anchor: bool
+    anchor_type: str | None = None
+    buried: bool = False
+
+
+@dataclass
+class CohesionAlert:
+    kind: str  # "defined_then_dropped" | "unintroduced_outlook_detail" | "fragmented_concept"
+    target: str
+    location: str
+    detail: str
 
 
 @dataclass
@@ -261,6 +325,8 @@ class FigureFinding:
     missing_images: list[str] = field(default_factory=list)
     subfigure_styles: list[str] = field(default_factory=list)
     caption_issues: list[str] = field(default_factory=list)
+    pdf_text_preview: str = ""
+    pdf_sync_issues: list[str] = field(default_factory=list)
 
 
 @dataclass
@@ -278,16 +344,24 @@ class PaperScanReport:
     known_acronyms: list[str] = field(default_factory=list)
     jargon_findings: list[JargonFinding] = field(default_factory=list)
     sm_notation_divergences: list[SmNotationDivergence] = field(default_factory=list)
+    once_used_symbols_or_terms: list[OnceUsedFinding] = field(default_factory=list)
+    abstract_symbol_budget: dict[str, Any] = field(default_factory=dict)
     # Layer B
     sections: list[SectionNode] = field(default_factory=list)
     structure_summary: dict[str, Any] = field(default_factory=dict)
     structure_alerts: list[str] = field(default_factory=list)
+    core_symbol_audit: list[CoreSymbolAuditItem] = field(default_factory=list)
+    cohesion_alerts: list[CohesionAlert] = field(default_factory=list)
+    paragraph_load_alerts: list[dict[str, Any]] = field(default_factory=list)
+    sentence_load_alerts: list[dict[str, Any]] = field(default_factory=list)
+    sm_readability_alerts: list[dict[str, Any]] = field(default_factory=list)
     # Layer C
     figures: list[FigureFinding] = field(default_factory=list)
     visual_review_readiness: dict[str, Any] = field(default_factory=dict)
     # Summary
     total_word_counts: dict[str, int] = field(default_factory=dict)
     macro_review_protocol: str = ""
+    profile: str = "auto"
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -387,10 +461,20 @@ def _expand_tex_file(
 
     raw_text = resolved.read_text(encoding="utf-8-sig", errors="replace").replace("\r\n", "\n").replace("\r", "\n")
     out: list[SourceLine] = []
+    state.setdefault("paragraph_id", 1)
+    state.setdefault("para_has_content", False)
+
+    def _bump_para() -> None:
+        if state.get("para_has_content"):
+            state["paragraph_id"] = int(state["paragraph_id"]) + 1
+            state["para_has_content"] = False
+
+    _bump_para()
 
     for lineno, raw_line in enumerate(raw_text.splitlines(), start=1):
         line = _strip_tex_comment(raw_line)
         if not line.strip():
+            _bump_para()
             continue
 
         # Track region transitions for main manuscript and standalone SM files
@@ -414,7 +498,20 @@ def _expand_tex_file(
         if inputs:
             non_input = _INPUT_RE.sub("", line).strip()
             if non_input:
-                out.append(SourceLine(file=rel_name, line_no=lineno, text=non_input, region=cur_region))
+                if _SECTION_HEAD_RE.search(non_input) or _PARA_BOUNDARY_BEGIN_RE.search(non_input) or _PAR_CMD_RE.search(non_input):
+                    _bump_para()
+                out.append(
+                    SourceLine(
+                        file=rel_name,
+                        line_no=lineno,
+                        text=non_input,
+                        region=cur_region,
+                        paragraph_id=int(state["paragraph_id"]),
+                    )
+                )
+                state["para_has_content"] = True
+                if _SECTION_HEAD_RE.search(non_input) or _PARA_BOUNDARY_END_RE.search(non_input) or _PAR_CMD_RE.search(non_input):
+                    _bump_para()
             for m in inputs:
                 inc_ref = m.group(1).strip()
                 # Skip optional generated status/inventory TeX snippets if missing
@@ -435,8 +532,26 @@ def _expand_tex_file(
                     )
                 )
         else:
-            out.append(SourceLine(file=rel_name, line_no=lineno, text=line, region=cur_region))
+            is_heading = bool(_SECTION_HEAD_RE.search(line))
+            is_begin = bool(_PARA_BOUNDARY_BEGIN_RE.search(line))
+            is_end = bool(_PARA_BOUNDARY_END_RE.search(line))
+            has_par = bool(_PAR_CMD_RE.search(line))
+            if is_heading or is_begin or (has_par and line.lstrip().startswith("\\par")):
+                _bump_para()
+            out.append(
+                SourceLine(
+                    file=rel_name,
+                    line_no=lineno,
+                    text=line,
+                    region=cur_region,
+                    paragraph_id=int(state["paragraph_id"]),
+                )
+            )
+            state["para_has_content"] = True
+            if is_heading or is_end or has_par:
+                _bump_para()
 
+    _bump_para()
     return out
 
 
@@ -889,6 +1004,8 @@ def _scan_jargon_and_rules(
     banned_pats = [(p, _phrase_pattern(p)) for p in (rules.banned_phrases if rules else [])]
     pref_pats = [(old, new, _phrase_pattern(old)) for old, new in (rules.preferred_terms.items() if rules else [])]
 
+    body_lines_for_coined: list[tuple[str, str]] = []
+
     for ln, in_dm in _iter_lines_with_math_state(lines):
         if ln.region not in ("abstract", "main", "appendix", "supplement"):
             continue
@@ -901,6 +1018,7 @@ def _scan_jargon_and_rules(
                 shorthand_locs[tok].append(loc)
             continue
 
+        body_lines_for_coined.append((loc, cleaned_line))
         mres = mask_text(cleaned_line, mask_numbers=True, preserve_comments=False)
         prose = PLACEHOLDER_RE.sub(" PH ", mres.masked)
         raw_math_items = [v for k, v in mres.mapping.items() if k.startswith(("<MATH_", "<DMATH_"))]
@@ -938,6 +1056,15 @@ def _scan_jargon_and_rules(
         for old_t, _new_t, pat in pref_pats:
             if pat.search(prose):
                 pref_locs[old_t].append(loc)
+
+    # 6. P0 Coined physics terms (\emph{...}/``...''/repeated non-standard 2-word modifiers & compounds)
+    joined_body = "\n".join(txt for _loc, txt in body_lines_for_coined)
+    coined_term_items = detect_coined_physics_terms(
+        joined_body,
+        is_raw_latex=True,
+        allowed_compounds=allowed_compounds,
+        allowed_jargon=allowed_jargon,
+    )
 
     findings: list[JargonFinding] = []
     for term, locs in sorted(non_acad_locs.items(), key=lambda kv: (-len(kv[1]), kv[0])):
@@ -994,6 +1121,26 @@ def _scan_jargon_and_rules(
                     suggestion="Unpack into a natural English prepositional/relative phrase unless standard in your subfield.",
                 )
             )
+
+    for citem in sorted(coined_term_items, key=lambda x: (-int(x["count"]), str(x["normalized"]))):
+        term = str(citem["term"])
+        norm = str(citem["normalized"])
+        pat = _phrase_pattern(norm)
+        locs = [loc for loc, txt in body_lines_for_coined if pat.search(txt)]
+        is_def = any(norm in dt for dt in defined_terms_lower)
+        findings.append(
+            JargonFinding(
+                term=term,
+                category="coined_physics_term",
+                count=int(citem["count"]),
+                defined_in_paper=is_def,
+                locations=list(dict.fromkeys(locs))[:6],
+                suggestion=(
+                    f"Candidate non-standard coined physics term '{term}' — verify whether a standard "
+                    "literature name exists rather than coining a new label."
+                ),
+            )
+        )
 
     for phrase, locs in sorted(banned_locs.items(), key=lambda kv: (-len(kv[1]), kv[0])):
         findings.append(
@@ -1314,6 +1461,10 @@ def _scan_figures(
     suspect_symbols: list[SymbolFinding],
     known_acronyms: set[str],
     custom_macros: dict[str, str],
+    *,
+    body_text: str = "",
+    deprecated_terms: set[str] | None = None,
+    run_pdf_sync: bool = False,
 ) -> tuple[list[FigureFinding], set[tuple[str, int]], dict[str, Any]]:
     # Rebuild per-file text to match multi-line figure environments accurately
     by_file: dict[str, list[SourceLine]] = defaultdict(list)
@@ -1359,8 +1510,9 @@ def _scan_figures(
                     cap_text = extracted[0].strip()
                     cap_start = fm.start(2) + cap_m.start()
                     cap_end = fm.start(2) + extracted[1]
-                    for start_off, lno in line_starts:
-                        if cap_start <= start_off <= cap_end:
+                    for idx_ls, (start_off, lno) in enumerate(line_starts):
+                        next_off = line_starts[idx_ls + 1][0] if idx_ls + 1 < len(line_starts) else len(joined)
+                        if next_off > cap_start and start_off <= cap_end:
                             caption_line_keys.add((fname, lno))
 
             imgs: list[str] = []
@@ -1410,6 +1562,27 @@ def _scan_figures(
                         f"Caption uses suspect undefined symbol(s): {', '.join(cap_undef_syms[:5])} — ensure caption is self-contained."
                     )
 
+            pdf_preview = ""
+            pdf_sync_issues: list[str] = []
+            if run_pdf_sync:
+                seen_sync: set[str] = set()
+                for img_path in imgs:
+                    if not img_path.lower().endswith(".pdf"):
+                        continue
+                    sync_res = check_pdf_caption_sync(
+                        img_path,
+                        cap_text,
+                        body_text=body_text,
+                        known_acronyms=known_acronyms,
+                        deprecated_terms=deprecated_terms,
+                    )
+                    if not pdf_preview and sync_res.get("pdf_text_preview"):
+                        pdf_preview = str(sync_res["pdf_text_preview"])
+                    for iss in sync_res.get("issues", []):
+                        if iss not in seen_sync:
+                            seen_sync.add(iss)
+                            pdf_sync_issues.append(iss)
+
             figures.append(
                 FigureFinding(
                     label=label,
@@ -1420,6 +1593,8 @@ def _scan_figures(
                     missing_images=missing_imgs,
                     subfigure_styles=styles_here,
                     caption_issues=cap_issues,
+                    pdf_text_preview=pdf_preview,
+                    pdf_sync_issues=pdf_sync_issues,
                 )
             )
 
@@ -1434,6 +1609,7 @@ def _scan_figures(
             pdf_candidates.append(ps)
 
     renderer_name, renderer_target = detect_pdf_renderer()
+    pdf_sync_issue_count = sum(len(f.pdf_sync_issues) for f in figures)
     readiness = {
         "compiled_pdfs": pdf_candidates[:6],
         "pdf_renderer_backend": renderer_name,
@@ -1441,6 +1617,7 @@ def _scan_figures(
         "figure_count": len(figures),
         "inconsistent_subfigure_styles_across_paper": len(all_subfig_styles) > 1,
         "subfigure_styles_seen": sorted(all_subfig_styles),
+        "pdf_sync_issue_count": pdf_sync_issue_count,
         "visual_review_focus": (
             "Pure readability & typesetting ONLY: check equation margin overflows, clipped tables/floats, "
             "illegible small font sizes, overlapping text/legends, and awkward page breaks. "
@@ -1448,6 +1625,1063 @@ def _scan_figures(
         ),
     }
     return figures, caption_line_keys, readiness
+
+
+# ---------------------------------------------------------------------------
+# P0 / Dual-Mode Whole-Manuscript Checks (Once-Used, Abstract Budget, Anchor Audit, Cohesion, Load, SM)
+# ---------------------------------------------------------------------------
+
+_NUMBER_RING_MACROS: frozenset[str] = frozenset({"\\Z", "\\Ftwo", "\\Fp", "\\Fq", "\\ZN"})
+_STD_MATH_COMPOUND_SUFFIXES: frozenset[str] = frozenset(
+    {
+        "dimensional", "site", "sites", "body", "spin", "spins", "fold", "step", "steps",
+        "order", "qubit", "qubits", "qudit", "qudits", "particle", "particles", "cell", "cells",
+        "valued", "indexed", "dependent", "independent", "invariant", "symmetric", "breaking",
+        "broken", "charged", "neutral", "real", "odd", "even", "like", "state", "states",
+        "chain", "chains", "ring", "rings", "sector", "sectors", "component", "parameter",
+        "mode", "point", "prime", "integer", "channel", "block", "loop", "layer", "leg",
+        "band", "sublattice", "term", "terms", "operator", "operators", "cluster", "clusters",
+        "symmetry", "symmetries", "duality", "dual", "self-dual", "spt", "spts",
+    }
+)
+_MATH_PREFIX_COMPOUND_RE = re.compile(r"(<MATH_[1-9]\d*>)-([A-Za-z]+(?:-[A-Za-z]+)*)")
+_OUTLOOK_TITLE_RE = re.compile(r"\b(?:discussion|outlook|conclusion|conclusions|summary)\b", re.IGNORECASE)
+_OUTLOOK_NUMERIC_DETAIL_RE = re.compile(
+    r"(?:\$?\b\d+\$?(?:[\s,\-\u2013\u2014]+(?:and\b)?[\s,\-\u2013\u2014]*\$?\b\d+\$?)*[\s\-]+(?:qubit|qudit|site|spin|node)s?\b)",
+    re.IGNORECASE,
+)
+_SM_CITE_KEY_RE = re.compile(r"\\cite(?:\[([^\]]*)\])?\{([^}]+)\}")
+_SM_LOCATOR_RE = re.compile(
+    r"(?:\b(?:Secs?\.?|Sections?|Eqs?\.?|Equations?|Figs?\.?|Figures?|Tabs?\.?|Tables?|"
+    r"Apps?\.?|Appendices?|Thms?\.?|Theorems?|Lemmas?|Props?\.?|Propositions?|"
+    r"Defs?\.?|Definitions?|Cors?\.?|Corollar(?:y|ies)|Parts?)\b|"
+    r"\\(?:ref|eqref|extref)\b|\bS\d+(?:\.\d+)?\b)",
+    re.IGNORECASE,
+)
+
+
+def _is_number_ring_symbol(sym: str, custom_macros: dict[str, str]) -> bool:
+    if sym in _NUMBER_RING_MACROS:
+        return True
+    if sym.startswith("\\mathbb"):
+        return True
+    exp = custom_macros.get(sym, "").strip()
+    if exp and re.match(r"^\{?\\mathbb\b", exp):
+        return True
+    return False
+
+
+def _resolve_scan_profile(
+    lines: list[SourceLine],
+    profile: str,
+    *,
+    sm_tex: Path | str | None,
+) -> tuple[str, str]:
+    """Return `(effective_report_profile, main_profile)` after validating `profile`."""
+    norm = (profile or "auto").strip().lower()
+    if norm not in VALID_LINT_PROFILES:
+        raise ValueError(
+            f"Invalid profile {profile!r}; expected one of: auto, prl_main, sm_appendix."
+        )
+    if norm != "auto":
+        return norm, norm
+
+    has_main = any(ln.region in ("abstract", "main") for ln in lines)
+    has_sm = any(ln.region in ("appendix", "supplement") for ln in lines)
+    if not has_main and has_sm:
+        return "sm_appendix", "sm_appendix"
+
+    preamble = "\n".join(ln.text for ln in lines if ln.region == "preamble")
+    non_preamble_head = [ln.text for ln in lines if ln.region != "preamble"][:80]
+    all_text_head = preamble + "\n" + "\n".join(non_preamble_head)
+    if sm_tex is None and re.search(
+        r"\\renewcommand\{\\thesection\}\{S|\\begin\{appendix\}|Supplemental\s+Material\s+for:",
+        all_text_head,
+    ):
+        return "sm_appendix", "sm_appendix"
+    is_explicit_prb = bool(
+        re.search(r"\\documentclass\[[^\]]*\b(?:prb|prx|prr)\b", preamble, re.IGNORECASE)
+    ) and not bool(
+        re.search(r"\\documentclass\[[^\]]*\bprl\b", preamble, re.IGNORECASE)
+    )
+    if is_explicit_prb and sm_tex is None:
+        return "prl_main", "prl_main"
+    return "prl_main", "prl_main"
+
+
+def _iter_paragraph_blocks(
+    lines: list[SourceLine],
+    caption_line_keys: set[tuple[str, int]],
+    *,
+    regions: tuple[str, ...],
+) -> list[dict[str, Any]]:
+    """Group non-math, non-float body `SourceLine`s into paragraph blocks with section labels."""
+    annotated = _iter_lines_with_math_state(lines)
+    blocks: list[dict[str, Any]] = []
+    cur_section = "(preamble)"
+    cur_section_idx = 0
+    in_float = False
+    float_file = ""
+
+    grouped: dict[tuple[str, int], dict[str, Any]] = {}
+    order: list[tuple[str, int]] = []
+
+    for ln, in_dm in annotated:
+        if ln.file != float_file:
+            in_float = False
+            float_file = ln.file
+
+        hm = _SECTION_HEAD_RE.search(ln.text)
+        if hm and ln.region != "preamble":
+            extracted = _extract_braced_arg(ln.text, hm.end() - 1)
+            cur_section = extracted[0].strip() if extracted else cur_section
+            cur_section_idx += 1
+
+        if re.search(r"\\begin\{(?:figure|table)\*?\}", ln.text):
+            in_float = True
+            if re.search(r"\\end\{(?:figure|table)\*?\}", ln.text):
+                in_float = False
+            continue
+        if in_float:
+            if re.search(r"\\end\{(?:figure|table)\*?\}", ln.text):
+                in_float = False
+            continue
+
+        if ln.region not in regions or in_dm:
+            continue
+        if (ln.file, ln.line_no) in caption_line_keys:
+            continue
+        # Skip standalone heading/environment boundary lines
+        cleaned = _strip_draft_annotations(ln.text).strip()
+        if not cleaned:
+            continue
+        if re.fullmatch(r"\\(?:letterhead|section|subsection|subsubsection|paragraph)\*?\{[^{}]*\}(?:\{[^{}]*\})?", cleaned):
+            continue
+        if re.fullmatch(r"\\(?:begin|end)\{[^}]+\}(?:\[[^\]]*\])?", cleaned):
+            continue
+        if re.match(
+            r"^\\(?:setcounter|renewcommand|newcommand|providecommand|makeatletter|makeatother|"
+            r"emergencystretch|tableofcontents|clearpage|newpage|part\*?|begingroup|endgroup|"
+            r"squeezetable|maketitle|bibliographystyle|bibliography|input|include)\b",
+            cleaned,
+        ):
+            continue
+        if cleaned in (r"\[", r"\]", "$$", r"\maketitle"):
+            continue
+
+        key = (ln.file, ln.paragraph_id)
+        if key not in grouped:
+            grouped[key] = {
+                "file": ln.file,
+                "paragraph_id": ln.paragraph_id,
+                "region": ln.region,
+                "section": cur_section,
+                "section_idx": cur_section_idx,
+                "start_line": ln.line_no,
+                "lines": [],
+            }
+            order.append(key)
+        grouped[key]["lines"].append(ln)
+
+    for key in order:
+        blk = grouped[key]
+        blk["text"] = "\n".join(_strip_draft_annotations(x.text) for x in blk["lines"])
+        blocks.append(blk)
+    return blocks
+
+
+def _scan_once_used_symbols_or_terms(
+    lines: list[SourceLine],
+    custom_macros: dict[str, str],
+    rules: ProjectRules | None,
+) -> list[OnceUsedFinding]:
+    """Flag main-prose symbols & coined modifiers used exactly 1 time in main text."""
+    known_syms = set(rules.known_symbols) if rules else set()
+    allowed_compounds = set(rules.allowed_compounds) if rules else set()
+    allowed_jargon = {j.strip().lower() for j in (rules.allowed_jargon if rules else []) if j.strip()}
+
+    annotated = _iter_lines_with_math_state(lines)
+    prose_sym_locs: dict[str, list[tuple[str, str]]] = defaultdict(list)
+    dm_sym_counts: Counter[str] = Counter()
+    all_base_counts: Counter[str] = Counter()
+
+    term_locs: dict[str, list[tuple[str, str]]] = defaultdict(list)
+    term_surface: dict[str, str] = {}
+
+    for ln, in_dm in annotated:
+        if ln.region != "main":
+            continue
+        cleaned = _strip_draft_annotations(ln.text)
+        loc = f"{ln.file}:{ln.line_no}"
+
+        if in_dm:
+            for tok in extract_local_symbol_tokens([cleaned], known_symbols=known_syms):
+                dm_sym_counts[tok] += 1
+                all_base_counts[tok[0]] += 1
+            continue
+
+        mres = mask_text(cleaned, mask_numbers=False, preserve_comments=False)
+        for ph, tex in mres.mapping.items():
+            if ph.startswith("<DMATH_"):
+                for tok in extract_local_symbol_tokens([tex], known_symbols=known_syms):
+                    dm_sym_counts[tok] += 1
+                    all_base_counts[tok[0]] += 1
+            elif ph.startswith("<MATH_"):
+                for tok in extract_local_symbol_tokens([tex], known_symbols=known_syms):
+                    all_base_counts[tok[0]] += 1
+                    prose_sym_locs[tok].append((loc, cleaned.strip()[:120]))
+
+        # Terms: coined hyphenated compounds + math-prefixed compounds (\tau-equivariant, *-isomorphism)
+        prose_only = PLACEHOLDER_RE.sub(" PH ", mres.masked)
+        for cmp_tok in find_coined_compounds(prose_only, allowed_compounds=allowed_compounds):
+            norm = cmp_tok.lower()
+            if norm in allowed_jargon:
+                continue
+            term_surface.setdefault(norm, cmp_tok)
+            term_locs[norm].append((loc, cleaned.strip()[:120]))
+
+        for mm in _MATH_PREFIX_COMPOUND_RE.finditer(mres.masked):
+            ph, suffix = mm.group(1), mm.group(2)
+            raw_math = mres.mapping.get(ph, "")
+            inner = raw_math.strip()
+            if inner.startswith("$") and inner.endswith("$"):
+                inner = inner[1:-1].strip()
+            elif inner.startswith(r"\(") and inner.endswith(r"\)"):
+                inner = inner[2:-2].strip()
+            if not inner or len(inner) > 24 or any(op in inner for op in ("=", "<", ">", "\\sum", "\\prod")):
+                continue
+            if suffix.lower() in _STD_MATH_COMPOUND_SUFFIXES:
+                continue
+            surface = f"{inner}-{suffix}"
+            norm = surface.lower()
+            if (
+                norm in STANDARD_HYPHEN_TERMS
+                or norm in STANDARD_PHYSICS_PHRASES
+                or norm in allowed_jargon
+                or norm in {c.lower() for c in allowed_compounds}
+            ):
+                continue
+            term_surface.setdefault(norm, surface)
+            term_locs[norm].append((loc, cleaned.strip()[:120]))
+
+    findings: list[OnceUsedFinding] = []
+    for tok, occs in sorted(prose_sym_locs.items()):
+        if len(occs) != 1 or dm_sym_counts[tok] > 0:
+            continue
+        if tok in _STD_MATH_COMMANDS or tok in known_syms or _is_number_ring_symbol(tok, custom_macros):
+            continue
+        if re.search(r"_\{\s*\}", tok):
+            continue
+        # Require a non-trivial local symbol: subscripted/superscripted, tracked Greek, \mathcal/\mathfrak, or custom macro
+        is_tracked_greek = tok in TRACKED_GREEK_MACROS or any(
+            tok.startswith(g) or f"{{{g}}}" in tok for g in TRACKED_GREEK_MACROS
+        )
+        is_decorated = tok.startswith(("\\mathcal", "\\mathfrak", "\\tilde", "\\widetilde", "\\hat", "\\widehat", "\\bar", "\\overline"))
+        is_custom = tok in custom_macros
+        is_sub_sup = bool(re.search(r"[_^]", tok))
+        if not (is_tracked_greek or is_decorated or is_custom or is_sub_sup):
+            continue
+        # Exempt concrete site indices of frequent Pauli operators (e.g. Z_0, X_1, Z_{j+2})
+        if re.match(r"^[XYZ]'?_", tok) and all_base_counts[tok[0]] >= 3:
+            continue
+        loc, snippet = occs[0]
+        findings.append(
+            OnceUsedFinding(
+                term=tok,
+                kind="symbol",
+                location=loc,
+                context_snippet=snippet,
+            )
+        )
+
+    for norm, occs in sorted(term_locs.items()):
+        if len(occs) != 1:
+            continue
+        loc, snippet = occs[0]
+        findings.append(
+            OnceUsedFinding(
+                term=term_surface[norm],
+                kind="term",
+                location=loc,
+                context_snippet=snippet,
+            )
+        )
+
+    return findings[:60]
+
+
+def _scan_abstract_symbol_budget(
+    lines: list[SourceLine],
+    main_profile: str,
+) -> dict[str, Any]:
+    abs_lines = [
+        cleaned
+        for ln in lines
+        if ln.region == "abstract"
+        for cleaned in [re.sub(r"\\(?:begin|end)\{abstract\}", "", _strip_draft_annotations(ln.text)).strip()]
+        if cleaned
+    ]
+    abs_text = "\n".join(abs_lines).strip()
+    if not abs_text:
+        return {"profile": main_profile, "checked": False, "disallowed_symbols": [], "count": 0, "passed": True}
+    if main_profile != "prl_main":
+        return {"profile": main_profile, "checked": False, "disallowed_symbols": [], "count": 0, "passed": True}
+    disallowed = check_abstract_symbol_budget(abs_text, is_raw_latex=True)
+    return {
+        "profile": main_profile,
+        "checked": True,
+        "disallowed_symbols": disallowed,
+        "count": len(disallowed),
+        "passed": len(disallowed) == 0,
+    }
+
+
+def _symbol_aliases_for_audit(sym: str, custom_macros: dict[str, str]) -> set[str]:
+    aliases = set(expand_symbol_aliases(sym))
+    if sym in custom_macros:
+        aliases |= expand_symbol_aliases(custom_macros[sym])
+    return {a for a in aliases if a}
+
+
+def _scan_core_symbol_anchor_audit(
+    lines: list[SourceLine],
+    root_dir: Path,
+    custom_macros: dict[str, str],
+    caption_line_keys: set[tuple[str, int]],
+    figures: list[FigureFinding],
+) -> list[CoreSymbolAuditItem]:
+    """Audit Top-5 high-frequency main-text symbols for high-visibility first-use anchors."""
+    annotated = _iter_lines_with_math_state(lines)
+    main_counts: Counter[str] = Counter()
+    first_prose_hit: dict[str, tuple[int, SourceLine, str]] = {}
+    first_any_hit: dict[str, tuple[int, SourceLine, str]] = {}
+    display_eq_lines: list[tuple[int, SourceLine, set[str]]] = []
+
+    # Cache figure PDF extracted text + caption text per section/file
+    inline_pdf_texts_by_file: dict[str, list[tuple[int, str]]] = defaultdict(list)
+    for ln in lines:
+        if ln.region != "main":
+            continue
+        for im in _INCLUDEGRAPHICS_RE.finditer(ln.text):
+            resolved = _resolve_graphic_file(im.group(1).strip(), root_dir)
+            if resolved is not None and str(resolved).lower().endswith(".pdf"):
+                info = extract_pdf_text_info(resolved)
+                if info.get("available") and info.get("full_text"):
+                    inline_pdf_texts_by_file[ln.file].append((ln.line_no, str(info["full_text"])))
+
+    fig_texts_by_file: dict[str, list[tuple[int, str]]] = defaultdict(list)
+    for fig in figures:
+        combined_fig_txt = fig.caption_preview + "\n" + fig.pdf_text_preview
+        for img_path in fig.image_paths:
+            if img_path.lower().endswith(".pdf"):
+                info = extract_pdf_text_info(img_path)
+                if info.get("available") and info.get("full_text"):
+                    combined_fig_txt += "\n" + str(info["full_text"])
+        if combined_fig_txt.strip():
+            fig_texts_by_file[fig.file].append((fig.line_no, combined_fig_txt))
+
+    for idx, (ln, in_dm) in enumerate(annotated):
+        if ln.region != "main":
+            continue
+        cleaned = _strip_draft_annotations(ln.text)
+        is_cap = (ln.file, ln.line_no) in caption_line_keys
+
+        if in_dm:
+            syms = _extract_symbols_from_math(cleaned, custom_macros)
+            filtered = [s for s in syms if not _is_number_ring_symbol(s, custom_macros)]
+            display_eq_lines.append((idx, ln, set(filtered)))
+            for s in filtered:
+                main_counts[s] += 1
+                if s not in first_any_hit:
+                    first_any_hit[s] = (idx, ln, s)
+            continue
+
+        mres = mask_text(cleaned, mask_numbers=False, preserve_comments=False)
+        for ph, tex in mres.mapping.items():
+            if not ph.startswith(("<MATH_", "<DMATH_")):
+                continue
+            syms = [
+                s
+                for s in _extract_symbols_from_math(tex, custom_macros)
+                if not _is_number_ring_symbol(s, custom_macros)
+            ]
+            if ph.startswith("<DMATH_"):
+                display_eq_lines.append((idx, ln, set(syms)))
+            for s in syms:
+                main_counts[s] += 1
+                if s not in first_any_hit:
+                    first_any_hit[s] = (idx, ln, tex)
+                if not is_cap and ph.startswith("<MATH_") and s not in first_prose_hit:
+                    first_prose_hit[s] = (idx, ln, tex)
+
+    # Prefer non-trivial domain symbols (custom macros, Greek, decorated, H/O/S/Q) with >=3 main occurrences
+    ranked = [
+        (sym, cnt)
+        for sym, cnt in sorted(main_counts.items(), key=lambda kv: (-kv[1], kv[0]))
+        if cnt >= 3 and sym not in {"X", "Y", "Z"}
+    ][:5]
+    if not ranked:
+        ranked = [
+            (sym, cnt)
+            for sym, cnt in sorted(main_counts.items(), key=lambda kv: (-kv[1], kv[0]))
+            if cnt >= 3
+        ][:5]
+
+    # Map paragraph_id -> lines in main (excluding captions/display-math-only lines)
+    para_lines: dict[tuple[str, int], list[tuple[int, SourceLine]]] = defaultdict(list)
+    for idx, (ln, in_dm) in enumerate(annotated):
+        if ln.region == "main" and not in_dm and (ln.file, ln.line_no) not in caption_line_keys:
+            para_lines[(ln.file, ln.paragraph_id)].append((idx, ln))
+
+    # Map section boundaries in `annotated` for same-section figure lookup
+    sec_id_by_idx: dict[int, int] = {}
+    cur_sec = 0
+    for idx, (ln, _dm) in enumerate(annotated):
+        if _SECTION_HEAD_RE.search(ln.text):
+            cur_sec += 1
+        sec_id_by_idx[idx] = cur_sec
+
+    items: list[CoreSymbolAuditItem] = []
+    for sym, cnt in ranked:
+        hit = first_prose_hit.get(sym) or first_any_hit.get(sym)
+        if hit is None:
+            continue
+        hit_idx, hit_ln, hit_tex = hit
+        loc_str = f"{hit_ln.file}:{hit_ln.line_no}"
+        p_entries = para_lines.get((hit_ln.file, hit_ln.paragraph_id), [(hit_idx, hit_ln)])
+
+        # Compute paragraph word count and word offset before first occurrence
+        para_wc = 0
+        word_offset = 0
+        seen_hit = False
+        for e_idx, e_ln in p_entries:
+            e_clean = _strip_draft_annotations(e_ln.text)
+            mres_e = mask_text(e_clean, mask_numbers=True, preserve_comments=False)
+            if e_idx == hit_idx and not seen_hit:
+                seen_hit = True
+                pos = e_clean.find(hit_tex)
+                prefix_raw = e_clean[:pos] if pos >= 0 else ""
+                pref_m = mask_text(prefix_raw, mask_numbers=True, preserve_comments=False)
+                pref_prose = PLACEHOLDER_RE.sub(" ", pref_m.masked)
+                word_offset = para_wc + len(re.findall(r"[A-Za-z0-9]+", pref_prose))
+            e_prose = PLACEHOLDER_RE.sub(" ", mres_e.masked)
+            para_wc += len(re.findall(r"[A-Za-z0-9]+", e_prose))
+
+        # Check high-visibility anchors
+        anchor_type: str | None = None
+        aliases = _symbol_aliases_for_audit(sym, custom_macros)
+
+        # 1. Display equation in same paragraph or ±2 lines containing/defining symbol
+        for eq_idx, eq_ln, eq_syms in display_eq_lines:
+            if eq_ln.file != hit_ln.file:
+                continue
+            in_same_para = eq_ln.paragraph_id == hit_ln.paragraph_id
+            near_lines = abs(eq_ln.line_no - hit_ln.line_no) <= 2 or abs(eq_idx - hit_idx) <= 4
+            if (in_same_para or near_lines) and (sym in eq_syms or any(a in eq_ln.text for a in aliases)):
+                anchor_type = "display_equation"
+                break
+
+        # 2. Same/adjacent line contains \emph/\textbf or sits inside definition/theorem
+        if anchor_type is None:
+            win_start = max(0, hit_idx - 2)
+            win_end = min(len(annotated), hit_idx + 3)
+            for w_idx in range(win_start, win_end):
+                w_ln = annotated[w_idx][0]
+                if w_ln.file != hit_ln.file:
+                    continue
+                if re.search(r"\\(?:emph|textbf)\{|\\begin\{(?:definition|theorem|proposition|lemma)\*?\}", w_ln.text):
+                    if abs(w_ln.line_no - hit_ln.line_no) <= 1 or w_ln.paragraph_id == hit_ln.paragraph_id:
+                        anchor_type = "definition_or_emphasis"
+                        break
+
+        # 3. Inline/same-section figure PDF text or caption explicitly featuring symbol or Greek Unicode glyph
+        if anchor_type is None:
+            hit_sec = sec_id_by_idx.get(hit_idx, 0)
+            # Check inline PDFs in same file / section
+            for img_lno, pdf_txt in [
+                *inline_pdf_texts_by_file.get(hit_ln.file, []),
+                *fig_texts_by_file.get(hit_ln.file, []),
+            ]:
+                # Match same section or within 25 lines
+                img_idx = next(
+                    (i for i, (xln, _) in enumerate(annotated) if xln.file == hit_ln.file and xln.line_no == img_lno),
+                    None,
+                )
+                same_sec = img_idx is not None and sec_id_by_idx.get(img_idx, -1) == hit_sec
+                if same_sec or abs(img_lno - hit_ln.line_no) <= 25:
+                    if any(
+                        (
+                            re.search(r"\b" + re.escape(a) + r"\b", pdf_txt)
+                            if (a[0].isalnum() and a[-1].isalnum() and len(a) > 1)
+                            else (a in pdf_txt)
+                        )
+                        for a in aliases
+                        if len(a) >= 1 and a not in {"(", ")"}
+                    ):
+                        anchor_type = "figure_anchor"
+                        break
+
+        has_anchor = anchor_type is not None
+        buried = (not has_anchor) and (para_wc > 120) and (word_offset >= 25)
+        items.append(
+            CoreSymbolAuditItem(
+                symbol=sym,
+                occurrences_main=cnt,
+                first_main=loc_str,
+                paragraph_word_count=para_wc,
+                has_high_visibility_anchor=has_anchor,
+                anchor_type=anchor_type,
+                buried=buried,
+            )
+        )
+
+    return items
+
+
+def _scan_inter_paragraph_cohesion(
+    lines: list[SourceLine],
+    custom_macros: dict[str, str],
+    caption_line_keys: set[tuple[str, int]],
+    rules: ProjectRules | None,
+) -> list[CohesionAlert]:
+    """Run `INTER_PARAGRAPH_COHESION_CHECK` (defined_then_dropped, unintroduced_outlook_detail, fragmented_concept)."""
+    blocks = _iter_paragraph_blocks(lines, caption_line_keys, regions=("main",))
+    if not blocks:
+        return []
+
+    known_syms = set(rules.known_symbols) if rules else set()
+    known_acrs = set(COMMON_PHYSICS_ACRONYMS) | (set(rules.known_acronyms) if rules else set())
+    alerts: list[CohesionAlert] = []
+
+    # Pre-compute symbol sets and prose per block
+    block_syms: list[set[str]] = []
+    block_emph_defs: list[set[str]] = []
+    block_numbers: list[set[str]] = []
+    block_acrs: list[set[str]] = []
+    block_defined_acrs: list[set[str]] = []
+
+    for blk in blocks:
+        txt = blk["text"]
+        mres = mask_text(txt, mask_numbers=False, preserve_comments=False)
+        raw_maths = [v for k, v in mres.mapping.items() if k.startswith(("<MATH_", "<DMATH_"))]
+        syms = set(extract_local_symbol_tokens(raw_maths, known_symbols=known_syms))
+        block_syms.append(syms)
+
+        prose_masked = mask_text(txt, mask_numbers=True, preserve_comments=False).masked
+        prose_no_ph = PLACEHOLDER_RE.sub(" PH ", prose_masked)
+        block_numbers.append(set(re.findall(r"\b\d+\b", txt)))
+        block_defined_acrs.append(set(_ACRONYM_DEF_RE.findall(prose_no_ph)))
+        block_acrs.append(
+            {
+                a
+                for a in _ACRONYM_USE_RE.findall(prose_no_ph)
+                if a != "PH" and a not in known_acrs
+            }
+        )
+
+        emphs: set[str] = set()
+        for em in _EXPLICIT_TERM_DEF_CUES_RE.finditer(txt):
+            val = next((g for g in em.groups() if g), "")
+            norm = re.sub(r"\s+", " ", val.strip().lower())
+            if norm and len(norm.split()) >= 2 and norm not in STANDARD_PHYSICS_PHRASES:
+                emphs.add(norm)
+        block_emph_defs.append(emphs)
+
+    # Also collect symbols appearing in display math equations per section_idx so display equations count as uses
+    annotated = _iter_lines_with_math_state(lines)
+    dm_syms_by_sec: dict[int, set[str]] = defaultdict(set)
+    cur_sec_idx = 0
+    for ln, in_dm in annotated:
+        if _SECTION_HEAD_RE.search(ln.text) and ln.region != "preamble":
+            cur_sec_idx += 1
+        if ln.region == "main" and in_dm:
+            dm_syms_by_sec[cur_sec_idx].update(
+                extract_local_symbol_tokens([ln.text], known_symbols=known_syms)
+            )
+
+    # 1. defined_then_dropped
+    seen_dropped: set[str] = set()
+    for i, blk in enumerate(blocks):
+        txt = blk["text"]
+        sec_idx = blk["section_idx"]
+        same_sec_later = [j for j in range(i + 1, len(blocks)) if blocks[j]["section_idx"] == sec_idx]
+        if not same_sec_later:
+            continue
+        all_later_syms: set[str] = set()
+        for j in range(i + 1, len(blocks)):
+            all_later_syms.update(block_syms[j])
+        all_later_syms.update(dm_syms_by_sec.get(sec_idx, set()))
+        all_later_stems = {_symbol_base_stem(s) for s in all_later_syms}
+        # Check symbols introduced with local naming/definition cues in this paragraph
+        mres = mask_text(txt, mask_numbers=False, preserve_comments=False)
+        for ph, tex in mres.mapping.items():
+            if not ph.startswith("<MATH_"):
+                continue
+            pos = mres.masked.find(ph)
+            ctx_win = mres.masked[max(0, pos - 45) : min(len(mres.masked), pos + len(ph) + 45)]
+            has_intro_cue = bool(
+                _EXPLICIT_DEF_CUE_RE.search(ctx_win)
+                or _ROLE_NOUN_BEFORE_RE.search(mres.masked[max(0, pos - 35) : pos].rstrip(" ~"))
+                or re.search(r"\b(?:pins|fixes|yields|gives|assigns)\b", ctx_win, re.IGNORECASE)
+                or any(op in tex for op in ("=", ":=", r"\equiv"))
+            )
+            if not has_intro_cue:
+                continue
+            for sym in extract_local_symbol_tokens([tex], known_symbols=known_syms):
+                if sym in seen_dropped or sym in _STD_MATH_COMMANDS or _is_number_ring_symbol(sym, custom_macros):
+                    continue
+                if re.search(r"_\{\s*\}", sym):
+                    continue
+                if re.match(r"^[XYZ]'?(?:_|$)", sym):
+                    continue
+                # Must be local/named (tracked Greek with sub/sup, decorated, custom macro, or subscripted)
+                is_local = (
+                    bool(re.search(r"[_^]", sym))
+                    or sym in custom_macros
+                    or sym.startswith(("\\mathcal", "\\mathfrak", "\\tilde", "\\widetilde"))
+                )
+                if not is_local:
+                    continue
+                stem = _symbol_base_stem(sym)
+                if sym not in all_later_syms and (not stem or stem not in all_later_stems):
+                    seen_dropped.add(sym)
+                    alerts.append(
+                        CohesionAlert(
+                            kind="defined_then_dropped",
+                            target=sym,
+                            location=f"{blk['file']}:{blk['start_line']}",
+                            detail=(
+                                f"Symbol '{sym}' is introduced in '{blk['section']}' ({blk['file']}:{blk['start_line']}) "
+                                "but never referenced in subsequent paragraphs of this section or later main text."
+                            ),
+                        )
+                    )
+
+    # 2. unintroduced_outlook_detail
+    seen_outlook: set[str] = set()
+    for i, blk in enumerate(blocks):
+        if not _OUTLOOK_TITLE_RE.search(blk["section"]):
+            continue
+        prior_nums: set[str] = set()
+        prior_acrs: set[str] = set()
+        for j in range(i):
+            if blocks[j]["section_idx"] < blk["section_idx"]:
+                prior_nums.update(block_numbers[j])
+                prior_acrs.update(block_acrs[j])
+                prior_acrs.update(block_defined_acrs[j])
+
+        txt = blk["text"]
+        for m in _OUTLOOK_NUMERIC_DETAIL_RE.finditer(txt):
+            span = re.sub(r"\s+", " ", m.group(0)).strip()
+            nums = re.findall(r"\d+", span)
+            if any(num not in prior_nums for num in nums):
+                key = f"num:{span.lower()}"
+                if key not in seen_outlook:
+                    seen_outlook.add(key)
+                    alerts.append(
+                        CohesionAlert(
+                            kind="unintroduced_outlook_detail",
+                            target=span,
+                            location=f"{blk['file']}:{blk['start_line']}",
+                            detail=(
+                                f"Outlook/Discussion section '{blk['section']}' introduces concrete numeric size "
+                                f"'{span}' not established in earlier main-text sections."
+                            ),
+                        )
+                    )
+
+        for acr in sorted(block_acrs[i]):
+            if acr not in prior_acrs and acr not in block_defined_acrs[i]:
+                key = f"acr:{acr}"
+                if key not in seen_outlook:
+                    seen_outlook.add(key)
+                    alerts.append(
+                        CohesionAlert(
+                            kind="unintroduced_outlook_detail",
+                            target=acr,
+                            location=f"{blk['file']}:{blk['start_line']}",
+                            detail=(
+                                f"Outlook/Discussion section '{blk['section']}' uses unexpanded acronym "
+                                f"'{acr}' absent from earlier main-text sections."
+                            ),
+                        )
+                    )
+
+    # 3. fragmented_concept
+    emph_occurrences: dict[str, list[dict[str, Any]]] = defaultdict(list)
+    for blk, emphs in zip(blocks, block_emph_defs):
+        for term in emphs:
+            emph_occurrences[term].append(blk)
+
+    for term, occ_blks in sorted(emph_occurrences.items()):
+        distinct_secs = {b["section_idx"] for b in occ_blks}
+        if len(distinct_secs) < 2:
+            continue
+        later_has_xref = any(
+            re.search(r"\\(?:ref|eqref|extref)\b|\bSec\.", b["text"])
+            for b in occ_blks[1:]
+        )
+        if not later_has_xref:
+            alerts.append(
+                CohesionAlert(
+                    kind="fragmented_concept",
+                    target=term,
+                    location=f"{occ_blks[0]['file']}:{occ_blks[0]['start_line']}",
+                    detail=(
+                        f"Concept '{term}' is re-defined across {len(distinct_secs)} separate main sections "
+                        "without an explicit cross-reference."
+                    ),
+                )
+            )
+
+    return alerts[:40]
+
+
+def _scan_paragraph_and_sentence_loads(
+    lines: list[SourceLine],
+    caption_line_keys: set[tuple[str, int]],
+    figures: list[FigureFinding],
+    rules: ProjectRules | None,
+    known_acronyms: set[str],
+    main_profile: str,
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """Run `CONCEPT_DENSITY_ALERT` & `SENTENCE_LOAD_METRICS` across Main & SM paragraphs and figure captions."""
+    para_alerts: list[dict[str, Any]] = []
+    sent_alerts: list[dict[str, Any]] = []
+
+    blocks = _iter_paragraph_blocks(
+        lines,
+        caption_line_keys,
+        regions=("main", "appendix", "supplement"),
+    )
+    for blk in blocks:
+        prof = "sm_appendix" if blk["region"] in ("appendix", "supplement") else main_profile
+        loc = f"{blk['file']}:{blk['start_line']}"
+        dens = compute_concept_density(
+            blk["text"],
+            is_raw_latex=True,
+            rules=rules,
+            known_acronyms=known_acronyms,
+            profile=prof,
+        )
+        if dens["triggered"]:
+            para_alerts.append(
+                {
+                    "rule_id": "CONCEPT_DENSITY_ALERT",
+                    "region": blk["region"],
+                    "section": blk["section"],
+                    "paragraph_id": blk["paragraph_id"],
+                    "location": loc,
+                    "profile": prof,
+                    "word_count": dens["word_count"],
+                    "concept_load": dens["concept_load"],
+                    "concept_density_per_100w": dens["concept_density_per_100w"],
+                    "new_symbols_count": dens["new_symbols_count"],
+                    "new_terms_count": dens["new_terms_count"],
+                    "prose_paren_pairs": dens["prose_paren_pairs"],
+                }
+            )
+
+        sload = analyze_sentence_load(blk["text"], is_raw_latex=True, profile=prof)
+        if sload["long_sentence_count"] > 0:
+            sent_alerts.append(
+                {
+                    "rule_id": "SENTENCE_LOAD_LONG_SENTENCE",
+                    "region": blk["region"],
+                    "section": blk["section"],
+                    "paragraph_id": blk["paragraph_id"],
+                    "location": loc,
+                    "profile": prof,
+                    "max_sentence_words": sload["max_sentence_words"],
+                    "long_sentence_count": sload["long_sentence_count"],
+                    "prose_paren_count": sload["prose_paren_count"],
+                    "max_sentence_parens": sload["max_sentence_parens"],
+                    "sentence_load_level": sload["sentence_load_level"],
+                }
+            )
+        if sload["max_sentence_parens"] >= 2 or sload["prose_paren_count"] >= 4:
+            sent_alerts.append(
+                {
+                    "rule_id": "SENTENCE_LOAD_PARENS",
+                    "region": blk["region"],
+                    "section": blk["section"],
+                    "paragraph_id": blk["paragraph_id"],
+                    "location": loc,
+                    "profile": prof,
+                    "max_sentence_words": sload["max_sentence_words"],
+                    "long_sentence_count": sload["long_sentence_count"],
+                    "prose_paren_count": sload["prose_paren_count"],
+                    "max_sentence_parens": sload["max_sentence_parens"],
+                    "sentence_load_level": sload["sentence_load_level"],
+                }
+            )
+
+    # Also check figure captions for SENTENCE_LOAD_METRICS
+    by_file: dict[str, list[SourceLine]] = defaultdict(list)
+    for ln in lines:
+        if ln.region != "preamble":
+            by_file[ln.file].append(ln)
+    for fname, flines in by_file.items():
+        joined = "\n".join(ln.text for ln in flines)
+        line_starts: list[tuple[int, int]] = []
+        off = 0
+        for ln in flines:
+            line_starts.append((off, ln.line_no))
+            off += len(ln.text) + 1
+        for fm in _FIG_ENV_RE.finditer(joined):
+            body = fm.group(2)
+            cap_m = re.search(r"\\caption(?:\[[^\]]*\])?\s*\{", body)
+            if not cap_m:
+                continue
+            extracted = _extract_braced_arg(body, cap_m.end() - 1)
+            if not extracted:
+                continue
+            cap_text = _strip_draft_annotations(extracted[0].strip())
+            if not cap_text:
+                continue
+            lbl_m = _LABEL_RE.search(body)
+            lbl = lbl_m.group(1).strip() if lbl_m else "figure"
+            # Determine region & line_no
+            fig_pos = fm.start()
+            fig_lno = flines[0].line_no
+            fig_reg = flines[0].region
+            for soff, lno in line_starts:
+                if soff <= fig_pos:
+                    fig_lno = lno
+            for ln in flines:
+                if ln.line_no == fig_lno:
+                    fig_reg = ln.region
+                    break
+            prof = "sm_appendix" if fig_reg in ("appendix", "supplement") else main_profile
+            sload = analyze_sentence_load(cap_text, is_raw_latex=True, profile=prof)
+            if sload["long_sentence_count"] > 0:
+                sent_alerts.append(
+                    {
+                        "rule_id": "SENTENCE_LOAD_LONG_SENTENCE",
+                        "region": fig_reg,
+                        "section": f"figure:{lbl}",
+                        "paragraph_id": 0,
+                        "location": f"{fname}:{fig_lno}",
+                        "profile": prof,
+                        "max_sentence_words": sload["max_sentence_words"],
+                        "long_sentence_count": sload["long_sentence_count"],
+                        "prose_paren_count": sload["prose_paren_count"],
+                        "max_sentence_parens": sload["max_sentence_parens"],
+                        "sentence_load_level": sload["sentence_load_level"],
+                    }
+                )
+            if sload["max_sentence_parens"] >= 2 or sload["prose_paren_count"] >= 4:
+                sent_alerts.append(
+                    {
+                        "rule_id": "SENTENCE_LOAD_PARENS",
+                        "region": fig_reg,
+                        "section": f"figure:{lbl}",
+                        "paragraph_id": 0,
+                        "location": f"{fname}:{fig_lno}",
+                        "profile": prof,
+                        "max_sentence_words": sload["max_sentence_words"],
+                        "long_sentence_count": sload["long_sentence_count"],
+                        "prose_paren_count": sload["prose_paren_count"],
+                        "max_sentence_parens": sload["max_sentence_parens"],
+                        "sentence_load_level": sload["sentence_load_level"],
+                    }
+                )
+
+    return para_alerts, sent_alerts
+
+
+def _scan_dual_mode_and_sm_readability(
+    lines: list[SourceLine],
+    sections: list[SectionNode],
+    caption_line_keys: set[tuple[str, int]],
+    custom_macros: dict[str, str],
+    rules: ProjectRules | None,
+    main_profile: str,
+    effective_profile: str,
+) -> tuple[list[str], list[dict[str, Any]]]:
+    """Run dual-mode `UNSPECIFIC_SM_CITE`, `SM_PARAGRAPH_WALL`, `SM_SYMBOL_REANCHOR_REMINDER`, `SM_ORPHAN_SECTION`."""
+    dual_alerts: list[str] = []
+    sm_alerts: list[dict[str, Any]] = []
+
+    # 1. UNSPECIFIC_SM_CITE in main text when main_profile == "prl_main"
+    if main_profile == "prl_main":
+        unspec_locs: list[str] = []
+        for ln in lines:
+            if ln.region != "main":
+                continue
+            cleaned = _strip_draft_annotations(ln.text)
+            for cm in _SM_CITE_KEY_RE.finditer(cleaned):
+                opt_bracket = cm.group(1) or ""
+                keys = [k.strip() for k in cm.group(2).split(",")]
+                if not any(re.search(r"\b(?:SM|Supp|Supplement|supp|supplemental)\b", k, re.IGNORECASE) for k in keys):
+                    continue
+                win_start = max(0, cm.start() - 60)
+                win_end = min(len(cleaned), cm.end() + 60)
+                window = cleaned[win_start:win_end]
+                if _SM_LOCATOR_RE.search(opt_bracket) or _SM_LOCATOR_RE.search(window):
+                    continue
+                unspec_locs.append(f"{ln.file}:{ln.line_no}")
+        if unspec_locs:
+            dual_alerts.append(
+                f"UNSPECIFIC_SM_CITE: Found {len(unspec_locs)} generic SM citation(s) without a specific "
+                f"section/equation/figure locator ({', '.join(unspec_locs[:4])}) — cite e.g. `SM Sec.~Sx`."
+            )
+
+    # Determine whether SM/Appendix readability rules apply
+    has_sm_lines = any(ln.region in ("appendix", "supplement") for ln in lines)
+    sm_regions: tuple[str, ...]
+    if effective_profile == "sm_appendix" and not has_sm_lines:
+        sm_regions = ("main", "appendix", "supplement")
+    elif has_sm_lines:
+        sm_regions = ("appendix", "supplement")
+    else:
+        return dual_alerts, sm_alerts
+
+    # 2. SM_PARAGRAPH_WALL (> 150 prose words)
+    sm_blocks = _iter_paragraph_blocks(lines, caption_line_keys, regions=sm_regions)
+    for blk in sm_blocks:
+        mres = mask_text(blk["text"], mask_numbers=True, preserve_comments=False)
+        prose = PLACEHOLDER_RE.sub(" ", mres.masked)
+        wc = len(re.findall(r"[A-Za-z0-9]+", prose))
+        if wc > 150:
+            sm_alerts.append(
+                {
+                    "kind": "SM_PARAGRAPH_WALL",
+                    "location": f"{blk['file']}:{blk['start_line']}",
+                    "section": blk["section"],
+                    "paragraph_id": blk["paragraph_id"],
+                    "word_count": wc,
+                    "detail": (
+                        f"SM/Appendix paragraph at {blk['file']}:{blk['start_line']} has {wc} words (> 150w) — "
+                        "split into shorter readable paragraphs."
+                    ),
+                }
+            )
+
+    # 3. SM_SYMBOL_REANCHOR_REMINDER (>= 1200 words absence strictly within SM/Appendix, resetting at main->SM boundary)
+    known_syms = set(rules.known_symbols) if rules else set()
+    sm_word_offset = 0
+    last_seen_sm: dict[str, int] = {}
+    reminded_syms: set[tuple[str, str]] = set()
+    cur_sm_sec = "(SM)"
+    for ln, in_dm in _iter_lines_with_math_state(lines):
+        if ln.region not in sm_regions:
+            continue
+        hm = _SECTION_HEAD_RE.search(ln.text)
+        if hm:
+            extracted = _extract_braced_arg(ln.text, hm.end() - 1)
+            if extracted:
+                cur_sm_sec = extracted[0].strip()
+        cleaned = _strip_draft_annotations(ln.text)
+        mres = mask_text(cleaned, mask_numbers=True, preserve_comments=False)
+        prose = PLACEHOLDER_RE.sub(" ", mres.masked)
+        line_wc = len(re.findall(r"[A-Za-z0-9]+", prose))
+
+        if not in_dm and (ln.file, ln.line_no) not in caption_line_keys:
+            for ph, tex in mres.mapping.items():
+                if not ph.startswith("<MATH_"):
+                    continue
+                for sym in _extract_symbols_from_math(tex, custom_macros):
+                    if sym in known_syms or _is_number_ring_symbol(sym, custom_macros) or sym in {"X", "Y", "Z"}:
+                        continue
+                    is_domain = (
+                        sym in custom_macros
+                        or sym in TRACKED_GREEK_MACROS
+                        or sym.startswith(("\\mathcal", "\\mathfrak"))
+                    )
+                    if not is_domain:
+                        continue
+                    prev_off = last_seen_sm.get(sym)
+                    if prev_off is not None and (sm_word_offset - prev_off) >= 1200:
+                        rkey = (sym, cur_sm_sec)
+                        if rkey not in reminded_syms:
+                            reminded_syms.add(rkey)
+                            sm_alerts.append(
+                                {
+                                    "kind": "SM_SYMBOL_REANCHOR_REMINDER",
+                                    "symbol": sym,
+                                    "location": f"{ln.file}:{ln.line_no}",
+                                    "section": cur_sm_sec,
+                                    "gap_words": sm_word_offset - prev_off,
+                                    "detail": (
+                                        f"Symbol '{sym}' reappears in '{cur_sm_sec}' ({ln.file}:{ln.line_no}) after "
+                                        f"{sm_word_offset - prev_off} SM words — restate its English name and definition back-reference."
+                                    ),
+                                }
+                            )
+                    last_seen_sm[sym] = sm_word_offset
+
+        sm_word_offset += line_wc
+
+    # 4. SM_ORPHAN_SECTION (top-level SM \section labels & main-text references)
+    main_lines = [ln for ln in lines if ln.region == "main"]
+    has_separate_main = ("main" not in sm_regions) and len(main_lines) > 0
+    main_blob = "\n".join(_strip_draft_annotations(ln.text) for ln in main_lines)
+    main_ref_keys: set[str] = set()
+    for rm in re.finditer(r"\\(?:ref|eqref|extref)\{([^}]+)\}", main_blob):
+        for k in rm.group(1).split(","):
+            if k.strip():
+                main_ref_keys.add(k.strip())
+    # Also detect explicit `SM Sec. S1`, `SM Secs. S1--S3`, `Sec. S2` in main text
+    explicit_sm_sec_nums: set[int] = set()
+    for smm in re.finditer(r"\bS(\d+)\s*(?:--|–|-)\s*S(\d+)\b", main_blob):
+        lo, hi = int(smm.group(1)), int(smm.group(2))
+        if 1 <= lo <= hi <= lo + 20:
+            explicit_sm_sec_nums.update(range(lo, hi + 1))
+    for smm in re.finditer(r"\b(?:SM\s+)?Secs?\.?[\s~]*S(\d+)\b", main_blob):
+        explicit_sm_sec_nums.add(int(smm.group(1)))
+
+    sm_top_secs = [s for s in sections if s.region in sm_regions and s.level == 1]
+    # Build quick lookup from (file, line_no) -> index in `lines`
+    line_pos_map = {(ln.file, ln.line_no): i for i, ln in enumerate(lines)}
+    for sec_idx_1, sec in enumerate(sm_top_secs, start=1):
+        idx_in_lines = line_pos_map.get((sec.file, sec.line_no))
+        sec_label: str | None = None
+        if idx_in_lines is not None:
+            m_lbl = _LABEL_RE.search(lines[idx_in_lines].text)
+            if m_lbl:
+                sec_label = m_lbl.group(1).strip()
+            elif idx_in_lines + 1 < len(lines) and lines[idx_in_lines + 1].file == sec.file:
+                m_lbl2 = _LABEL_RE.search(lines[idx_in_lines + 1].text)
+                if m_lbl2:
+                    sec_label = m_lbl2.group(1).strip()
+
+        is_orphan = False
+        reason = ""
+        if sec_label is None:
+            is_orphan = True
+            reason = "top-level SM section has no \\label{...} on its heading or immediately following line"
+        elif has_separate_main and (sec_label not in main_ref_keys) and (sec_idx_1 not in explicit_sm_sec_nums):
+            is_orphan = True
+            reason = f"top-level SM section '\\label{{{sec_label}}}' (S{sec_idx_1}) is never referenced from Main Text"
+
+        if is_orphan:
+            sm_alerts.append(
+                {
+                    "kind": "SM_ORPHAN_SECTION",
+                    "title": sec.title,
+                    "label": sec_label,
+                    "location": f"{sec.file}:{sec.line_no}",
+                    "detail": f"SM section '{sec.title}' ({sec.file}:{sec.line_no}): {reason}.",
+                }
+            )
+
+    # Summarize dual-mode & SM alerts into structure_alerts
+    wall_cnt = sum(1 for a in sm_alerts if a["kind"] == "SM_PARAGRAPH_WALL")
+    reanchor_cnt = sum(1 for a in sm_alerts if a["kind"] == "SM_SYMBOL_REANCHOR_REMINDER")
+    orphan_items = [a for a in sm_alerts if a["kind"] == "SM_ORPHAN_SECTION"]
+    if wall_cnt:
+        dual_alerts.append(
+            f"SM_PARAGRAPH_WALL: {wall_cnt} SM/Appendix paragraph(s) exceed 150 prose words — split for readability."
+        )
+    if reanchor_cnt:
+        dual_alerts.append(
+            f"SM_SYMBOL_REANCHOR_REMINDER: {reanchor_cnt} symbol re-occurrence(s) after >=1200 SM words — restate English name & definition back-reference."
+        )
+    for orph in orphan_items[:5]:
+        dual_alerts.append(f"SM_ORPHAN_SECTION: {orph['detail']}")
+
+    return dual_alerts, sm_alerts
 
 
 # ---------------------------------------------------------------------------
@@ -1460,8 +2694,15 @@ def scan_paper(
     *,
     sm_tex: Path | str | None = None,
     rules_path: Path | str | None = None,
+    profile: str = "auto",
 ) -> tuple[PaperScanReport, ProjectRules | None]:
     """Deterministically scan a multi-file LaTeX manuscript across Layers A, B, and C."""
+    norm_prof = (profile or "auto").strip().lower()
+    if norm_prof not in VALID_LINT_PROFILES:
+        raise ValueError(
+            f"Invalid profile {profile!r}; expected one of: auto, prl_main, sm_appendix."
+        )
+
     main_path = Path(main_tex).resolve()
     if not main_path.is_file():
         raise FileNotFoundError(f"Main LaTeX file not found: {main_path}")
@@ -1482,7 +2723,7 @@ def scan_paper(
     visited: set[Path] = set()
     files_scanned: list[str] = []
     missing_includes: list[str] = []
-    state: dict[str, Any] = {"region": "preamble"}
+    state: dict[str, Any] = {"region": "preamble", "paragraph_id": 1, "para_has_content": False}
 
     lines = _expand_tex_file(
         main_path,
@@ -1502,7 +2743,9 @@ def scan_paper(
         sm_resolved = str(sm_path)
         sm_raw = sm_path.read_text(encoding="utf-8-sig", errors="replace")
         sm_state: dict[str, Any] = {
-            "region": "preamble" if r"\begin{document}" in sm_raw else "supplement"
+            "region": "preamble" if r"\begin{document}" in sm_raw else "supplement",
+            "paragraph_id": int(state.get("paragraph_id", 1)) + 1,
+            "para_has_content": False,
         }
         lines.extend(
             _expand_tex_file(
@@ -1516,23 +2759,66 @@ def scan_paper(
             )
         )
 
+    effective_profile, main_profile = _resolve_scan_profile(lines, norm_prof, sm_tex=sm_tex)
     custom_macros = _extract_custom_macros(lines)
     sections, struct_summary, struct_alerts, word_counts = _scan_structure(lines)
     acronym_issues, known_acronyms = _scan_acronyms(lines, effective_rules)
 
-    # First pass figure scan to collect caption line coordinates before symbol audit
+    # First pass figure scan to collect caption line coordinates before symbol & body-text audit
     _, caption_line_keys, _ = _scan_figures(lines, root_dir, main_path, [], set(known_acronyms), custom_macros)
     known_syms = set(effective_rules.known_symbols) if effective_rules else set()
     allowed_jargon = set(effective_rules.allowed_jargon) if effective_rules else set()
     suspect_symbols, defined_symbols = _scan_symbols(lines, custom_macros, caption_line_keys, known_syms)
 
-    # Second pass figure scan with suspect symbols populated for caption self-containment checks
+    # Build body prose string (excluding caption lines) for PDF_TEXT_VS_CAPTION_SYNC
+    body_text_for_sync = "\n".join(
+        _strip_draft_annotations(ln.text)
+        for ln in lines
+        if ln.region in ("abstract", "main", "appendix", "supplement")
+        and (ln.file, ln.line_no) not in caption_line_keys
+    )
+    deprecated_terms: set[str] = set()
+    if effective_rules:
+        deprecated_terms.update(effective_rules.banned_phrases)
+        deprecated_terms.update(effective_rules.preferred_terms.keys())
+
+    # Second pass figure scan with suspect symbols & PyMuPDF PDF-vs-caption sync
     figures, _, visual_readiness = _scan_figures(
-        lines, root_dir, main_path, suspect_symbols, set(known_acronyms), custom_macros
+        lines,
+        root_dir,
+        main_path,
+        suspect_symbols,
+        set(known_acronyms),
+        custom_macros,
+        body_text=body_text_for_sync,
+        deprecated_terms=deprecated_terms or None,
+        run_pdf_sync=True,
     )
     jargon_findings = _scan_jargon_and_rules(lines, effective_rules)
     sm_notation_divergences = _scan_sm_notation_divergence(
         lines, caption_line_keys, known_syms, allowed_jargon
+    )
+
+    # New P0 + P1 checks
+    once_used = _scan_once_used_symbols_or_terms(lines, custom_macros, effective_rules)
+    abstract_budget = _scan_abstract_symbol_budget(lines, main_profile)
+    core_symbol_audit = _scan_core_symbol_anchor_audit(
+        lines, root_dir, custom_macros, caption_line_keys, figures
+    )
+    cohesion_alerts = _scan_inter_paragraph_cohesion(
+        lines, custom_macros, caption_line_keys, effective_rules
+    )
+    paragraph_load_alerts, sentence_load_alerts = _scan_paragraph_and_sentence_loads(
+        lines, caption_line_keys, figures, effective_rules, set(known_acronyms), main_profile
+    )
+    dual_alerts, sm_readability_alerts = _scan_dual_mode_and_sm_readability(
+        lines,
+        sections,
+        caption_line_keys,
+        custom_macros,
+        effective_rules,
+        main_profile,
+        effective_profile,
     )
 
     if visual_readiness["inconsistent_subfigure_styles_across_paper"]:
@@ -1540,6 +2826,39 @@ def scan_paper(
             f"SUBFIGURE_STYLE_MISMATCH: Captions mix subfigure label styles "
             f"({', '.join(visual_readiness['subfigure_styles_seen'])}) — unify across the paper."
         )
+    if abstract_budget.get("checked") and not abstract_budget.get("passed", True):
+        struct_alerts.append(
+            f"ABSTRACT_SYMBOL_BUDGET: PRL abstract uses {abstract_budget['count']} disallowed variable/compound "
+            f"symbol(s) ({', '.join(abstract_budget['disallowed_symbols'][:4])}) — prefer plain physical wording."
+        )
+    for item in core_symbol_audit:
+        if item.buried:
+            struct_alerts.append(
+                f"BURIED_CORE_SYMBOL: {item.symbol} (x{item.occurrences_main}, Top-5) is buried in a "
+                f"{item.paragraph_word_count}w paragraph at {item.first_main} without a display-equation, bold/emph, or figure anchor."
+            )
+    if cohesion_alerts:
+        struct_alerts.append(
+            f"INTER_PARAGRAPH_COHESION_CHECK: {len(cohesion_alerts)} cohesion alert(s) "
+            f"(e.g. {cohesion_alerts[0].kind}: {cohesion_alerts[0].target} at {cohesion_alerts[0].location})."
+        )
+    if paragraph_load_alerts:
+        struct_alerts.append(
+            f"CONCEPT_DENSITY_ALERT: {len(paragraph_load_alerts)} paragraph(s) exceed concept density budget "
+            f"(peak {max(a['concept_density_per_100w'] for a in paragraph_load_alerts):.1f}/100w)."
+        )
+    if sentence_load_alerts:
+        struct_alerts.append(
+            f"SENTENCE_LOAD_METRICS: {len(sentence_load_alerts)} paragraph(s)/caption(s) exceed sentence-length "
+            "or prose-parenthetical load limits."
+        )
+    for fig in figures:
+        if fig.pdf_sync_issues:
+            struct_alerts.append(
+                f"PDF_TEXT_VS_CAPTION_SYNC: Figure '{fig.label or fig.file + ':' + str(fig.line_no)}' "
+                f"has {len(fig.pdf_sync_issues)} sync issue(s) — {fig.pdf_sync_issues[0]}"
+            )
+    struct_alerts.extend(dual_alerts)
 
     report = PaperScanReport(
         main_tex=str(main_path),
@@ -1554,12 +2873,20 @@ def scan_paper(
         known_acronyms=known_acronyms,
         jargon_findings=jargon_findings,
         sm_notation_divergences=sm_notation_divergences,
+        once_used_symbols_or_terms=once_used,
+        abstract_symbol_budget=abstract_budget,
         sections=sections,
         structure_summary=struct_summary,
         structure_alerts=struct_alerts,
+        core_symbol_audit=core_symbol_audit,
+        cohesion_alerts=cohesion_alerts,
+        paragraph_load_alerts=paragraph_load_alerts,
+        sentence_load_alerts=sentence_load_alerts,
+        sm_readability_alerts=sm_readability_alerts,
         figures=figures,
         visual_review_readiness=visual_readiness,
         total_word_counts=word_counts,
         macro_review_protocol=MACRO_REVIEW_PROTOCOL,
+        profile=effective_profile,
     )
     return report, effective_rules

@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import base64
 import json
+import os
+import shutil
 import subprocess
 import sys
 import threading
@@ -621,16 +623,100 @@ def test_run_colab_devnull_stdin_oauth_fast_fail_and_preflight(
     assert COLAB_AUTH_ERROR_MSG in st_expired.notes
 
 
+def _find_working_gnu_bash_exe() -> str | None:
+    """Locate a working GNU bash executable on Windows (Git Bash), or None if unavailable."""
+    if os.name != "nt":
+        return None
+    candidates: list[Path] = []
+    for prog_env in ("ProgramFiles", "ProgramFiles(x86)"):
+        root = os.environ.get(prog_env, "").strip()
+        if root:
+            candidates.append(Path(root) / "Git" / "bin" / "bash.exe")
+            candidates.append(Path(root) / "Git" / "usr" / "bin" / "bash.exe")
+    git_bin = shutil.which("git")
+    if git_bin:
+        git_root = Path(git_bin).resolve().parent.parent
+        candidates.append(git_root / "bin" / "bash.exe")
+        candidates.append(git_root / "usr" / "bin" / "bash.exe")
+    which_bash = shutil.which("bash")
+    if which_bash:
+        candidates.append(Path(which_bash))
+
+    seen: set[str] = set()
+    for cand in candidates:
+        key = str(cand).lower()
+        if key in seen or not cand.is_file():
+            continue
+        seen.add(key)
+        try:
+            probe = subprocess.run(
+                [str(cand), "-lc", "echo __STYLUS_BASH_OK__"],
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=5.0,
+                check=False,
+            )
+            if probe.returncode == 0 and "__STYLUS_BASH_OK__" in probe.stdout:
+                return str(cand)
+        except (OSError, subprocess.TimeoutExpired):
+            continue
+    return None
+
+
 def test_exec_bash_snippet_upload_scp_guard_and_bridge_error_paths(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     # 1. _exec_bash_on_colab generated Python snippet runs cleanly on rc==0 and propagates non-zero rc
     created_paths: list[Path] = []
+    gnu_bash_exe = _find_working_gnu_bash_exe()
 
     def _run_py_snippet(colab_bin: str, args: list[str], *, timeout: float = 120.0):
         assert args[0] == "exec"
         py_path = Path(args[args.index("-f") + 1])
         created_paths.append(py_path)
+        if os.name == "nt":
+            # On Windows, CreateProcess searches System32 before PATH for bare `bash`;
+            # route `bash` explicitly to the probed Git Bash executable (or mock if absent).
+            if gnu_bash_exe is not None:
+                shim = (
+                    "import runpy, subprocess, sys\n"
+                    f"_BASH_EXE = {gnu_bash_exe!r}\n"
+                    "_orig_run = subprocess.run\n"
+                    "def _win_bash_run(cmd, *a, **kw):\n"
+                    "    if isinstance(cmd, list) and cmd and cmd[0] == 'bash':\n"
+                    "        cmd = [_BASH_EXE, *cmd[1:]]\n"
+                    "    return _orig_run(cmd, *a, **kw)\n"
+                    "subprocess.run = _win_bash_run\n"
+                    "runpy.run_path(sys.argv[1], run_name='__main__')\n"
+                )
+            else:
+                shim = (
+                    "import re, runpy, subprocess, sys\n"
+                    "def _mock_run(cmd, **_kw):\n"
+                    "    assert cmd[:2] == ['bash', '-lc']\n"
+                    "    script = cmd[2]\n"
+                    "    m_exit = re.search(r'exit\\s+(\\d+)', script)\n"
+                    "    rc = int(m_exit.group(1)) if m_exit else 0\n"
+                    "    out = 'HELLO_COLAB\\n' if 'HELLO_COLAB' in script else ''\n"
+                    "    err = 'FAIL_STDERR\\n' if 'FAIL_STDERR' in script else ''\n"
+                    "    return subprocess.CompletedProcess(cmd, rc, stdout=out, stderr=err)\n"
+                    "subprocess.run = _mock_run\n"
+                    "runpy.run_path(sys.argv[1], run_name='__main__')\n"
+                )
+            return subprocess.run(
+                [sys.executable, "-c", shim, str(py_path)],
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=15.0,
+                check=False,
+            )
+
         return subprocess.run(
             [sys.executable, str(py_path)],
             stdin=subprocess.DEVNULL,

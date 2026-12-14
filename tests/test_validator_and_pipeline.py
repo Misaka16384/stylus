@@ -1115,6 +1115,112 @@ async def test_draft_pipeline_v43_auto_redraft_preserves_round_placeholder_mappi
     assert backend.prompts[2].count("<MATH_3>") == 1
 
 
+def test_validator_rejects_leaked_weight_tags_and_excludes_from_word_count() -> None:
+    from asr.validator import prose_word_count
+
+    skel_m = mask_text("[ROLE] result\n[POINTS]\n- Derive the bulk gap $\\Delta$ for $L > 4$.").masked
+    base_cand = "We derive the bulk gap <MATH_1> for system sizes <MATH_2> in one dimension."
+    for w_tag in ("[weight: core]", "[weight: context]", "[weight: cut_candidate]"):
+        rep = validate_candidate(skel_m, f"{w_tag} {base_cand}")
+        assert not rep.passed
+        assert "ir_tag_leakage" in rep.hard_errors
+
+    assert prose_word_count(f"[weight: core] {base_cand}") == prose_word_count(base_cand)
+    assert prose_word_count(f"[weight: cut_candidate] {base_cand}") == prose_word_count(base_cand)
+
+
+@pytest.mark.asyncio
+async def test_pipeline_strips_weight_tags_in_draft_redraft_and_batch() -> None:
+    from asr.backend import RawCandidate
+    from asr.pipeline import BatchDraftItem, draft_batch, redraft_paragraph
+
+    cfg = load_config()
+    captured_prompts: list[str] = []
+
+    class _PromptCapturingBackend:
+        def __init__(self, output: str) -> None:
+            self._output = output
+
+        async def generate_candidates(
+            self, prompt, style, *, n=None, base_seed=42, max_tokens_override=None
+        ):
+            captured_prompts.append(prompt)
+            cnt = n if n is not None else style.sampling.n
+            return [RawCandidate(i, base_seed + i, self._output, self._output) for i in range(cnt)]
+
+    weighted_skeleton = (
+        "[ROLE] result\n"
+        "[POINTS]\n"
+        "- [rigor: derivation] [weight: core] Study Hamiltonian $H_0$ in the strong-coupling limit.\n"
+        "- [weight: context] [rigor: numerical] Numerical scaling uses $L = 16$.\n"
+        "[CAVEATS]\n"
+        "- [weight: cut_candidate] Secondary note on unrelated 2D pockets.\n"
+    )
+
+    # 1. draft_paragraph default (prune_cut_candidates=False) strips [weight: ...] tags before prompting
+    cand_full = (
+        "We study the Hamiltonian <MATH_1> in the strong-coupling limit using numerical scaling "
+        "at <MATH_2>, noting a secondary remark on unrelated 2D pockets."
+    )
+    resp_full = await draft_paragraph(
+        weighted_skeleton,
+        "prl",
+        cfg,
+        backend=_PromptCapturingBackend(cand_full),
+        n=1,
+    )
+    assert resp_full.tier0_count == 1
+    assert "[weight:" not in resp_full.masked_skeleton
+    assert "[weight:" not in captured_prompts[-1]
+    assert "2D pockets" in captured_prompts[-1]
+
+    # 2. draft_paragraph(prune_cut_candidates=True) drops cut_candidate bullets before masking & prompting
+    cand_pruned = (
+        "We study the Hamiltonian <MATH_1> in the strong-coupling limit using numerical scaling at <MATH_2>."
+    )
+    resp_pruned = await draft_paragraph(
+        weighted_skeleton,
+        "prl",
+        cfg,
+        backend=_PromptCapturingBackend(cand_pruned),
+        n=1,
+        prune_cut_candidates=True,
+    )
+    assert resp_pruned.tier0_count == 1
+    assert "[weight:" not in resp_pruned.masked_skeleton
+    assert "[weight:" not in captured_prompts[-1]
+    assert "[CAVEATS]" not in captured_prompts[-1]
+    assert "2D pockets" not in captured_prompts[-1]
+
+    # 3. redraft_paragraph strips [weight: ...] before inlining and prompting
+    resp_redraft = await redraft_paragraph(
+        weighted_skeleton,
+        "prl",
+        cfg,
+        missing_premises=["multiplicity-free"],
+        backend=_PromptCapturingBackend(cand_full.replace("pockets.", "pockets in multiplicity-free form.")),
+        n=1,
+    )
+    assert resp_redraft.passed_count >= 1
+    assert "[weight:" not in captured_prompts[-1]
+    assert "[weight:" not in resp_redraft.masked_skeleton
+
+    # 4. draft_batch strips [weight: ...] before masking and prompting
+    captured_prompts.clear()
+    batch_resp = await draft_batch(
+        [BatchDraftItem(item_id="w1", skeleton=weighted_skeleton)],
+        "prl",
+        cfg,
+        backend=_PromptCapturingBackend(cand_full),
+        n=1,
+        auto_redraft=False,
+    )
+    assert batch_resp.failed_items == 0
+    assert len(captured_prompts) == 1
+    assert "[weight:" not in captured_prompts[0]
+
+
+
 
 
 

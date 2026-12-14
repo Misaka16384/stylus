@@ -43,6 +43,8 @@ _INLINE_LOCKED_TERM_RE = re.compile(r"\[\[([^\[\]\r\n]+?)\]\]")
 _LOCKED_TERMS_HEADER_RE = re.compile(r"^\s*\[LOCKED_TERMS\]\s*$", re.IGNORECASE)
 _LOCKED_TERMS_BULLET_RE = re.compile(r"^\s*[-*•]\s+(.+?)\s*$")
 _SKELETON_SECTION_HEADER_RE = re.compile(r"^\s*\[[A-Z][A-Z0-9 _-]*\]")
+_WEIGHT_TAG_RE = re.compile(r"\[weight\s*:\s*([a-z_]+)\]", re.IGNORECASE)
+_COND_OR_CAVEAT_HEADER_RE = re.compile(r"^\s*\[(?:CONDITIONS|CAVEATS)\]\s*$", re.IGNORECASE)
 
 # Safe auto-repair regexes (masked space)
 _DMATH_LEFT_GLUE_RE = re.compile(r"([A-Za-z0-9])(<DMATH_[1-9]\d*>)")
@@ -406,14 +408,181 @@ def _extract_locked_terms_blocks(text: str) -> tuple[str, list[tuple[int, list[s
     return cleaned, cleaned_blocks
 
 
+def _strip_weight_tags_from_line(
+    core_line: str,
+    line_offset: int,
+    math_spans: list[tuple[int, int]],
+) -> tuple[str, list[str]]:
+    """Remove unprotected ``[weight: ...]`` tags from a single line and return ``(cleaned_line, found_weights)``."""
+    matches = [
+        m
+        for m in _WEIGHT_TAG_RE.finditer(core_line)
+        if not any(s <= (line_offset + m.start()) < e for s, e in math_spans)
+    ]
+    if not matches:
+        return core_line, []
+
+    found_weights = [m.group(1).strip().lower() for m in matches]
+    cleaned = core_line
+    for m in reversed(matches):
+        s, e = m.start(), m.end()
+        before = cleaned[:s]
+        after = cleaned[e:]
+        if before.endswith((" ", "\t")) and after.startswith((" ", "\t")):
+            after = after.lstrip(" \t")
+        elif not before and after.startswith((" ", "\t")):
+            after = after.lstrip(" \t")
+        elif before.endswith((" ", "\t")) and (not after or after[0] in ".,;:?!)"):
+            before = before.rstrip(" \t")
+        cleaned = before + after
+    return cleaned, found_weights
+
+
+def extract_skeleton_weights(
+    text: str,
+    *,
+    drop_cut_candidates: bool = False,
+) -> tuple[str, dict[str, list[str]]]:
+    """Extract and strip ``[weight: core|context|cut_candidate]`` tags from a skeleton.
+
+    Preserves LaTeX math, ``[rigor: ...]`` tags, and ``[[...]]`` markers so zero
+    out-of-distribution ``[weight: ...]`` tokens ever reach Comet-4.0 GGUF.
+    When ``drop_cut_candidates=True``, removes ``[weight: cut_candidate]`` bullets
+    and drops any emptied ``[CONDITIONS]`` or ``[CAVEATS]`` headers.
+    """
+    summary: dict[str, list[str]] = {"core": [], "context": [], "cut_candidate": []}
+    if not text or "[weight" not in text.lower():
+        return text, summary
+
+    math_spans = _find_protected_spans(text, protect_commands=False)
+    lines = text.splitlines(keepends=True)
+    line_offsets: list[int] = []
+    pos = 0
+    for ln in lines:
+        line_offsets.append(pos)
+        pos += len(ln)
+
+    def _in_protected(offset: int) -> bool:
+        return any(s <= offset < e for s, e in math_spans)
+
+    out_lines: list[str] = []
+    keep = [True] * len(lines)
+    dropped_cut_line = [False] * len(lines)
+
+    for idx, raw_line in enumerate(lines):
+        if raw_line.endswith("\r\n"):
+            core_line, eol = raw_line[:-2], "\r\n"
+        elif raw_line.endswith("\n"):
+            core_line, eol = raw_line[:-1], "\n"
+        elif raw_line.endswith("\r"):
+            core_line, eol = raw_line[:-1], "\r"
+        else:
+            core_line, eol = raw_line, ""
+
+        cleaned_core, found_weights = _strip_weight_tags_from_line(
+            core_line, line_offsets[idx], math_spans
+        )
+        if not found_weights:
+            out_lines.append(raw_line)
+            continue
+
+        # Build human-readable bullet text for weight_summary (strip bullet marker, [rigor: ...], and [[...]] wrappers)
+        m_bul = _LOCKED_TERMS_BULLET_RE.match(cleaned_core)
+        item_text = m_bul.group(1).strip() if m_bul else cleaned_core.strip()
+        item_text = _RIGOR_PREFIX_RE.sub("", item_text).strip()
+        item_text = _INLINE_LOCKED_TERM_RE.sub(lambda m: m.group(1).strip(), item_text)
+        for w_kind in found_weights:
+            if w_kind in summary and item_text:
+                summary[w_kind].append(item_text)
+
+        if drop_cut_candidates and "cut_candidate" in found_weights:
+            keep[idx] = False
+            dropped_cut_line[idx] = True
+            out_lines.append("")
+        else:
+            out_lines.append(cleaned_core + eol)
+
+    if drop_cut_candidates and any(dropped_cut_line):
+        total = len(lines)
+        idx = 0
+        while idx < total:
+            if (
+                keep[idx]
+                and not _in_protected(line_offsets[idx])
+                and _COND_OR_CAVEAT_HEADER_RE.match(lines[idx])
+            ):
+                j = idx + 1
+                while j < total:
+                    if not _in_protected(line_offsets[j]) and _SKELETON_SECTION_HEADER_RE.match(lines[j]):
+                        break
+                    j += 1
+                had_dropped_cut = any(dropped_cut_line[k] for k in range(idx + 1, j))
+                has_kept_content = any(keep[k] and out_lines[k].strip() for k in range(idx + 1, j))
+                if had_dropped_cut and not has_kept_content:
+                    keep[idx] = False
+                    for k in range(idx + 1, j):
+                        keep[k] = False
+                idx = j
+                continue
+            idx += 1
+
+        # Clean up blank lines stranded by removed cut_candidates or emptied headers
+        cleaned_keep = list(keep)
+        i = 0
+        while i < total:
+            if not cleaned_keep[i]:
+                # Collapse adjacent blank lines across removed span
+                prev_i = i - 1
+                while prev_i >= 0 and not cleaned_keep[prev_i]:
+                    prev_i -= 1
+                next_i = i + 1
+                while next_i < total and not cleaned_keep[next_i]:
+                    next_i += 1
+
+                if prev_i < 0:
+                    # Removed at BOF -> drop immediately following blank lines
+                    while next_i < total and cleaned_keep[next_i] and not out_lines[next_i].strip():
+                        cleaned_keep[next_i] = False
+                        next_i += 1
+                elif next_i >= total:
+                    # Removed at EOF -> drop immediately preceding blank lines
+                    while prev_i >= 0 and cleaned_keep[prev_i] and not out_lines[prev_i].strip():
+                        cleaned_keep[prev_i] = False
+                        prev_i -= 1
+                elif not out_lines[prev_i].strip():
+                    # Blank line before removed block -> drop blank lines right after removed block
+                    while next_i < total and cleaned_keep[next_i] and not out_lines[next_i].strip():
+                        cleaned_keep[next_i] = False
+                        next_i += 1
+                i = next_i
+                continue
+            i += 1
+        keep = cleaned_keep
+
+    cleaned_text = "".join(ln for ln, k in zip(out_lines, keep) if k)
+    if not text.endswith(("\n", "\r")) and keep and not keep[-1]:
+        if cleaned_text.endswith("\r\n"):
+            cleaned_text = cleaned_text[:-2]
+        elif cleaned_text.endswith(("\n", "\r")):
+            cleaned_text = cleaned_text[:-1]
+    return cleaned_text, summary
+
+
+def prune_skeleton_cut_candidates(skeleton: str) -> str:
+    """Remove ``[weight: cut_candidate]`` bullets (and emptied ``[CONDITIONS]``/``[CAVEATS]`` headers) and strip ``[weight: ...]`` tags."""
+    cleaned, _ = extract_skeleton_weights(skeleton, drop_cut_candidates=True)
+    return cleaned
+
+
 def extract_locked_terms(text: str) -> tuple[str, list[str]]:
     """Extract inline ``[[term]]`` markers and optional ``[LOCKED_TERMS]`` blocks from a skeleton.
 
-    Strips ``[[`` and ``]]`` wrappers outside LaTeX math so plain English stays visible
-    to the drafting LoRA (zero OOD tokens), ignores empty ``[[]]``, removes any
+    Strips ``[weight: ...]`` tags and ``[[`` / ``]]`` wrappers outside LaTeX math so plain English
+    stays visible to the drafting LoRA (zero OOD tokens), ignores empty ``[[]]``, removes any
     ``[LOCKED_TERMS]`` block, and returns ``(stripped_text, deduplicated_ordered_terms)``.
     """
-    cleaned, block_entries = _extract_locked_terms_blocks(text)
+    text_no_weights, _ = extract_skeleton_weights(text, drop_cut_candidates=False)
+    cleaned, block_entries = _extract_locked_terms_blocks(text_no_weights)
 
     # Track inline terms with their approximate original offsets for natural document ordering
     # Map cleaned positions alongside block start offsets
@@ -1237,6 +1406,8 @@ def inline_missing_premises_into_skeleton(
       missing prose qualifiers, only the missing prose is folded into the matching bullet
       so no placeholder is ever duplicated.
     """
+    skeleton, _ = extract_skeleton_weights(skeleton, drop_cut_candidates=False)
+
     cleaned_missing: list[str] = []
     seen_missing: set[str] = set()
     for raw in missing_premises:

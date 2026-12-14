@@ -30,8 +30,16 @@ from asr.masker import (
     mask_text,
     unmask_text,
 )
-from asr.mentor_lint import _phrase_pattern, lint_physics_prose
-from asr.postprocess import check_and_restore_locked_terms, extract_locked_terms
+from asr.mentor_lint import (
+    _phrase_pattern,
+    detect_phase15_advisory_flags,
+    lint_physics_prose,
+)
+from asr.postprocess import (
+    check_and_restore_locked_terms,
+    extract_locked_terms,
+    extract_skeleton_weights,
+)
 from asr.rules import PaperContext, ProjectRules, merge_rules_and_context
 from asr.validator import (
     ABBR_DOT_RE,
@@ -119,6 +127,9 @@ class SkeletonCheckReport:
     skeleton_word_count: int = 0
     input_vague_phrases: list[dict[str, str]] = field(default_factory=list)
     locked_terms: list[str] = field(default_factory=list)
+    weight_summary: dict[str, list[str]] = field(default_factory=dict)
+    cut_candidates: list[str] = field(default_factory=list)
+    phase15_flags: list[dict[str, str]] = field(default_factory=list)
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -2131,6 +2142,74 @@ def _collect_input_vague_phrases(
 # ---------------------------------------------------------------------------
 
 
+def _skeleton_prose_for_phase15(skeleton_clean: str) -> str:
+    """Flatten Skeleton IR headers, rigor tags, and bullet prefixes for Phase 1.5 advisory scans."""
+    lines: list[str] = []
+    for raw_ln in skeleton_clean.splitlines():
+        s = raw_ln.strip()
+        if not s:
+            continue
+        s = ROLE_LINE_RE.sub("", s).strip()
+        s = IR_TAG_RE.sub("", s).strip()
+        s = re.sub(r"^[-*•]\s+", "", s).strip()
+        if s:
+            lines.append(s)
+    return " ".join(lines)
+
+
+def _collect_phase15_flags(
+    orig_strip: str,
+    skel_strip: str,
+    *,
+    orig_is_premasked: bool,
+    skel_is_premasked: bool,
+    detected_role: str | None,
+    is_abstract_role: bool,
+    effective_rules: ProjectRules | None,
+) -> list[dict[str, str]]:
+    """Collect deduplicated Phase 1.5 advisory flags across original draft and skeleton."""
+    allowed_compounds = set(effective_rules.allowed_compounds) if effective_rules else None
+    allowed_jargon = set(effective_rules.allowed_jargon) if effective_rules else None
+
+    flags: list[dict[str, str]] = []
+    seen: set[tuple[str, str]] = set()
+
+    def _add(item: dict[str, str]) -> None:
+        key = (str(item.get("rule_id", "")), str(item.get("span", "")).lower())
+        if key not in seen:
+            seen.add(key)
+            flags.append(item)
+
+    if orig_strip:
+        for item in detect_phase15_advisory_flags(
+            orig_strip,
+            is_raw_latex=not orig_is_premasked,
+            role=detected_role,
+            is_abstract=is_abstract_role,
+            allowed_compounds=allowed_compounds,
+            allowed_jargon=allowed_jargon,
+            include_coined_terms=True,
+        ):
+            _add(item)
+
+    skel_plain = _skeleton_prose_for_phase15(skel_strip)
+    if skel_plain:
+        for item in detect_phase15_advisory_flags(
+            skel_plain,
+            is_raw_latex=not skel_is_premasked,
+            role=detected_role,
+            is_abstract=is_abstract_role,
+            allowed_compounds=allowed_compounds,
+            allowed_jargon=allowed_jargon,
+            include_coined_terms=True,
+        ):
+            if orig_strip and item.get("rule_id") == "SCOPE_MISREADING_STRESS_TEST":
+                continue
+            _add(item)
+
+    return flags
+
+
 def check_skeleton_drift(
     original_text: str,
     skeleton_text: str,
@@ -2148,7 +2227,11 @@ def check_skeleton_drift(
     """
     original_text = _normalize_newlines(original_text)
     skeleton_text = _normalize_newlines(skeleton_text)
-    skeleton_clean, extracted_locked_terms = extract_locked_terms(skeleton_text)
+    skeleton_no_weights, weight_summary = extract_skeleton_weights(
+        skeleton_text, drop_cut_candidates=False
+    )
+    cut_candidates = list(weight_summary.get("cut_candidate", []))
+    skeleton_clean, extracted_locked_terms = extract_locked_terms(skeleton_no_weights)
 
     effective_rules, effective_acronyms, merged_rephrases = merge_rules_and_context(
         rules=rules,
@@ -2186,25 +2269,59 @@ def check_skeleton_drift(
         rules=effective_rules,
     )
 
+    role_match = re.search(
+        r"^\s*\[ROLE\]\s*([A-Za-z_]+)\b",
+        skeleton_clean,
+        re.IGNORECASE | re.MULTILINE,
+    )
+    detected_role = role_match.group(1).lower() if role_match else None
+    is_abstract_role = detected_role == "abstract"
+
+    weight_warnings: list[str] = []
+    if cut_candidates:
+        weight_warnings.append(f"unpruned_cut_candidates:{len(cut_candidates)}")
+
     if not skel_strip:
         orig_m_empty = mask_text(orig_strip, mask_numbers=mask_numbers, preserve_comments=False)
+        phase15_flags = _collect_phase15_flags(
+            orig_strip,
+            "",
+            orig_is_premasked=orig_is_premasked,
+            skel_is_premasked=False,
+            detected_role=detected_role,
+            is_abstract_role=is_abstract_role,
+            effective_rules=effective_rules,
+        )
         return SkeletonCheckReport(
             passed=False,
             detected_variant=detected_variant,
             hard_errors=["empty_skeleton"],
-            warnings=[],
+            warnings=list(weight_warnings),
             drift_alerts=[],
             word_ratio=0.0,
             original_word_count=prose_word_count(orig_m_empty.masked),
             skeleton_word_count=0,
             input_vague_phrases=input_vague,
             locked_terms=extracted_locked_terms,
+            weight_summary=weight_summary,
+            cut_candidates=cut_candidates,
+            phase15_flags=phase15_flags,
         )
 
     skel_m = mask_text(skel_strip, mask_numbers=mask_numbers, preserve_comments=has_comment_ph)
+    skel_is_premasked = bool(skel_pre_ph and skel_m.total_placeholders == 0)
+    phase15_flags = _collect_phase15_flags(
+        orig_strip,
+        skel_strip,
+        orig_is_premasked=orig_is_premasked,
+        skel_is_premasked=skel_is_premasked,
+        detected_role=detected_role,
+        is_abstract_role=is_abstract_role,
+        effective_rules=effective_rules,
+    )
 
     hard_errors: list[str] = []
-    warnings: list[str] = []
+    warnings: list[str] = list(weight_warnings)
 
     # Case A: Both already masked (no raw LaTeX detected)
     if orig_pre_ph and skel_pre_ph and orig_m.total_placeholders == 0 and skel_m.total_placeholders == 0:
@@ -2234,6 +2351,9 @@ def check_skeleton_drift(
             skeleton_word_count=vrep.candidate_word_count,
             input_vague_phrases=input_vague,
             locked_terms=extracted_locked_terms,
+            weight_summary=weight_summary,
+            cut_candidates=cut_candidates,
+            phase15_flags=phase15_flags,
         )
 
     # Case B: Raw original + already-masked skeleton (e.g., user ran `asr mask` then wrote masked skeleton)
@@ -2267,6 +2387,9 @@ def check_skeleton_drift(
             skeleton_word_count=vrep.candidate_word_count,
             input_vague_phrases=input_vague,
             locked_terms=extracted_locked_terms,
+            weight_summary=weight_summary,
+            cut_candidates=cut_candidates,
+            phase15_flags=phase15_flags,
         )
 
     # Case C: Raw original + Raw skeleton (or plain prose with zero LaTeX entities)
@@ -2322,6 +2445,9 @@ def check_skeleton_drift(
         skeleton_word_count=vrep.candidate_word_count,
         input_vague_phrases=input_vague,
         locked_terms=extracted_locked_terms,
+        weight_summary=weight_summary,
+        cut_candidates=cut_candidates,
+        phase15_flags=phase15_flags,
     )
 
 

@@ -49,7 +49,7 @@ from asr.installer import (
     install_agent_integrations,
 )
 from asr.masker import mask_text, unmask_text
-from asr.mentor_lint import lint_physics_prose
+from asr.mentor_lint import VALID_LINT_PROFILES, lint_physics_prose
 from asr.models_dl import (
     VALID_QUANTS,
     download_models,
@@ -65,6 +65,7 @@ from asr.pipeline import (
     draft_paragraph,
     redraft_paragraph,
 )
+from asr.postprocess import extract_skeleton_weights
 from asr.rules import (
     PaperContext,
     ProjectRules,
@@ -358,10 +359,14 @@ def _parse_batch_items_file(input_path: Path, cfg: AppConfig) -> list[BatchDraft
                 raise typer.Exit(code=2)
             return [x for x in val if x.strip()] or None
 
+        clean_batch_skel, _ = extract_skeleton_weights(
+            _normalize_newlines(raw_skel),
+            drop_cut_candidates=False,
+        )
         items.append(
             BatchDraftItem(
                 item_id=item_id,
-                skeleton=_normalize_newlines(raw_skel),
+                skeleton=clean_batch_skel,
                 original=_normalize_newlines(item_orig) if item_orig is not None else None,
                 style=item_style,
                 locked_terms=_opt_str_list("locked_terms"),
@@ -566,6 +571,20 @@ def _format_build_check_human(report: BuildCheckReport) -> str:
         lines.append(
             f"warnings: {report.warning_count} | underfull_hboxes: {report.underfull_hbox_count}"
         )
+    if report.external_ref_issues:
+        lines.append(f"external_ref_issues ({len(report.external_ref_issues)}):")
+        for issue in report.external_ref_issues[:10]:
+            kind = issue.get("kind", "issue")
+            lbl = issue.get("label") or issue.get("partner_tex") or ""
+            loc = f" ({issue['location']})" if issue.get("location") else ""
+            lines.append(f"  - [{kind}] {lbl}{loc}")
+    if report.stale_submission_bundles:
+        lines.append(f"stale_submission_bundles ({len(report.stale_submission_bundles)}):")
+        for item in report.stale_submission_bundles[:10]:
+            lines.append(
+                f"  - {item.get('bundle_file')} older than {item.get('newer_source')} "
+                f"(lag={item.get('lag_seconds')}s)"
+            )
     if report.suggested_render_pages:
         pages_str = ",".join(str(p) for p in report.suggested_render_pages)
         lines.append(f"suggested_render_pages: {pages_str}")
@@ -635,7 +654,8 @@ def _run_draft(
             )
             raise typer.Exit(code=2)
         cfg.serving.backend = backend_type  # type: ignore[assignment]
-    skeleton = _read_text(input_file)
+    skeleton_raw = _read_text(input_file)
+    skeleton, _ = extract_skeleton_weights(skeleton_raw, drop_cut_candidates=False)
     original_text = _read_text(original_file) if original_file is not None else None
     eff_forbidden = _merge_forbidden_terms(forbidden_terms, loaded_rules, loaded_ctx)
     try:
@@ -776,12 +796,22 @@ def scan_paper_cmd(
         Optional[Path],
         typer.Option("--export-context", help="Export cross-paragraph paper_context.json for `stylus audit`/`draft`/`lint`."),
     ] = None,
+    profile: Annotated[
+        str,
+        typer.Option("--profile", help="Scan profile: auto | prl_main | sm_appendix (default: auto)."),
+    ] = "auto",
     as_json: Annotated[
         bool,
         typer.Option("--json/--no-json", help="Emit JSON report (default) or concise executive summary."),
     ] = True,
 ) -> None:
     """Run a deterministic whole-manuscript X-ray across Layers A (symbols/acronyms/jargon), B (structure/SM), and C (figures/captions/visual readiness)."""
+    if profile.strip().lower() not in VALID_LINT_PROFILES:
+        typer.echo(
+            f"Error: invalid --profile '{profile}'. Expected one of: auto, prl_main, sm_appendix.",
+            err=True,
+        )
+        raise typer.Exit(code=2)
     if not main_tex.exists() or main_tex.is_dir():
         typer.echo(f"Error: main LaTeX file not found: {main_tex}", err=True)
         raise typer.Exit(code=1)
@@ -793,7 +823,12 @@ def scan_paper_cmd(
         raise typer.Exit(code=1)
 
     try:
-        report, effective_rules = scan_paper(main_tex, sm_tex=sm_tex, rules_path=rules_path)
+        report, effective_rules = scan_paper(
+            main_tex,
+            sm_tex=sm_tex,
+            rules_path=rules_path,
+            profile=profile,
+        )
     except (FileNotFoundError, OSError, yaml.YAMLError, ValueError) as exc:
         typer.echo(f"Error: scan-paper failed: {exc}", err=True)
         raise typer.Exit(code=1)
@@ -815,7 +850,7 @@ def scan_paper_cmd(
         typer.echo(json.dumps(payload, indent=2, ensure_ascii=False))
         return
 
-    typer.echo(f"paper: {report.main_tex}")
+    typer.echo(f"paper: {report.main_tex} (profile={report.profile})")
     if report.sm_tex:
         typer.echo(f"supplement: {report.sm_tex}")
     typer.echo(f"rules: {report.rules_path or 'universal defaults only'}")
@@ -826,22 +861,31 @@ def scan_paper_cmd(
 
     non_acad = [jf for jf in report.jargon_findings if jf.category == "non_academic_jargon"]
     shorthands = [jf for jf in report.jargon_findings if jf.category == "internal_shorthand"]
+    coined_terms = [jf for jf in report.jargon_findings if jf.category == "coined_physics_term"]
     other_jargon = [
         jf
         for jf in report.jargon_findings
-        if jf.category not in {"non_academic_jargon", "internal_shorthand"}
+        if jf.category not in {"non_academic_jargon", "internal_shorthand", "coined_physics_term"}
     ]
     typer.echo(
         f"Layer A — symbols: {len(report.suspect_undefined_symbols)} suspect / {len(report.defined_symbols)} defined | "
         f"acronyms: {len(report.acronym_issues)} issue(s) | jargon/rules: {len(report.jargon_findings)} finding(s) "
-        f"(non_academic_jargon={len(non_acad)}, internal_shorthand={len(shorthands)}) | "
-        f"sm_notation_divergences: {len(report.sm_notation_divergences)}"
+        f"(non_academic_jargon={len(non_acad)}, internal_shorthand={len(shorthands)}, coined_physics_term={len(coined_terms)}) | "
+        f"once_used={len(report.once_used_symbols_or_terms)} | sm_notation_divergences: {len(report.sm_notation_divergences)}"
     )
+    if report.abstract_symbol_budget.get("checked"):
+        ab = report.abstract_symbol_budget
+        typer.echo(
+            f"  abstract_symbol_budget: passed={ab.get('passed')} "
+            f"(disallowed={ab.get('count', 0)})"
+        )
     for sym in report.suspect_undefined_symbols[:8]:
         typer.echo(
             f"  [SYM] {sym.symbol} ({sym.suspect_reason}) "
             f"first={sym.first_main or sym.first_abstract} count={sym.occurrences_main}"
         )
+    for ou in report.once_used_symbols_or_terms[:8]:
+        typer.echo(f"  [ONCE:{ou.kind}] {ou.term} ({ou.location})")
     for acr in report.acronym_issues[:8]:
         first_loc = acr.first_main or getattr(acr, "first_sm", None)
         typer.echo(
@@ -850,6 +894,11 @@ def scan_paper_cmd(
     for jf in other_jargon[:10]:
         locs = ", ".join(jf.locations[:3])
         typer.echo(f"  [JARGON:{jf.category}] '{jf.term}' x{jf.count} ({locs})")
+    if coined_terms:
+        typer.echo(f"  coined_physics_term ({len(coined_terms)}):")
+        for jf in coined_terms[:8]:
+            locs = ", ".join(jf.locations[:3])
+            typer.echo(f"    [JARGON:coined_physics_term] '{jf.term}' x{jf.count} ({locs})")
     if non_acad:
         typer.echo(f"  non_academic_jargon ({len(non_acad)}):")
         for jf in non_acad[:10]:
@@ -873,19 +922,30 @@ def scan_paper_cmd(
     typer.echo(
         f"Layer B — main sections: {ss.get('main_section_count', 0)}, "
         f"SM/appendix headings: {ss.get('sm_and_appendix_heading_count', 0)} (depth {ss.get('sm_max_nesting_depth', 0)}), "
-        f"words before 1st theorem: {ss.get('words_before_first_theorem')}"
+        f"words before 1st theorem: {ss.get('words_before_first_theorem')} | "
+        f"concept_density_alerts={len(report.paragraph_load_alerts)} | "
+        f"sentence_load_alerts={len(report.sentence_load_alerts)} | "
+        f"cohesion_alerts={len(report.cohesion_alerts)} | sm_alerts={len(report.sm_readability_alerts)}"
     )
+    for item in report.core_symbol_audit:
+        tag = "BURIED" if item.buried else (item.anchor_type or "unanchored")
+        typer.echo(
+            f"  [CORE_SYM] {item.symbol} x{item.occurrences_main} ({item.first_main}, {item.paragraph_word_count}w) -> {tag}"
+        )
     for al in report.structure_alerts:
         typer.echo(f"  [STRUCT] {al}")
 
     vr = report.visual_review_readiness
     typer.echo(
         f"Layer C — figures: {len(report.figures)}, compiled PDFs: {len(vr.get('compiled_pdfs', []))}, "
-        f"pdf renderer: {vr.get('pdf_renderer_backend') or 'none'}"
+        f"pdf renderer: {vr.get('pdf_renderer_backend') or 'none'}, "
+        f"pdf_sync_issues: {vr.get('pdf_sync_issue_count', 0)}"
     )
     for fig in report.figures[:8]:
         if fig.caption_issues:
             typer.echo(f"  [FIG {fig.label or fig.line_no}] {'; '.join(fig.caption_issues)}")
+        if fig.pdf_sync_issues:
+            typer.echo(f"  [FIG_SYNC {fig.label or fig.line_no}] {'; '.join(fig.pdf_sync_issues[:3])}")
     if exported_path:
         typer.echo(f"exported context: {exported_path}")
 
@@ -900,17 +960,31 @@ def render_pages_cmd(
     ] = None,
     dpi: Annotated[int, typer.Option("--dpi", help="Render resolution in DPI (72-400).")] = 150,
     max_pages: Annotated[int, typer.Option("--max-pages", help="Maximum number of pages to render.")] = 20,
+    extract_text: Annotated[
+        bool,
+        typer.Option(
+            "--extract-text/--no-extract-text",
+            help="Extract per-page PDF text via PyMuPDF alongside PNG rendering (default: on).",
+        ),
+    ] = True,
     as_json: Annotated[
         bool,
         typer.Option("--json/--no-json", help="Emit JSON report (default) or concise summary."),
     ] = True,
 ) -> None:
-    """Render compiled PDF pages to PNGs for multimodal layout, typesetting, and figure readability review."""
+    """Render compiled PDF pages to PNGs for multimodal layout, Layer V1/V2, and figure readability review."""
     if not pdf_path.exists() or pdf_path.is_dir():
         typer.echo(f"Error: PDF file not found: {pdf_path}", err=True)
         raise typer.Exit(code=1)
     try:
-        res = render_pdf_pages(pdf_path, out_dir, pages=pages, dpi=dpi, max_pages=max_pages)
+        res = render_pdf_pages(
+            pdf_path,
+            out_dir,
+            pages=pages,
+            dpi=dpi,
+            max_pages=max_pages,
+            extract_text=extract_text,
+        )
     except ValueError as exc:
         typer.echo(f"Error: {exc}", err=True)
         raise typer.Exit(code=2)
@@ -924,6 +998,8 @@ def render_pages_cmd(
     typer.echo(
         f"rendered {len(res.pages_rendered)} page(s) via {res.backend} ({res.dpi} DPI) -> {res.out_dir}"
     )
+    if res.extracted_page_texts:
+        typer.echo(f"extracted text pages: {len(res.extracted_page_texts)}")
     for img in res.image_paths:
         typer.echo(f"  - {img}")
     for note in res.notes:
@@ -1386,7 +1462,8 @@ def redraft_cmd(
             raise typer.Exit(code=2)
         cfg.serving.backend = backend_type  # type: ignore[assignment]
 
-    skeleton = _read_text(input_file)
+    skeleton_raw = _read_text(input_file)
+    skeleton, _ = extract_skeleton_weights(skeleton_raw, drop_cut_candidates=False)
     original_text = _read_text(original_file) if original_file is not None else None
     eff_forbidden = _merge_forbidden_terms(forbidden_terms, loaded_rules, loaded_ctx)
     try:
@@ -1827,8 +1904,26 @@ def lint_cmd(
         Optional[Path],
         typer.Option("--rules", help="Optional .asr-rules.yaml project rulebook."),
     ] = None,
+    profile: Annotated[
+        str,
+        typer.Option("--profile", help="Lint profile: auto | prl_main | sm_appendix (default: prl_main)."),
+    ] = "prl_main",
+    role: Annotated[
+        Optional[str],
+        typer.Option("--role", help="Optional paragraph role: abstract | intro | setup | derivation | result | discussion."),
+    ] = None,
+    is_abstract: Annotated[
+        bool,
+        typer.Option("--abstract/--no-abstract", help="Evaluate paragraph as a PRL abstract (enforces ABSTRACT_SYMBOL_BUDGET)."),
+    ] = False,
 ) -> None:
     """Run purely advisory universal readability lints and optional `.asr-rules.yaml` checks on a LaTeX paragraph."""
+    if profile.strip().lower() not in VALID_LINT_PROFILES:
+        typer.echo(
+            f"Error: invalid --profile '{profile}'. Expected one of: auto, prl_main, sm_appendix.",
+            err=True,
+        )
+        raise typer.Exit(code=2)
     text = _read_text(input_file)
     known = {x.strip() for x in known_acronyms.split(",") if x.strip()} if known_acronyms else None
     loaded_rules, loaded_ctx = _load_optional_rules_and_context(
@@ -1841,11 +1936,15 @@ def lint_cmd(
         context=loaded_ctx,
         extra_known_acronyms=known,
     )
+    eff_is_abstract = is_abstract or ((role or "").strip().lower() == "abstract")
     rep = lint_physics_prose(
         text,
         is_raw_latex=(not masked),
         known_acronyms=eff_acronyms or None,
         rules=eff_rules,
+        profile=profile,
+        role=role,
+        is_abstract=eff_is_abstract,
     )
     typer.echo(json.dumps(rep.to_dict(), indent=2, ensure_ascii=False))
 
@@ -1860,8 +1959,9 @@ def validate(
     """Run deterministic hard-gate validation and epistemic redline checks on a masked source/candidate pair."""
     cfg = _load_cfg(config_path)
     profile = _resolve_style(cfg, style)
+    src_text, _ = extract_skeleton_weights(_read_text(source_masked), drop_cut_candidates=False)
     report = validate_candidate(
-        _read_text(source_masked),
+        src_text,
         _read_text(candidate_masked),
         config=profile.validation,
     )
@@ -2891,7 +2991,7 @@ def mask(
     ] = True,
 ) -> None:
     """Mask LaTeX math, citations, references, macros, and numbers into deterministic placeholders."""
-    text = _read_text(input_file)
+    text, _ = extract_skeleton_weights(_read_text(input_file), drop_cut_candidates=False)
     res = mask_text(text, mask_numbers=mask_numbers, preserve_comments=preserve_comments)
     typer.echo(
         json.dumps(

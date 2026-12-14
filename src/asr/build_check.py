@@ -24,6 +24,8 @@ from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any
 
+from asr.masker import _scan_balanced
+
 SUPPORTED_ENGINES: tuple[str, ...] = ("latexmk", "pdflatex", "xelatex", "lualatex")
 
 _OUTPUT_PAGES_RE = re.compile(r"\(\s*(\d+)\s*pages?(?:\s*,|\s*\))", re.IGNORECASE)
@@ -113,6 +115,8 @@ class BuildCheckReport:
     warning_count: int = 0
     affected_pages: list[int] = field(default_factory=list)
     suggested_render_pages: list[int] = field(default_factory=list)
+    external_ref_issues: list[dict[str, Any]] = field(default_factory=list)
+    stale_submission_bundles: list[dict[str, Any]] = field(default_factory=list)
     status: str = "ok"  # "ok" | "warnings" | "failed" | "log_missing" | "engine_missing"
 
     def to_dict(self) -> dict[str, Any]:
@@ -538,6 +542,507 @@ def _build_engine_command(engine: str, tex_filename: str) -> list[str]:
     return [cmd_exe, "-interaction=nonstopmode", "-file-line-error", tex_filename]
 
 
+_INPUT_INCLUDE_RE = re.compile(r"\\(?:input|include)\s*\{([^}]+)\}")
+_INCLUDEGRAPHICS_RE = re.compile(r"\\includegraphics(?:\s*\[[^\]]*\])?\s*\{([^}]+)\}")
+_CMD_DEF_PREFIX_RE = re.compile(
+    r"\\(?:re|provide)?newcommand\*?\s*\{\s*$"
+    r"|\\def\s*$"
+)
+_MACRO_PARAM_RE = re.compile(r"#\d+")
+_PARTNER_STEMS: frozenset[str] = frozenset(
+    {"supplement", "supp", "sm", "main", "letter", "paper", "manuscript", "appendix"}
+)
+
+
+def _is_escaped_char(text: str, pos: int) -> bool:
+    backslashes = 0
+    i = pos - 1
+    while i >= 0 and text[i] == "\\":
+        backslashes += 1
+        i -= 1
+    return (backslashes % 2) == 1
+
+
+def _strip_tex_comments(text: str) -> str:
+    """Strip unescaped `%` comments line-by-line while preserving line breaks."""
+    out_lines: list[str] = []
+    for line in text.splitlines():
+        cut = len(line)
+        for idx, ch in enumerate(line):
+            if ch == "%" and not _is_escaped_char(line, idx):
+                cut = idx
+                break
+        out_lines.append(line[:cut])
+    return "\n".join(out_lines)
+
+
+def _read_tex_text_safe(path: Path) -> str:
+    try:
+        raw = path.read_bytes()
+    except OSError:
+        return ""
+    try:
+        return raw.decode("utf-8")
+    except UnicodeDecodeError:
+        return raw.decode("latin-1", errors="replace")
+
+
+def _rel_posix(path: Path, base_dir: Path) -> str:
+    try:
+        return path.resolve().relative_to(base_dir.resolve()).as_posix()
+    except ValueError:
+        return path.as_posix()
+
+
+def _resolve_tex_target(target: str, root_dir: Path, current_dir: Path) -> Path | None:
+    """Resolve an `\\input`/`\\include` target relative to both `root_dir` and `current_dir`."""
+    cleaned = target.strip().strip('"').strip("'")
+    if not cleaned or "#" in cleaned:
+        return None
+    for base in (root_dir, current_dir):
+        cand = base / cleaned
+        if cand.is_file():
+            return cand.resolve()
+        if not cand.name.lower().endswith(".tex"):
+            cand_tex = Path(f"{cand}.tex")
+            if cand_tex.is_file():
+                return cand_tex.resolve()
+    return None
+
+
+def _resolve_figure_target(target: str, root_dir: Path, current_dir: Path) -> Path | None:
+    cleaned = target.strip().strip('"').strip("'")
+    if not cleaned or "#" in cleaned:
+        return None
+    for base in (root_dir, current_dir):
+        cand = base / cleaned
+        if cand.is_file():
+            return cand.resolve()
+        if not cand.suffix:
+            for ext in (".pdf", ".png", ".jpg", ".jpeg", ".eps"):
+                cand_ext = Path(f"{cand}{ext}")
+                if cand_ext.is_file():
+                    return cand_ext.resolve()
+    return None
+
+
+def _collect_tex_tree(entry_tex: Path, root_dir: Path) -> list[Path]:
+    """Recursively collect `entry_tex` and its `\\input`/`\\include` targets (cycle-safe)."""
+    if not entry_tex.is_file():
+        return []
+    visited: set[Path] = set()
+    ordered: list[Path] = []
+    stack: list[Path] = [entry_tex.resolve()]
+    while stack:
+        cur = stack.pop()
+        if cur in visited or not cur.is_file():
+            continue
+        visited.add(cur)
+        ordered.append(cur)
+        stripped = _strip_tex_comments(_read_tex_text_safe(cur))
+        children: list[Path] = []
+        for match in _INPUT_INCLUDE_RE.finditer(stripped):
+            resolved = _resolve_tex_target(match.group(1), root_dir, cur.parent)
+            if resolved is not None and resolved not in visited:
+                children.append(resolved)
+        # Push in reverse so DFS visits in source order
+        for child in reversed(children):
+            stack.append(child)
+    return ordered
+
+
+def _skip_ws(text: str, pos: int) -> int:
+    n = len(text)
+    while pos < n and text[pos] in " \t\r\n":
+        pos += 1
+    return pos
+
+
+def _scan_braced_arg(text: str, pos: int) -> tuple[str, int] | None:
+    pos = _skip_ws(text, pos)
+    if pos >= len(text) or text[pos] != "{":
+        return None
+    end = _scan_balanced(text, pos, "{", "}")
+    if end is None:
+        return None
+    return text[pos + 1 : end - 1], end
+
+
+def _is_macro_definition_site(text: str, cmd_start: int) -> bool:
+    prefix = text[max(0, cmd_start - 48) : cmd_start]
+    return _CMD_DEF_PREFIX_RE.search(prefix) is not None
+
+
+def _iter_command_positions(text: str, cmd: str) -> list[int]:
+    positions: list[int] = []
+    start = 0
+    cmd_len = len(cmd)
+    n = len(text)
+    while True:
+        idx = text.find(cmd, start)
+        if idx == -1:
+            break
+        after = idx + cmd_len
+        if after >= n or not (text[after].isalpha() or text[after] == "@"):
+            if not _is_escaped_char(text, idx):
+                positions.append(idx)
+        start = after
+    return positions
+
+
+def _line_no_at(text: str, pos: int) -> int:
+    return text.count("\n", 0, pos) + 1
+
+
+def _scan_tex_directives(
+    tex_files: list[Path],
+    root_dir: Path,
+) -> tuple[list[dict[str, str]], list[dict[str, str]], set[str], list[Path]]:
+    """Scan TeX files for `\\declareexternalref`, `\\extref`, `\\label`, and `\\includegraphics`."""
+    declared_refs: list[dict[str, str]] = []
+    extrefs: list[dict[str, str]] = []
+    local_labels: set[str] = set()
+    figure_paths: list[Path] = []
+    seen_figs: set[Path] = set()
+
+    for tex_file in tex_files:
+        stripped = _strip_tex_comments(_read_tex_text_safe(tex_file))
+        rel_file = _rel_posix(tex_file, root_dir)
+
+        for pos in _iter_command_positions(stripped, "\\declareexternalref"):
+            if _is_macro_definition_site(stripped, pos):
+                continue
+            arg1 = _scan_braced_arg(stripped, pos + len("\\declareexternalref"))
+            if arg1 is None:
+                continue
+            label_raw, next_pos = arg1
+            arg2 = _scan_braced_arg(stripped, next_pos)
+            if arg2 is None:
+                continue
+            val_raw, _ = arg2
+            label = label_raw.strip()
+            val = re.sub(r"\s+", " ", val_raw.strip())
+            if not label or _MACRO_PARAM_RE.search(label) or _MACRO_PARAM_RE.search(val):
+                continue
+            declared_refs.append(
+                {
+                    "label": label,
+                    "value": val,
+                    "location": f"{rel_file}:{_line_no_at(stripped, pos)}",
+                }
+            )
+
+        for pos in _iter_command_positions(stripped, "\\extref"):
+            if _is_macro_definition_site(stripped, pos):
+                continue
+            arg1 = _scan_braced_arg(stripped, pos + len("\\extref"))
+            if arg1 is None:
+                continue
+            label = arg1[0].strip()
+            if not label or _MACRO_PARAM_RE.search(label):
+                continue
+            extrefs.append(
+                {
+                    "label": label,
+                    "location": f"{rel_file}:{_line_no_at(stripped, pos)}",
+                }
+            )
+
+        for pos in _iter_command_positions(stripped, "\\label"):
+            if _is_macro_definition_site(stripped, pos):
+                continue
+            arg1 = _scan_braced_arg(stripped, pos + len("\\label"))
+            if arg1 is None:
+                continue
+            label = arg1[0].strip()
+            if label and not _MACRO_PARAM_RE.search(label):
+                local_labels.add(label)
+
+        for match in _INCLUDEGRAPHICS_RE.finditer(stripped):
+            fig_path = _resolve_figure_target(match.group(1), root_dir, tex_file.parent)
+            if fig_path is not None and fig_path not in seen_figs:
+                seen_figs.add(fig_path)
+                figure_paths.append(fig_path)
+
+    return declared_refs, extrefs, local_labels, figure_paths
+
+
+def _parse_aux_newlabels(aux_files: list[Path]) -> dict[str, list[tuple[str, str]]]:
+    """Parse `\\newlabel{label}{{num}...}` entries from `.aux` files using balanced-brace scanning."""
+    labels: dict[str, list[tuple[str, str]]] = {}
+    for aux_path in aux_files:
+        text = _read_tex_text_safe(aux_path)
+        for pos in _iter_command_positions(text, "\\newlabel"):
+            arg1 = _scan_braced_arg(text, pos + len("\\newlabel"))
+            if arg1 is None:
+                continue
+            label_raw, next_pos = arg1
+            arg2 = _scan_braced_arg(text, next_pos)
+            if arg2 is None:
+                continue
+            group2_raw, _ = arg2
+            label = label_raw.strip()
+            if not label:
+                continue
+            inner = group2_raw.lstrip()
+            if inner.startswith("{"):
+                end_inner = _scan_balanced(inner, 0, "{", "}")
+                if end_inner is None:
+                    continue
+                num_val = re.sub(r"\s+", " ", inner[1 : end_inner - 1].strip())
+            else:
+                num_val = re.sub(r"\s+", " ", group2_raw.strip())
+            labels.setdefault(label, []).append((num_val, aux_path.name))
+    return labels
+
+
+def _discover_missing_partner_aux(
+    tex_path: Path,
+    visited_tex: set[Path],
+) -> list[tuple[Path, set[str]]]:
+    """Find partner document `.tex` files in `tex_path.parent` whose `.aux` is missing."""
+    root_dir = tex_path.parent
+    resolved_main = tex_path.resolve()
+    missing: list[tuple[Path, set[str]]] = []
+
+    for cand in sorted(root_dir.glob("*.tex")):
+        resolved_cand = cand.resolve()
+        if resolved_cand == resolved_main:
+            continue
+        if cand.with_suffix(".aux").is_file():
+            continue
+        raw = _read_tex_text_safe(cand)
+        is_doc = ("\\documentclass" in raw) or ("\\begin{document}" in raw)
+        stem_l = cand.stem.lower()
+        is_partner_name = stem_l in _PARTNER_STEMS or stem_l.startswith(("supp", "main"))
+        if resolved_cand in visited_tex and not is_doc:
+            continue
+        if not (is_doc or is_partner_name):
+            continue
+        partner_tree = _collect_tex_tree(cand, root_dir)
+        _, _, partner_labels, _ = _scan_tex_directives(partner_tree, root_dir)
+        missing.append((cand, partner_labels))
+    return missing
+
+
+def _check_external_refs(tex_path: Path) -> list[dict[str, Any]]:
+    """Validate `\\declareexternalref` and `\\extref` against compiled `*.aux` files."""
+    if not tex_path.is_file():
+        return []
+    root_dir = tex_path.parent
+    tex_tree = _collect_tex_tree(tex_path, root_dir)
+    declared_refs, extrefs, local_labels, _ = _scan_tex_directives(tex_tree, root_dir)
+    if not declared_refs and not extrefs:
+        return []
+
+    aux_files = sorted(root_dir.glob("*.aux"))
+    aux_labels = _parse_aux_newlabels(aux_files)
+    visited_set = {p.resolve() for p in tex_tree}
+    missing_partners = _discover_missing_partner_aux(tex_path, visited_set)
+
+    issues: list[dict[str, Any]] = []
+    declared_label_set = {item["label"] for item in declared_refs}
+
+    # Group unresolved external declarations for missing partner .aux guardrail
+    partner_missing_buckets: dict[Path, list[str]] = {p: [] for p, _ in missing_partners}
+    has_any_aux = len(aux_files) > 0
+
+    for item in declared_refs:
+        label = item["label"]
+        declared_val = item["value"]
+        location = item["location"]
+
+        if label in aux_labels:
+            entries = aux_labels[label]
+            if not any(num == declared_val for num, _ in entries):
+                aux_val, aux_file = entries[0]
+                issues.append(
+                    {
+                        "kind": "external_ref_value_mismatch",
+                        "label": label,
+                        "declared_value": declared_val,
+                        "aux_value": aux_val,
+                        "aux_file": aux_file,
+                        "location": location,
+                    }
+                )
+            continue
+
+        # Not present in any compiled .aux
+        if missing_partners:
+            # If the label is defined locally in main/tex_tree and main's own .aux is missing,
+            # don't blame a partner .aux for it.
+            main_aux_exists = tex_path.with_suffix(".aux").is_file()
+            if (not main_aux_exists) and (label in local_labels):
+                continue
+            matched_partner: Path | None = None
+            for p_path, p_labels in missing_partners:
+                if label in p_labels:
+                    matched_partner = p_path
+                    break
+            if matched_partner is None:
+                matched_partner = missing_partners[0][0]
+            if label not in partner_missing_buckets[matched_partner]:
+                partner_missing_buckets[matched_partner].append(label)
+        elif has_any_aux:
+            issues.append(
+                {
+                    "kind": "orphan_external_ref",
+                    "label": label,
+                    "declared_value": declared_val,
+                    "location": location,
+                }
+            )
+
+    for partner_path, labels in partner_missing_buckets.items():
+        if labels:
+            issues.append(
+                {
+                    "kind": "partner_aux_missing",
+                    "partner_tex": _rel_posix(partner_path, root_dir),
+                    "labels": labels,
+                }
+            )
+
+    for ext in extrefs:
+        label = ext["label"]
+        if label not in declared_label_set and label not in aux_labels:
+            issues.append(
+                {
+                    "kind": "undeclared_extref",
+                    "label": label,
+                    "location": ext["location"],
+                }
+            )
+
+    return issues
+
+
+def _collect_bundle_source_deps(prefix: str, root_dir: Path) -> list[Path]:
+    """Collect root `.tex`, `\\input` dependencies, and referenced figures for `submission/<prefix>_arxiv.tex`."""
+    deps: list[Path] = []
+    seen: set[Path] = set()
+
+    def _add(p: Path) -> None:
+        rp = p.resolve()
+        if rp not in seen and p.is_file():
+            seen.add(rp)
+            deps.append(rp)
+
+    root_tex = root_dir / f"{prefix}.tex"
+    if root_tex.is_file():
+        tex_tree = _collect_tex_tree(root_tex, root_dir)
+        for p in tex_tree:
+            _add(p)
+        _, _, _, figs = _scan_tex_directives(tex_tree, root_dir)
+        for fp in figs:
+            _add(fp)
+
+    macros_tex = root_dir / "macros.tex"
+    if macros_tex.is_file():
+        _add(macros_tex)
+
+    # Fallback when root_tex has no \input/sections deps (e.g. minimal layout)
+    sections_dir = root_dir / "sections"
+    if sections_dir.is_dir() and not any(sections_dir.resolve() in p.parents for p in deps):
+        if prefix.lower().startswith(("supp", "sm")):
+            for sec in sorted(sections_dir.glob("supp*.tex")):
+                _add(sec)
+        else:
+            for sec in sorted(sections_dir.glob("*.tex")):
+                if not sec.name.lower().startswith("supp"):
+                    _add(sec)
+
+    return deps
+
+
+def _check_submission_freshness(tex_path: Path) -> list[dict[str, Any]]:
+    """Check whether `submission/*_arxiv.tex` and `submission/figures/*` lag behind sources."""
+    if not tex_path.is_file():
+        return []
+    root_dir = tex_path.parent
+    submission_dir = root_dir / "submission"
+    if not submission_dir.is_dir():
+        return []
+
+    stale: list[dict[str, Any]] = []
+
+    for bundle_tex in sorted(submission_dir.glob("*_arxiv.tex")):
+        if not bundle_tex.is_file():
+            continue
+        try:
+            bundle_mtime = bundle_tex.stat().st_mtime
+        except OSError:
+            continue
+        prefix = bundle_tex.name[: -len("_arxiv.tex")]
+        sources = _collect_bundle_source_deps(prefix, root_dir)
+
+        newest_src: Path | None = None
+        newest_mtime = bundle_mtime
+        for src in sources:
+            try:
+                src_mtime = src.stat().st_mtime
+            except OSError:
+                continue
+            if src_mtime > newest_mtime:
+                newest_mtime = src_mtime
+                newest_src = src
+
+        if newest_src is not None:
+            stale.append(
+                {
+                    "bundle_file": _rel_posix(bundle_tex, root_dir),
+                    "newer_source": _rel_posix(newest_src, root_dir),
+                    "lag_seconds": round(newest_mtime - bundle_mtime, 2),
+                }
+            )
+
+    sub_figs_dir = submission_dir / "figures"
+    src_figs_dir = root_dir / "figures"
+    if sub_figs_dir.is_dir() and src_figs_dir.is_dir():
+        for sub_fig in sorted(sub_figs_dir.rglob("*")):
+            if not sub_fig.is_file():
+                continue
+            try:
+                sub_mtime = sub_fig.stat().st_mtime
+            except OSError:
+                continue
+            rel_sub = sub_fig.relative_to(sub_figs_dir)
+            src_fig = src_figs_dir / rel_sub
+            if not src_fig.is_file():
+                alt_fig = src_figs_dir / sub_fig.name
+                src_fig = alt_fig if alt_fig.is_file() else src_fig
+            if not src_fig.is_file():
+                continue
+            try:
+                src_mtime = src_fig.stat().st_mtime
+            except OSError:
+                continue
+            if src_mtime > sub_mtime:
+                stale.append(
+                    {
+                        "bundle_file": _rel_posix(sub_fig, root_dir),
+                        "newer_source": _rel_posix(src_fig, root_dir),
+                        "lag_seconds": round(src_mtime - sub_mtime, 2),
+                    }
+                )
+
+    return stale
+
+
+def _attach_project_checks(report: BuildCheckReport, tex: Path) -> BuildCheckReport:
+    """Populate external-ref and submission-freshness checks on `report` when `tex` exists."""
+    if not tex.is_file():
+        return report
+    report.external_ref_issues = _check_external_refs(tex)
+    report.stale_submission_bundles = _check_submission_freshness(tex)
+    if report.status == "ok" and (
+        report.external_ref_issues or report.stale_submission_bundles
+    ):
+        report.status = "warnings"
+    return report
+
+
 def check_latex_build(
     tex_path: str | Path,
     *,
@@ -553,42 +1058,51 @@ def check_latex_build(
 
     if not run_build:
         if not log.is_file():
-            return BuildCheckReport(
+            return _attach_project_checks(
+                BuildCheckReport(
+                    tex_path=str(tex),
+                    log_path=None,
+                    engine="log_only",
+                    compiled_ok=False,
+                    return_code=None,
+                    page_count=None,
+                    page_limit=page_limit,
+                    page_limit_exceeded=False,
+                    overfull_threshold_pt=overfull_threshold_pt,
+                    status="log_missing",
+                ),
+                tex,
+            )
+        log_text = _read_log_text(log)
+        return _attach_project_checks(
+            parse_latex_log(
+                log_text,
                 tex_path=str(tex),
-                log_path=None,
+                log_path=str(log),
+                overfull_threshold_pt=overfull_threshold_pt,
+                page_limit=page_limit,
                 engine="log_only",
+                return_code=None,
+            ),
+            tex,
+        )
+
+    selected_engine = detect_latex_engine(engine)
+    if selected_engine is None:
+        return _attach_project_checks(
+            BuildCheckReport(
+                tex_path=str(tex),
+                log_path=str(log) if log.is_file() else None,
+                engine="unavailable",
                 compiled_ok=False,
                 return_code=None,
                 page_count=None,
                 page_limit=page_limit,
                 page_limit_exceeded=False,
                 overfull_threshold_pt=overfull_threshold_pt,
-                status="log_missing",
-            )
-        log_text = _read_log_text(log)
-        return parse_latex_log(
-            log_text,
-            tex_path=str(tex),
-            log_path=str(log),
-            overfull_threshold_pt=overfull_threshold_pt,
-            page_limit=page_limit,
-            engine="log_only",
-            return_code=None,
-        )
-
-    selected_engine = detect_latex_engine(engine)
-    if selected_engine is None:
-        return BuildCheckReport(
-            tex_path=str(tex),
-            log_path=str(log) if log.is_file() else None,
-            engine="unavailable",
-            compiled_ok=False,
-            return_code=None,
-            page_count=None,
-            page_limit=page_limit,
-            page_limit_exceeded=False,
-            overfull_threshold_pt=overfull_threshold_pt,
-            status="engine_missing",
+                status="engine_missing",
+            ),
+            tex,
         )
 
     cmd = _build_engine_command(selected_engine, tex.name)
@@ -621,58 +1135,70 @@ def check_latex_build(
                 report.errors.append(timeout_msg)
             report.compiled_ok = False
             report.status = "failed"
-            return report
-        return BuildCheckReport(
-            tex_path=str(tex),
-            log_path=None,
-            engine=selected_engine,
-            compiled_ok=False,
-            return_code=None,
-            page_count=None,
-            page_limit=page_limit,
-            page_limit_exceeded=False,
-            errors=[timeout_msg],
-            overfull_threshold_pt=overfull_threshold_pt,
-            status="failed",
+            return _attach_project_checks(report, tex)
+        return _attach_project_checks(
+            BuildCheckReport(
+                tex_path=str(tex),
+                log_path=None,
+                engine=selected_engine,
+                compiled_ok=False,
+                return_code=None,
+                page_count=None,
+                page_limit=page_limit,
+                page_limit_exceeded=False,
+                errors=[timeout_msg],
+                overfull_threshold_pt=overfull_threshold_pt,
+                status="failed",
+            ),
+            tex,
         )
     except OSError as exc:
-        return BuildCheckReport(
-            tex_path=str(tex),
-            log_path=str(log) if log.is_file() else None,
-            engine=selected_engine,
-            compiled_ok=False,
-            return_code=None,
-            page_count=None,
-            page_limit=page_limit,
-            page_limit_exceeded=False,
-            errors=[f"Failed to execute {selected_engine}: {exc}"],
-            overfull_threshold_pt=overfull_threshold_pt,
-            status="failed",
+        return _attach_project_checks(
+            BuildCheckReport(
+                tex_path=str(tex),
+                log_path=str(log) if log.is_file() else None,
+                engine=selected_engine,
+                compiled_ok=False,
+                return_code=None,
+                page_count=None,
+                page_limit=page_limit,
+                page_limit_exceeded=False,
+                errors=[f"Failed to execute {selected_engine}: {exc}"],
+                overfull_threshold_pt=overfull_threshold_pt,
+                status="failed",
+            ),
+            tex,
         )
 
     if log.is_file():
-        return parse_latex_log(
-            _read_log_text(log),
-            tex_path=str(tex),
-            log_path=str(log),
-            overfull_threshold_pt=overfull_threshold_pt,
-            page_limit=page_limit,
-            engine=selected_engine,
-            return_code=proc.returncode,
+        return _attach_project_checks(
+            parse_latex_log(
+                _read_log_text(log),
+                tex_path=str(tex),
+                log_path=str(log),
+                overfull_threshold_pt=overfull_threshold_pt,
+                page_limit=page_limit,
+                engine=selected_engine,
+                return_code=proc.returncode,
+            ),
+            tex,
         )
 
     if proc.returncode == 0:
-        return BuildCheckReport(
-            tex_path=str(tex),
-            log_path=None,
-            engine=selected_engine,
-            compiled_ok=False,
-            return_code=proc.returncode,
-            page_count=None,
-            page_limit=page_limit,
-            page_limit_exceeded=False,
-            overfull_threshold_pt=overfull_threshold_pt,
-            status="log_missing",
+        return _attach_project_checks(
+            BuildCheckReport(
+                tex_path=str(tex),
+                log_path=None,
+                engine=selected_engine,
+                compiled_ok=False,
+                return_code=proc.returncode,
+                page_count=None,
+                page_limit=page_limit,
+                page_limit_exceeded=False,
+                overfull_threshold_pt=overfull_threshold_pt,
+                status="log_missing",
+            ),
+            tex,
         )
 
     combined_output = "\n".join(part for part in (proc.stdout, proc.stderr) if part).strip()
@@ -694,18 +1220,21 @@ def check_latex_build(
             report.errors.append(last_line)
         report.compiled_ok = False
         report.status = "failed"
-        return report
+        return _attach_project_checks(report, tex)
 
-    return BuildCheckReport(
-        tex_path=str(tex),
-        log_path=None,
-        engine=selected_engine,
-        compiled_ok=False,
-        return_code=proc.returncode,
-        page_count=None,
-        page_limit=page_limit,
-        page_limit_exceeded=False,
-        errors=[f"{selected_engine} exited with code {proc.returncode} and produced no .log file."],
-        overfull_threshold_pt=overfull_threshold_pt,
-        status="failed",
+    return _attach_project_checks(
+        BuildCheckReport(
+            tex_path=str(tex),
+            log_path=None,
+            engine=selected_engine,
+            compiled_ok=False,
+            return_code=proc.returncode,
+            page_count=None,
+            page_limit=page_limit,
+            page_limit_exceeded=False,
+            errors=[f"{selected_engine} exited with code {proc.returncode} and produced no .log file."],
+            overfull_threshold_pt=overfull_threshold_pt,
+            status="failed",
+        ),
+        tex,
     )

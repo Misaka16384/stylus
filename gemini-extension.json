@@ -1,6 +1,6 @@
 {
   "name": "stylus",
-  "version": "5.0.0",
+  "version": "5.1.0",
   "description": "Whole-manuscript LaTeX readability reviewer & Style-First PRL/PRB drafting engine for theoretical physics, powered by Comet-4.0-L-12B & Comet-4.0-B-12B.",
   "mcpServers": {
     "stylus": {

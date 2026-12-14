@@ -32,10 +32,11 @@ from asr.build_check import SUPPORTED_ENGINES, check_latex_build as _check_latex
 from asr.config import load_config, resolve_default_config_path
 from asr.env import detect_environment as _detect_environment
 from asr.masker import extract_placeholders, mask_text
-from asr.mentor_lint import lint_physics_prose
+from asr.mentor_lint import VALID_LINT_PROFILES, lint_physics_prose
 from asr.pdf_render import render_pdf_pages
 from asr.physanchor import RefutedNodeError, export_physanchor_skeleton
 from asr.pipeline import BatchDraftItem, draft_batch, draft_paragraph, redraft_paragraph
+from asr.postprocess import extract_skeleton_weights
 from asr.rules import (
     PaperContext,
     ProjectRules,
@@ -158,7 +159,7 @@ def build_mcp_server(config_path: Path | None = None):
     init_params = inspect.signature(_ServerCls.__init__).parameters
     if "instructions" in init_params:
         server_kwargs["instructions"] = (
-            "Stylus v5.0.0 MCP server (13 deterministic tools) powered by Comet-4.0-L-12B (PRL) and "
+            f"Stylus v{__version__} MCP server (13 deterministic tools) powered by Comet-4.0-L-12B (PRL) and "
             "Comet-4.0-B-12B (PRB/PRX). Run Phase 1 whole-manuscript review across Main+Appendix+SM "
             "(detect_environment, list_styles, scan_latex_paper, render_pdf_for_visual_review, "
             "check_latex_build) and Phase 1.5 physics causality/register cleanup before Phase 2 "
@@ -216,8 +217,13 @@ def build_mcp_server(config_path: Path | None = None):
         sm_tex: str | None = None,
         rules_path: str | None = None,
         export_context: str | None = None,
+        profile: str = "auto",
     ) -> str:
         """Deterministically scan a multi-file LaTeX manuscript across Layers A (symbols/acronyms/jargon), B (narrative structure & SM), and C (figure captions & visual review readiness)."""
+        if (profile or "").strip().lower() not in VALID_LINT_PROFILES:
+            _fail(
+                f"Invalid profile '{profile}'. Expected one of: auto, prl_main, sm_appendix."
+            )
         p_main = Path(main_tex)
         if not p_main.is_file():
             _fail(f"Main LaTeX file not found: {main_tex}")
@@ -231,6 +237,7 @@ def build_mcp_server(config_path: Path | None = None):
                 p_main,
                 sm_tex=sm_tex,
                 rules_path=rules_path,
+                profile=profile,
             )
             payload = report.to_dict()
             if export_context:
@@ -248,8 +255,9 @@ def build_mcp_server(config_path: Path | None = None):
         pages: str | None = None,
         dpi: int = 150,
         max_pages: int = 20,
+        extract_text: bool = True,
     ) -> str:
-        """Render compiled PDF pages to PNG images for multimodal layout, typesetting, and figure readability review (pure scientific readability only)."""
+        """Render compiled PDF pages to PNG images for multimodal layout, Layer V1/V2 visual architecture, and figure readability review (pure scientific readability only)."""
         p_pdf = Path(pdf_path)
         if not p_pdf.is_file():
             _fail(f"PDF file not found: {pdf_path}")
@@ -261,6 +269,7 @@ def build_mcp_server(config_path: Path | None = None):
                 pages=pages,
                 dpi=dpi,
                 max_pages=max_pages,
+                extract_text=extract_text,
             )
         except (FileNotFoundError, ValueError, RuntimeError, OSError) as exc:
             _fail(f"Failed to render PDF pages: {exc}")
@@ -362,7 +371,9 @@ def build_mcp_server(config_path: Path | None = None):
         if max_words is not None and max_words < 1:
             _fail(f"max_words must be >= 1, got {max_words}.")
         loaded_rules, loaded_ctx = _load_rules_ctx(rules_path, context_path)
-        norm_skel = _normalize_text_input(skeleton)
+        norm_skel, _ = extract_skeleton_weights(
+            _normalize_text_input(skeleton), drop_cut_candidates=False
+        )
         norm_orig = _normalize_text_input(original) if original is not None else None
         norm_prev = _normalize_text_input(prev_paragraph) if prev_paragraph else None
         eff_forbidden = _merge_forbidden_terms(forbidden_terms, loaded_rules, loaded_ctx)
@@ -447,7 +458,9 @@ def build_mcp_server(config_path: Path | None = None):
         if not clean_missing:
             _fail("missing_premises must contain at least one non-empty premise.")
         loaded_rules, loaded_ctx = _load_rules_ctx(rules_path, context_path)
-        norm_skel = _normalize_text_input(skeleton)
+        norm_skel, _ = extract_skeleton_weights(
+            _normalize_text_input(skeleton), drop_cut_candidates=False
+        )
         norm_orig = _normalize_text_input(original) if original is not None else None
         norm_prev = _normalize_text_input(prev_paragraph) if prev_paragraph else None
         eff_forbidden = _merge_forbidden_terms(forbidden_terms, loaded_rules, loaded_ctx)
@@ -561,7 +574,9 @@ def build_mcp_server(config_path: Path | None = None):
             batch_items.append(
                 BatchDraftItem(
                     item_id=item_id,
-                    skeleton=_normalize_text_input(raw_skel),
+                    skeleton=extract_skeleton_weights(
+                        _normalize_text_input(raw_skel), drop_cut_candidates=False
+                    )[0],
                     original=_normalize_text_input(item_orig) if item_orig is not None else None,
                     style=item_style,
                     locked_terms=_opt_str_list("locked_terms"),
@@ -617,7 +632,9 @@ def build_mcp_server(config_path: Path | None = None):
     ) -> str:
         """Deterministically verify LaTeX entity/placeholder conservation and epistemic redline flags."""
         profile = _get_style(style)
-        norm_skel = _normalize_text_input(skeleton)
+        norm_skel, _ = extract_skeleton_weights(
+            _normalize_text_input(skeleton), drop_cut_candidates=False
+        )
         norm_cand = _normalize_text_input(candidate)
         skel_m = mask_text(norm_skel, mask_numbers=True, preserve_comments=True)
         cand_m = mask_text(norm_cand, mask_numbers=True, preserve_comments=True)
@@ -695,19 +712,30 @@ def build_mcp_server(config_path: Path | None = None):
         known_acronyms: list[str] | None = None,
         context_path: str | None = None,
         rules_path: str | None = None,
+        profile: str = "prl_main",
+        role: str | None = None,
+        is_abstract: bool = False,
     ) -> str:
-        """Run advisory universal readability lints and optional `.asr-rules.yaml` checks on a physics LaTeX paragraph."""
+        """Run advisory universal readability lints, concept-density/sentence-load checks, Phase 1.5 focus/scope flags, and optional `.asr-rules.yaml` checks on a physics LaTeX paragraph."""
+        if (profile or "").strip().lower() not in VALID_LINT_PROFILES:
+            _fail(
+                f"Invalid profile '{profile}'. Expected one of: auto, prl_main, sm_appendix."
+            )
         loaded_rules, loaded_ctx = _load_rules_ctx(rules_path, context_path)
         eff_rules, eff_acronyms, _ = merge_rules_and_context(
             rules=loaded_rules,
             context=loaded_ctx,
             extra_known_acronyms=set(known_acronyms) if known_acronyms else None,
         )
+        eff_is_abstract = is_abstract or ((role or "").strip().lower() == "abstract")
         rep = lint_physics_prose(
             _normalize_text_input(text),
             is_raw_latex=True,
             known_acronyms=eff_acronyms or None,
             rules=eff_rules,
+            profile=profile,
+            role=role,
+            is_abstract=eff_is_abstract,
         )
         return json.dumps(rep.to_dict(), indent=2, ensure_ascii=False)
 

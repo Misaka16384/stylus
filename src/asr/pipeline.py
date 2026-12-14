@@ -38,6 +38,7 @@ from asr.postprocess import (
     count_prev_5gram_overlap,
     detect_placeholder_syntax_issues,
     extract_locked_terms,
+    extract_skeleton_weights,
     inline_missing_premises_into_skeleton,
 )
 from asr.prompting import extract_prev_end, format_completion_prompt
@@ -709,8 +710,9 @@ async def draft_paragraph(
     max_redraft_rounds: int = 1,
     dynamic_max_tokens: bool = True,
     prev_paragraph: str | None = None,
+    prune_cut_candidates: bool = False,
 ) -> DraftResponse:
-    """Run Extract Locks -> Auto-Lock Premises -> Inert PREV_END -> Mask -> Best-of-N -> Drift/Bleed Audit -> Fidelity-Tiered Rank -> Optional Guided Auto-Redraft."""
+    """Run Extract Weights & Locks -> Auto-Lock Premises -> Inert PREV_END -> Mask -> Best-of-N -> Drift/Bleed Audit -> Fidelity-Tiered Rank -> Optional Guided Auto-Redraft."""
     if selection_mode not in _VALID_SELECTION_MODES:
         valid = ", ".join(sorted(_VALID_SELECTION_MODES))
         raise ValueError(
@@ -719,8 +721,11 @@ async def draft_paragraph(
 
     profile = config.get_style(style)
 
-    # 1. Transparently extract inline `[[...]]` / `[LOCKED_TERMS]` before masking so zero OOD tokens hit the LoRA
-    clean_skeleton, inline_terms = extract_locked_terms(skeleton)
+    # 1. Transparently strip `[weight: ...]` and extract `[[...]]` / `[LOCKED_TERMS]` before masking so zero OOD tokens hit the LoRA
+    skeleton_no_weights, _ = extract_skeleton_weights(
+        skeleton, drop_cut_candidates=prune_cut_candidates
+    )
+    clean_skeleton, inline_terms = extract_locked_terms(skeleton_no_weights)
     all_locked_terms = _merge_locked_terms(inline_terms, locked_terms)
     explicit_prose_locked, explicit_structured_locked = _split_prose_and_structured_terms(
         all_locked_terms
@@ -978,7 +983,8 @@ async def redraft_paragraph(
     woven naturally into journal prose instead of parenthetical patches.
     """
     cleaned_missing = _merge_locked_terms([], missing_premises)
-    inlined_skeleton = inline_missing_premises_into_skeleton(skeleton, cleaned_missing)
+    skeleton_no_weights, _ = extract_skeleton_weights(skeleton, drop_cut_candidates=False)
+    inlined_skeleton = inline_missing_premises_into_skeleton(skeleton_no_weights, cleaned_missing)
     prose_missing, _structured_missing = _split_prose_and_structured_terms(cleaned_missing)
     merged_locked = _merge_locked_terms(list(locked_terms or []), prose_missing)
 
@@ -1058,7 +1064,10 @@ async def draft_batch(
             try:
                 profile = config.get_style(item_style)
                 base_n = n if n is not None else profile.sampling.n
-                clean_skel, _ = extract_locked_terms(item.skeleton)
+                skel_no_weights, _ = extract_skeleton_weights(
+                    item.skeleton, drop_cut_candidates=False
+                )
+                clean_skel, _ = extract_locked_terms(skel_no_weights)
                 masked_skel = mask_text(
                     clean_skel, mask_numbers=mask_numbers, preserve_comments=True
                 ).masked

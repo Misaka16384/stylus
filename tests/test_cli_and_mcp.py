@@ -1670,7 +1670,7 @@ def test_cli_version_help_panels_and_mcp_help() -> None:
 
     from asr import __version__
 
-    assert __version__ == "5.0.0"
+    assert __version__ == "5.1.0"
     expected_version = f"Stylus {__version__} (Comet-4.0-L-12B / Comet-4.0-B-12B)"
 
     for flag in ("--version", "-V"):
@@ -2357,4 +2357,228 @@ async def test_mcp_v43_draft_redraft_batch_and_strict_audit(
 
     with pytest.raises(tool_error_cls, match="skeleton"):
         await server.tools["draft_latex_batch"](items=[{"item_id": "bad"}])
+
+
+def test_cli_m5_profiles_extract_text_build_human_and_weight_stripping(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import subprocess
+
+    from asr.backend import InferenceBackend, RawCandidate
+
+    # 1) scan-paper --profile & --no-json new sections, invalid profile -> exit 2
+    main_tex = tmp_path / "main.tex"
+    main_tex.write_text(
+        r"""
+\documentclass[aps,prl,twocolumn]{revtex4-2}
+\begin{document}
+\begin{abstract}
+We study $\eta(x)$ in $1\mathrm{D}$.
+\end{abstract}
+\maketitle
+\section{Introduction}
+We use a zero-spread map $\rho_*$ and raw duality in the setup.
+Here we revisit the raw duality again.
+\end{document}
+""",
+        encoding="utf-8",
+    )
+    res_scan = runner.invoke(
+        app,
+        ["scan-paper", str(main_tex), "--profile", "prl_main", "--no-json"],
+    )
+    assert res_scan.exit_code == 0, res_scan.output
+    assert "profile=prl_main" in res_scan.output
+    assert "once_used=" in res_scan.output
+    assert "abstract_symbol_budget:" in res_scan.output
+    assert "pdf_sync_issues:" in res_scan.output
+
+    assert runner.invoke(app, ["scan-paper", str(main_tex), "--profile", "bogus"]).exit_code == 2
+
+    # 2) lint --profile, --role, --abstract
+    abs_file = tmp_path / "abs.tex"
+    abs_file.write_text(r"We study $\eta(x)$ and $\Lambda(w)$ in $1\mathrm{D}$.", encoding="utf-8")
+    res_lint = runner.invoke(
+        app,
+        ["lint", str(abs_file), "--profile", "prl_main", "--role", "abstract", "--abstract"],
+    )
+    assert res_lint.exit_code == 0, res_lint.output
+    lint_data = json.loads(res_lint.output)
+    assert any(i["rule_id"] == "ABSTRACT_SYMBOL_BUDGET" for i in lint_data["issues"])
+    assert lint_data["metrics"]["profile"] == "prl_main"
+    assert runner.invoke(app, ["lint", str(abs_file), "--profile", "bogus"]).exit_code == 2
+
+    # 3) render-pages --extract-text / --no-extract-text
+    fitz = pytest.importorskip("pymupdf")
+    real_pdf = tmp_path / "demo.pdf"
+    doc = fitz.open()
+    pg = doc.new_page()
+    pg.insert_text((72, 72), "Hello PyMuPDF Page 1")
+    doc.save(str(real_pdf))
+    doc.close()
+
+    res_ren_txt = runner.invoke(
+        app,
+        ["render-pages", str(real_pdf), "--out", str(tmp_path / "p_yes"), "--extract-text"],
+    )
+    assert res_ren_txt.exit_code == 0, res_ren_txt.output
+    d_ren_txt = json.loads(res_ren_txt.output)
+    assert "Hello PyMuPDF Page 1" in d_ren_txt["extracted_page_texts"]["1"]
+
+    res_ren_notxt = runner.invoke(
+        app,
+        ["render-pages", str(real_pdf), "--out", str(tmp_path / "p_no"), "--no-extract-text"],
+    )
+    assert res_ren_notxt.exit_code == 0, res_ren_notxt.output
+    d_ren_notxt = json.loads(res_ren_notxt.output)
+    assert d_ren_notxt["extracted_page_texts"] == {}
+
+    # 4) check-build --no-json surfaces external_ref_issues & stale_submission_bundles
+    cb_dir = tmp_path / "cb_only"
+    cb_dir.mkdir()
+    b_tex = cb_dir / "b.tex"
+    b_tex.write_text(
+        "\\documentclass{revtex4-2}\n\\declareexternalref{fig:old}{1}\n\\begin{document}Hi\\end{document}\n",
+        encoding="utf-8",
+    )
+    (cb_dir / "b.aux").write_text("\\relax\n\\newlabel{fig:real}{{1}{1}}\n", encoding="utf-8")
+    (cb_dir / "b.log").write_text(
+        "[1]\nOutput written on b.pdf (1 page, 1000 bytes).\n",
+        encoding="utf-8",
+    )
+    res_cb = runner.invoke(app, ["check-build", str(b_tex), "--no-json"])
+    assert res_cb.exit_code == 0, res_cb.output
+    assert "external_ref_issues (1):" in res_cb.output
+    assert "orphan_external_ref" in res_cb.output
+
+    # 5) [weight: ...] stripping across mask, validate, check-skeleton, draft, redraft, draft-batch, audit
+    skel_w = (
+        "[ROLE] result\n"
+        "[POINTS]\n"
+        "- [rigor: derivation] [weight: core] The coupling $g \\gg \\Delta$ holds.\n"
+        "[CONDITIONS]\n"
+        "- [weight: cut_candidate] Secondary finite-size note.\n"
+    )
+    skel_w_file = tmp_path / "skel_w.txt"
+    skel_w_file.write_text(skel_w, encoding="utf-8")
+
+    # mask strips [weight: ...]
+    res_mask = runner.invoke(app, ["mask", str(skel_w_file)])
+    assert res_mask.exit_code == 0, res_mask.output
+    assert "[weight:" not in json.loads(res_mask.output)["masked"]
+
+    # validate strips [weight: ...] from source
+    cand_m_file = tmp_path / "cand_m.txt"
+    cand_m_file.write_text("The coupling <MATH_1> holds.", encoding="utf-8")
+    skel_m_file = tmp_path / "skel_m.txt"
+    skel_m_file.write_text(
+        "[ROLE] result\n[POINTS]\n- [rigor: derivation] [weight: core] The coupling <MATH_1> holds.\n",
+        encoding="utf-8",
+    )
+    res_val = runner.invoke(app, ["validate", "-s", str(skel_m_file), "-t", str(cand_m_file)])
+    assert res_val.exit_code == 0, res_val.output
+    assert json.loads(res_val.output)["passed"] is True
+
+    # check-skeleton surfaces weight_summary + unpruned_cut_candidates and passes cleanly
+    orig_w_file = tmp_path / "orig_w.tex"
+    orig_w_file.write_text("The coupling $g \\gg \\Delta$ holds with a secondary finite-size note.", encoding="utf-8")
+    res_cs = runner.invoke(app, ["check-skeleton", "-o", str(orig_w_file), "-s", str(skel_w_file)])
+    assert res_cs.exit_code == 0, res_cs.output
+    cs_data = json.loads(res_cs.output)
+    assert cs_data["cut_candidates"] == ["Secondary finite-size note."]
+    assert "unpruned_cut_candidates:1" in cs_data["warnings"]
+
+    # draft / redraft / draft-batch strip [weight: ...] prior to prompt
+    prompts_seen: list[str] = []
+
+    class _WeightCheckBackend(InferenceBackend):
+        async def generate_candidates(self, prompt, style, *, n, base_seed=42, max_tokens_override=None):
+            prompts_seen.append(prompt)
+            txt = "The coupling <MATH_1> holds in 1D with a secondary finite-size note."
+            return [
+                RawCandidate(index=i, seed=base_seed + i, raw_text=txt, cleaned_text=txt, adapter_label=style.display_name)
+                for i in range(n)
+            ]
+
+    monkeypatch.setattr("asr.pipeline.create_backend", lambda _s: _WeightCheckBackend())
+    res_dr = runner.invoke(app, ["draft", "-i", str(skel_w_file), "--n", "1", "--no-auto-redraft"])
+    assert res_dr.exit_code == 0, res_dr.output
+    res_rd = runner.invoke(
+        app,
+        ["redraft", "-i", str(skel_w_file), "--missing-premise", "in 1D", "--n", "1"],
+    )
+    assert res_rd.exit_code == 0, res_rd.output
+    batch_w = tmp_path / "batch_w.json"
+    batch_w.write_text(json.dumps([{"item_id": "w1", "skeleton": skel_w}]), encoding="utf-8")
+    res_db = runner.invoke(app, ["draft-batch", "-i", str(batch_w), "--n", "1"])
+    assert res_db.exit_code == 0, res_db.output
+    assert prompts_seen and all("[weight:" not in p for p in prompts_seen)
+
+    # audit with weighted skeleton
+    cand_w_file = tmp_path / "cand_w.tex"
+    cand_w_file.write_text("The coupling $g \\gg \\Delta$ holds with a secondary finite-size note.", encoding="utf-8")
+    res_aud = runner.invoke(
+        app,
+        ["audit", "-o", str(orig_w_file), "-t", str(cand_w_file), "-s", str(skel_w_file)],
+    )
+    assert res_aud.exit_code == 0, res_aud.output
+    assert json.loads(res_aud.output)["hard_passed"] is True
+
+
+@pytest.mark.asyncio
+async def test_mcp_m5_extended_params_and_weight_stripping(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _install_fake_mcp_modules(monkeypatch, variant="v2")
+    server = build_mcp_server()
+    assert set(server.tools.keys()) == EXPECTED_MCP_TOOLS
+
+    # 1) scan_latex_paper(..., profile="prl_main")
+    main_tex = tmp_path / "m.tex"
+    main_tex.write_text(
+        r"\documentclass[aps,prl]{revtex4-2}\begin{document}\begin{abstract}Variable $\eta(x)$.\end{abstract}\section{Intro}Text.\end{document}",
+        encoding="utf-8",
+    )
+    scan_data = json.loads(await server.tools["scan_latex_paper"](main_tex=str(main_tex), profile="prl_main"))
+    assert scan_data["profile"] == "prl_main"
+    assert scan_data["abstract_symbol_budget"]["passed"] is False
+
+    # 2) mentor_lint_draft(..., profile="prl_main", role="setup", is_abstract=False)
+    lint_data = json.loads(
+        await server.tools["mentor_lint_draft"](
+            text="The duality map $\\varphi$ preserves symmetry.",
+            profile="prl_main",
+            role="setup",
+            is_abstract=False,
+        )
+    )
+    assert lint_data["metrics"]["profile"] == "prl_main"
+    assert any(i["rule_id"] == "SCOPE_MISREADING_STRESS_TEST" for i in lint_data["issues"])
+
+    # 3) render_pdf_for_visual_review(..., extract_text=False / True)
+    fitz = pytest.importorskip("pymupdf")
+    pdf_p = tmp_path / "p.pdf"
+    doc = fitz.open()
+    doc.new_page().insert_text((72, 72), "MCP PyMuPDF Text")
+    doc.save(str(pdf_p))
+    doc.close()
+
+    ren_with = json.loads(
+        await server.tools["render_pdf_for_visual_review"](
+            pdf_path=str(pdf_p), out_dir=str(tmp_path / "out_y"), extract_text=True
+        )
+    )
+    assert "MCP PyMuPDF Text" in ren_with["extracted_page_texts"]["1"]
+    ren_without = json.loads(
+        await server.tools["render_pdf_for_visual_review"](
+            pdf_path=str(pdf_p), out_dir=str(tmp_path / "out_n"), extract_text=False
+        )
+    )
+    assert ren_without["extracted_page_texts"] == {}
+
+    # 4) validate_latex_draft strips [weight: ...] cleanly
+    skel_w = "[ROLE] setup\n[POINTS]\n- [rigor: definition] [weight: core] The Hamiltonian $H$ is local.\n"
+    cand = "The Hamiltonian $H$ is local."
+    val_data = json.loads(await server.tools["validate_latex_draft"](skeleton=skel_w, candidate=cand, style="prl"))
+    assert val_data["passed"] is True, val_data
 

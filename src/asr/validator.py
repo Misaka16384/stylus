@@ -36,7 +36,7 @@ LIST_OR_HEADING_RE = re.compile(r"(?:^|\n)\s*(?:[-*+•]\s+|\d+[.)]\s+|#{1,6}\s+
 
 # Paragraph Skeleton IR structural tags that must NEVER leak into drafted prose
 IR_TAG_RE = re.compile(
-    r"(?:\[(?:ROLE|TRANSITION|POINTS|CONDITIONS|CAVEATS)\]|\[rigor\s*:\s*[a-z_]+\])",
+    r"(?:\[(?:ROLE|TRANSITION|POINTS|CONDITIONS|CAVEATS)\]|\[(?:rigor|weight)\s*:\s*[a-z_]+\])",
     re.IGNORECASE,
 )
 ROLE_LINE_RE = re.compile(r"(?:^|\n)\s*\[ROLE\]\s*[A-Za-z_]+\b", re.IGNORECASE)

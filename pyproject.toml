@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "stylus-asr"
-version = "5.0.0"
+version = "5.1.0"
 description = "Stylus — Deterministic whole-manuscript LaTeX readability reviewer and Style-First drafting engine for theoretical physics, powered by Comet (COndensed Matter Exposition Transformer)."
 readme = "README.md"
 license = {text = "Apache-2.0"}
@@ -12,6 +12,7 @@ requires-python = ">=3.11"
 dependencies = [
     "httpx>=0.28.0",
     "pydantic>=2.10.0",
+    "pymupdf>=1.24.0",
     "pyyaml>=6.0.2",
     "typer>=0.15.0",
 ]
@@ -23,6 +24,13 @@ mcp = [
 dev = [
     "pytest>=8.3.0",
     "pytest-asyncio>=0.25.0",
+]
+
+[dependency-groups]
+dev = [
+    "pytest>=8.3.0",
+    "pytest-asyncio>=0.25.0",
+    "mcp>=1.6.0",
 ]
 
 [project.scripts]

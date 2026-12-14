@@ -132,7 +132,7 @@ def test_all_manifest_json_files_exist_and_parse(rel_path: str) -> None:
 
 def test_all_manifest_versions_match_package_and_pyproject() -> None:
     expected_version = asr.__version__
-    assert expected_version == "5.0.0"
+    assert expected_version == "5.1.0"
 
     pyproject = tomllib.loads((REPO_ROOT / "pyproject.toml").read_text(encoding="utf-8"))
     assert pyproject["project"]["version"] == expected_version
@@ -496,4 +496,33 @@ def test_readme_and_skill_relative_links_resolve() -> None:
             resolved = (doc.parent / path_part).resolve()
             resolved.relative_to(REPO_ROOT.resolve())
             assert resolved.exists(), f"Broken relative link {target!r} in {doc.relative_to(REPO_ROOT)}"
+
+
+def test_stylus_skill_contains_phase15_focus_weight_and_boundary_protocol() -> None:
+    skill_md = REPO_ROOT / "skills" / "stylus" / "SKILL.md"
+    body = _extract_skill_body(skill_md)
+    assert len(body.encode("utf-8")) <= 22_000
+
+    for tool_name in (
+        "redraft_latex_paragraph",
+        "draft_latex_batch",
+    ):
+        assert tool_name in body, f"MCP tool {tool_name!r} missing from skills/stylus/SKILL.md body"
+
+    required_protocol_markers = (
+        "(d) Narrative Focus & Defensive-Hedge Pruning",
+        "MICRO_BRANCHING_IN_MOTIVATION",
+        "UNANCHORED_DEFENSIVE_HEDGE",
+        "SCOPE_MISREADING_STRESS_TEST",
+        "ANALOGY_OBJECT_CHECK",
+        "COINED_PHYSICS_TERM",
+        "[weight: core | context | cut_candidate]",
+        "prune_skeleton_cut_candidates",
+        "PDF_TEXT_VS_CAPTION_SYNC",
+        "Layer V2",
+        "PhysAnchor",
+    )
+    for marker in required_protocol_markers:
+        assert marker in body, f"Protocol marker {marker!r} missing from skills/stylus/SKILL.md"
+
 

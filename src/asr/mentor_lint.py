@@ -19,9 +19,18 @@ from __future__ import annotations
 
 import re
 from dataclasses import asdict, dataclass, field
+from typing import Any
 
 from asr.masker import PLACEHOLDER_RE, mask_text
-from asr.rules import ProjectRules
+from asr.rules import (
+    STANDARD_HYPHEN_TERMS,
+    STANDARD_PHYSICS_PHRASES,
+    ProjectRules,
+    check_abstract_symbol_budget,
+    detect_coined_physics_terms,
+    extract_prose_symbol_stems,
+    find_coined_compounds,
+)
 
 # Universal readability: vague AI metaphors & hollow catch-all phrasing that obscure physics
 UNIVERSAL_VAGUE_PATTERNS: tuple[tuple[str, str, str, re.Pattern[str]], ...] = (
@@ -172,134 +181,6 @@ NON_ACADEMIC_JARGON_PATTERNS: tuple[tuple[str, str, str, re.Pattern[str]], ...] 
     ),
 )
 
-# Standard physics hyphenated terms exempt from R4 coined-compound counting
-STANDARD_HYPHEN_TERMS: frozenset[str] = frozenset(
-    {
-        "non-abelian",
-        "non-hermitian",
-        "non-interacting",
-        "non-local",
-        "non-trivial",
-        "non-unitary",
-        "non-orientable",
-        "non-invertible",
-        "non-clifford",
-        "non-stabilizer",
-        "non-palindromic",
-        "non-degenerate",
-        "non-equilibrium",
-        "non-perturbative",
-        "non-linear",
-        "many-body",
-        "short-range",
-        "long-range",
-        "finite-range",
-        "time-reversal",
-        "symmetry-protected",
-        "symmetry-broken",
-        "symmetry-breaking",
-        "symmetry-enriched",
-        "translation-invariant",
-        "frustration-free",
-        "self-dual",
-        "self-duality",
-        "order-disorder",
-        "first-order",
-        "second-order",
-        "one-dimensional",
-        "two-dimensional",
-        "three-dimensional",
-        "higher-dimensional",
-        "lower-dimensional",
-        "odd-dimensional",
-        "even-dimensional",
-        "sub-dimensional",
-        "nearest-neighbor",
-        "next-nearest-neighbor",
-        "real-space",
-        "momentum-space",
-        "ground-state",
-        "steady-state",
-        "finite-size",
-        "finite-temperature",
-        "zero-energy",
-        "zero-temperature",
-        "low-energy",
-        "high-energy",
-        "well-known",
-        "well-established",
-        "well-defined",
-        "so-called",
-        "on-site",
-        "in-plane",
-        "out-of-plane",
-        "bulk-boundary",
-        "bulk-edge",
-        "string-net",
-        "coupled-wire",
-        "coupled-layer",
-        "point-group",
-        "space-time",
-        "chern-simons",
-        "wess-zumino",
-        "kramers-wannier",
-        "landau-ginzburg",
-        "landau-ginzburg-wilson",
-        "rokhsar-kivelson",
-        "xu-moore",
-        "x-cube",
-        "cross-entropy",
-        "area-law",
-        "volume-law",
-        "power-law",
-        "qubit-based",
-        "spin-liquid",
-        "multi-channel",
-        "single-site",
-        "one-site",
-        "two-site",
-        "two-body",
-        "three-body",
-        "four-body",
-        "odd-body",
-        "even-body",
-        "two-spin",
-        "three-spin",
-        "seven-spin",
-        "free-fermion",
-        "exact-diagonalization",
-        "tensor-network",
-        "matrix-product",
-        "measurement-induced",
-        "condensed-matter",
-        "field-theoretic",
-        "topological-charge",
-        "system-environment",
-        "system-size-dependent",
-        "system-size-independent",
-        "higher-order",
-        "operator-algebraic",
-        "position-dependent",
-        "half-chain",
-        "square-free",
-        "multiplicity-free",
-        "locality-preserving",
-        "support-preserving",
-        "no-go",
-        "controlled-z",
-        "even-span",
-        "odd-span",
-        "open-boundary",
-        "periodic-boundary",
-        "infinite-volume",
-        "single-qudit",
-        "mean-field",
-        "weak-coupling",
-        "strong-coupling",
-        "double-exponential",
-    }
-)
-
 # Universal acronyms that do not need expansion inside a single body paragraph
 COMMON_PHYSICS_ACRONYMS: frozenset[str] = frozenset(
     {
@@ -379,7 +260,7 @@ class MentorLintIssue:
     severity: str  # "info" | "warn"
     message: str
     span: str = ""
-    category: str = "readability"  # "vague_metaphor" | "unpackable_compound" | "non_academic_jargon" | "internal_shorthand" | "readability" | "project_rule"
+    category: str = "readability"  # "vague_metaphor" | "unpackable_compound" | "non_academic_jargon" | "internal_shorthand" | "coined_physics_term" | "readability" | "project_rule"
 
 
 @dataclass
@@ -434,87 +315,6 @@ def _is_jargon_exempt(matched: str, allowed_jargon: set[str]) -> bool:
         }:
             return True
     return False
-
-
-_STANDARD_COUNT_COMPOUND_RE = re.compile(
-    r"^(?:one|two|three|four|five|six|seven|eight|nine|ten|single|double|triple|multi|few|many|"
-    r"odd|even|half|full|unit|finite|infinite|short|long|nearest|next|low|high|zero|first|second|third)"
-    r"-(?:site|body|spin|cell|fold|step|layer|leg|band|qubit|qudit|particle|component|"
-    r"sublattice|parameter|term|mode|point|prime|integer|dimensional|channel|sector|block|loop)$",
-    re.IGNORECASE,
-)
-
-_EXTRA_STANDARD_MATH_HYPHENS: frozenset[str] = frozenset(
-    {
-        "self-adjoint",
-        "non-residue",
-        "non-scalar",
-        "non-zero",
-        "non-negative",
-        "non-positive",
-        "non-empty",
-        "non-singular",
-        "non-vanishing",
-        "non-commuting",
-        "non-commutative",
-        "non-orthogonal",
-        "non-collinear",
-        "non-coplanar",
-        "straight-line",
-        "right-hand",
-        "left-hand",
-        "closed-form",
-        "eigen-state",
-        "spin-orbit",
-        "particle-hole",
-        "electron-electron",
-        "electron-phonon",
-        "spin-spin",
-        "site-dependent",
-        "time-dependent",
-        "time-independent",
-        "scale-invariant",
-        "gauge-invariant",
-        "parity-odd",
-        "parity-even",
-        "anti-unitary",
-        "anti-hermitian",
-        "quasi-local",
-        "quasi-periodic",
-        "quasi-particle",
-        "semi-infinite",
-        "semi-classical",
-        "pseudo-spin",
-        "super-exchange",
-        "coarse-grained",
-        "fine-tuned",
-        "well-separated",
-        "pair-wise",
-    }
-)
-
-
-def find_coined_compounds(
-    prose_no_ph: str,
-    *,
-    allowed_compounds: set[str] | None = None,
-) -> list[str]:
-    """Return non-standard hyphenated compound tokens (excluding standard physics & project whitelist)."""
-    extra_ok = {c.lower() for c in (allowed_compounds or set())}
-    found: list[str] = []
-    for tok in re.findall(r"\b[A-Za-z]+(?:-[A-Za-z]+)+\b", prose_no_ph):
-        low = tok.lower()
-        if (
-            low in STANDARD_HYPHEN_TERMS
-            or low in _EXTRA_STANDARD_MATH_HYPHENS
-            or low in extra_ok
-            or _STANDARD_COUNT_COMPOUND_RE.match(low)
-        ):
-            continue
-        if low.startswith("ph-") or low.endswith("-ph") or len(tok) <= 4:
-            continue
-        found.append(tok)
-    return found
 
 
 # R13: Code/table/script internal shorthand identifiers leaking into physics prose
@@ -648,12 +448,481 @@ def find_internal_shorthands(
     return found
 
 
+# ---------------------------------------------------------------------------
+# Dual-Mode Profile, Concept Density, Sentence Load & Phase 1.5 Advisory Rules
+# ---------------------------------------------------------------------------
+
+VALID_LINT_PROFILES: frozenset[str] = frozenset({"auto", "prl_main", "sm_appendix"})
+
+_LINT_ABBR_DOT_RE = re.compile(
+    r"\b(?:Fig|Figs|Eq|Eqs|Ref|Refs|Sec|Secs|App|Tab|cf|vs|i\.e|e\.g|et\s+al|Dr|Prof|No|Vol|pp?)\.",
+    re.IGNORECASE,
+)
+_REF_PAREN_ONLY_RE = re.compile(
+    r"^\s*(?:(?:see|cf\.|e\.g\.|i\.e\.|compare)\s+)?"
+    r"(?:(?:Eqs?\.?|Figs?\.?|Secs?\.?|Apps?\.?|Tabs?\.?|Refs?\.?|SM\s+Secs?\.?|Tables?|Figures?|Equations?|Sections?)[\s~,]*)?"
+    r"<(?:CITE|REF|LABEL)_[1-9]\d*>"
+    r"(?:[\s,;~]*(?:and|or|--|–|-)?[\s~,]*"
+    r"(?:(?:Eqs?\.?|Figs?\.?|Secs?\.?|Apps?\.?|Tabs?\.?|Refs?\.?)[\s~,]*)?"
+    r"<(?:CITE|REF|LABEL)_[1-9]\d*>)*\s*$",
+    re.IGNORECASE,
+)
+_SUBPANEL_TAG_PAREN_RE = re.compile(
+    r"^\s*(?:[a-h]|i{1,3}|iv|v|vi{0,3})\s*$"
+)
+_ACRONYM_DEF_PAREN_RE = re.compile(r"^[A-Z][A-Z0-9]{1,5}$")
+_HEADING_CMD_STRIP_RE = re.compile(
+    r"\\(?:letterhead|section|subsection|subsubsection|paragraph|title)\*?\s*\{[^{}]*\}(?:\s*\{[^{}]*\})?"
+)
+_EXPLICIT_TERM_EMPH_RE = re.compile(r"\\emph\{([^{}]{2,80})\}|``([^'']{2,80})''")
+_ACRONYM_DEF_IN_PROSE_RE = re.compile(r"\(([A-Z][A-Z0-9]{1,5})\)")
+
+
+def resolve_lint_profile(
+    profile: str,
+    *,
+    text: str = "",
+    is_abstract: bool = False,
+) -> str:
+    """Resolve `profile` (`'auto' | 'prl_main' | 'sm_appendix'`) deterministically."""
+    norm = (profile or "prl_main").strip().lower()
+    if norm not in VALID_LINT_PROFILES:
+        raise ValueError(
+            f"Invalid profile {profile!r}; expected one of: auto, prl_main, sm_appendix."
+        )
+    if norm != "auto":
+        return norm
+    if is_abstract:
+        return "prl_main"
+    if re.search(
+        r"\\appendix\b|\\begin\{appendix\}|\\renewcommand\{\\thesection\}\{S",
+        text,
+    ):
+        return "sm_appendix"
+    return "prl_main"
+
+
+def extract_prose_parentheticals(masked_prose: str) -> list[str]:
+    """Return non-citation, non-subpanel, non-acronym-definition `(...)` contents in masked prose."""
+    kept: list[str] = []
+    for raw_inner in re.findall(r"\(([^()]+)\)", masked_prose):
+        inner = raw_inner.strip()
+        if not inner:
+            continue
+        if _REF_PAREN_ONLY_RE.match(inner):
+            continue
+        if _SUBPANEL_TAG_PAREN_RE.match(inner):
+            continue
+        if _ACRONYM_DEF_PAREN_RE.match(inner):
+            continue
+        kept.append(inner)
+    return kept
+
+
+def count_prose_parentheticals(masked_prose: str) -> int:
+    """Count non-ref/non-subpanel/non-acronym parenthetical pairs in masked prose."""
+    return len(extract_prose_parentheticals(masked_prose))
+
+
+def split_prose_sentences_for_lint(masked_prose: str) -> list[str]:
+    """Split masked physics prose into sentences without breaking `Eq.`/`Fig.`/`Ref.`/`SM Sec.` or parentheses."""
+    cleaned = re.sub(
+        r"\\(?:emph|textbf|textit|textrm|textsl|textsc)\{([^{}]*)\}",
+        r"\1",
+        masked_prose,
+    )
+    cleaned = _LINT_ABBR_DOT_RE.sub(lambda m: m.group(0).replace(".", "_DOT_"), cleaned)
+    # Protect periods inside non-nested parentheses so parenthetical `(e.g. ...)` never splits
+    cleaned = re.sub(
+        r"\(([^()]+)\)",
+        lambda m: "(" + m.group(1).replace(".", "_DOT_") + ")",
+        cleaned,
+    )
+    parts = [
+        p.replace("_DOT_", ".").strip()
+        for p in re.split(r"(?<=[.!?])\s+(?=[A-Z0-9(\[<])", cleaned)
+        if p.strip()
+    ]
+    return parts
+
+
+def analyze_sentence_load(
+    text: str,
+    *,
+    is_raw_latex: bool = True,
+    profile: str = "prl_main",
+) -> dict[str, Any]:
+    """Compute per-sentence word counts and non-ref prose parenthetical density (`SENTENCE_LOAD_METRICS`)."""
+    resolved = resolve_lint_profile(profile, text=text)
+    raw = text.replace("\r\n", "\n").replace("\r", "\n").strip()
+    if is_raw_latex:
+        mres = mask_text(raw, mask_numbers=True, preserve_comments=False)
+        masked = mres.masked
+    else:
+        masked = raw
+
+    sents = split_prose_sentences_for_lint(masked)
+    sent_word_counts: list[int] = []
+    sent_paren_counts: list[int] = []
+    long_cap = 40 if resolved == "prl_main" else 55
+    long_sentences: list[dict[str, Any]] = []
+
+    for idx, sent in enumerate(sents):
+        no_ph = PLACEHOLDER_RE.sub(" ", sent)
+        w_cnt = len(re.findall(r"[A-Za-z0-9]+(?:[-'][A-Za-z0-9]+)*", no_ph))
+        p_cnt = count_prose_parentheticals(sent)
+        sent_word_counts.append(w_cnt)
+        sent_paren_counts.append(p_cnt)
+        if w_cnt > long_cap:
+            long_sentences.append(
+                {
+                    "index": idx,
+                    "word_count": w_cnt,
+                    "snippet": no_ph.strip()[:100],
+                }
+            )
+
+    max_sent_words = max(sent_word_counts, default=0)
+    long_sent_count = len(long_sentences)
+    prose_paren_count = max(sum(sent_paren_counts), count_prose_parentheticals(masked))
+    max_sent_parens = max(sent_paren_counts, default=0)
+
+    if max_sent_parens >= 2 or prose_paren_count >= 4 or long_sent_count >= 2:
+        level = "red"
+    elif long_sent_count >= 1 or prose_paren_count >= 2:
+        level = "yellow"
+    else:
+        level = "ok"
+
+    return {
+        "profile": resolved,
+        "sentence_count": len(sents),
+        "sentence_word_counts": sent_word_counts,
+        "max_sentence_words": max_sent_words,
+        "long_sentence_cap": long_cap,
+        "long_sentence_count": long_sent_count,
+        "long_sentences": long_sentences,
+        "prose_paren_count": prose_paren_count,
+        "max_sentence_parens": max_sent_parens,
+        "sentence_load_level": level,
+    }
+
+
+def compute_concept_density(
+    text: str,
+    *,
+    is_raw_latex: bool = True,
+    rules: ProjectRules | None = None,
+    known_acronyms: set[str] | None = None,
+    profile: str = "prl_main",
+) -> dict[str, Any]:
+    """Compute paragraph cognitive load metrics (`CONCEPT_DENSITY_ALERT`)."""
+    resolved = resolve_lint_profile(profile, text=text)
+    raw = text.replace("\r\n", "\n").replace("\r", "\n").strip()
+    raw_no_head = _HEADING_CMD_STRIP_RE.sub(" ", raw)
+
+    if is_raw_latex:
+        mres = mask_text(raw_no_head, mask_numbers=True, preserve_comments=False)
+        prose = mres.masked
+        raw_math_items = [
+            v for k, v in mres.mapping.items() if k.startswith(("<MATH_", "<DMATH_"))
+        ]
+    else:
+        prose = raw_no_head
+        raw_math_items = []
+
+    prose_no_ph = PLACEHOLDER_RE.sub(" PH ", prose)
+    words = re.findall(r"[A-Za-z0-9]+(?:-[A-Za-z0-9]+)*", prose_no_ph)
+    raw_word_count = len(words)
+    n_words = max(raw_word_count, 1)
+
+    known_sym_set = set(rules.known_symbols) if rules else set()
+    new_symbols = extract_prose_symbol_stems(raw_math_items, known_symbols=known_sym_set)
+    new_symbols_count = len(new_symbols)
+
+    # New terms: explicit \emph{...} / ``...'' / coined hyphen compounds / newly defined acronyms
+    allowed_compounds = set(rules.allowed_compounds) if rules else set()
+    unique_terms: set[str] = set()
+    for em in _EXPLICIT_TERM_EMPH_RE.finditer(prose):
+        inner = (em.group(1) or em.group(2) or "").strip()
+        inner_clean = PLACEHOLDER_RE.sub(" ", inner)
+        inner_clean = re.sub(r"\\[A-Za-z]+\*?", " ", inner_clean)
+        toks = re.findall(r"[A-Za-z][A-Za-z'-]*", inner_clean)
+        if toks:
+            unique_terms.add(" ".join(toks).lower())
+    for cmp_tok in find_coined_compounds(prose_no_ph, allowed_compounds=allowed_compounds):
+        unique_terms.add(cmp_tok.lower())
+    for acr in _ACRONYM_DEF_IN_PROSE_RE.findall(prose_no_ph):
+        if acr != "PH":
+            unique_terms.add(f"acr:{acr}")
+
+    new_terms_count = len(unique_terms)
+    prose_paren_pairs = count_prose_parentheticals(prose)
+    concept_load = new_symbols_count + new_terms_count + prose_paren_pairs
+    density_per_100w = round(100.0 * concept_load / n_words, 2)
+
+    if resolved == "sm_appendix":
+        triggered = raw_word_count >= 25 and density_per_100w > 6.0 and concept_load >= 5
+        density_cap, load_cap = 6.0, 5
+    else:
+        triggered = raw_word_count >= 25 and density_per_100w > 4.0 and concept_load >= 4
+        density_cap, load_cap = 4.0, 4
+
+    return {
+        "profile": resolved,
+        "word_count": raw_word_count,
+        "new_symbols_count": new_symbols_count,
+        "new_symbols": new_symbols,
+        "new_terms_count": new_terms_count,
+        "prose_paren_pairs": prose_paren_pairs,
+        "concept_load": concept_load,
+        "concept_density_per_100w": density_per_100w,
+        "density_cap": density_cap,
+        "load_cap": load_cap,
+        "triggered": triggered,
+    }
+
+
+# ---------------------------------------------------------------------------
+# Phase 1.5 Advisory Checks (Reusable by `mentor_lint`, `audit`, & `scanner`)
+# ---------------------------------------------------------------------------
+
+_MICRO_BRANCH_VERB_RE = re.compile(
+    r"\b(?:extend|enlarge|modify|replace|generalize|supplement)\s+or\s+"
+    r"(?:replace|modify|extend|complement)\b",
+    re.IGNORECASE,
+)
+_MICRO_BRANCH_EITHER_RE = re.compile(
+    r"\beither\s+[^.!?;]{3,65}\s+or\s+[^.!?;]{2,45}",
+    re.IGNORECASE,
+)
+_MOTIVATION_ROLES: frozenset[str] = frozenset(
+    {"motivation", "intro", "introduction", "abstract", "background", "context"}
+)
+_DISJUNCT_OK_ROLES: frozenset[str] = frozenset(
+    {"", "motivation", "intro", "introduction", "abstract", "background", "context", "outlook", "discussion"}
+)
+
+_THIS_DISTINCT_RE = re.compile(
+    r"\bThis\s+[^.!?]{1,60}\s+(?:is|are|remains?)\s+distinct\s+from\b",
+    re.IGNORECASE,
+)
+_INITIAL_DISTINCT_UNLIKE_RE = re.compile(
+    r"^\s*(?:Distinct\s+from|Unlike)\b",
+    re.IGNORECASE,
+)
+_ANALOGY_BRIDGE_RE = re.compile(
+    r"\b(?:correspond(?:s|ed|ing)?\s+to|analogous\s+to|in\s+analogy\s+(?:to|with)|for\s+instance)\b|"
+    r"\bthe\s+(?:two|three|four|five|six|seven|eight|nine|ten|\d+)\s+(?:[A-Za-z0-9_<>\-]+[\s-]+){1,6}(?:are|is)\s+the\b",
+    re.IGNORECASE,
+)
+_SCOPE_ROLES: frozenset[str] = frozenset(
+    {"setup", "result", "theorem", "definition", "proposition", "lemma", "main_result"}
+)
+_SCOPE_CLAIM_RE = re.compile(
+    r"\b(?:symmetry\s+class|duality\s+(?:map|transformation|relation)|self-dual(?:ity)?|"
+    r"our\s+(?:theorem|proposition|result|lemma)|main\s+(?:theorem|result)|"
+    r"swapping|every\s+hamiltonian|entire\s+(?:symmetry|model)\s+class)\b",
+    re.IGNORECASE,
+)
+_CONCRETE_EXAMPLE_CUE_RE = re.compile(
+    r"\b(?:e\.g\.|for\s+instance|for\s+example|explicitly|as\s+an\s+example|"
+    r"concrete(?:ly)?|counterexample|such\s+as|namely)\b|"
+    r"H_\{\\mathrm\{|\bH_0\s*=|\\ell\s*=\s*\d",
+    re.IGNORECASE,
+)
+
+
+def check_micro_branching_in_motivation(
+    prose_no_ph: str,
+    *,
+    role: str | None = None,
+    is_abstract: bool = False,
+) -> list[dict[str, str]]:
+    """Detect non-load-bearing disjunctive lead-ins (`MICRO_BRANCHING_IN_MOTIVATION`)."""
+    role_norm = (role or "").strip().lower()
+    hits: list[dict[str, str]] = []
+    if is_abstract or role_norm in _DISJUNCT_OK_ROLES:
+        m = _MICRO_BRANCH_VERB_RE.search(prose_no_ph)
+        if m:
+            hits.append(
+                {
+                    "rule_id": "MICRO_BRANCHING_IN_MOTIVATION",
+                    "severity": "info",
+                    "category": "readability",
+                    "span": m.group(0),
+                    "message": (
+                        "Non-load-bearing disjunctive lead-in in motivation/intro — commit to one clean "
+                        "narrative framing instead of hedging with 'extend or replace'."
+                    ),
+                }
+            )
+            return hits
+    if is_abstract or role_norm in _MOTIVATION_ROLES:
+        m2 = _MICRO_BRANCH_EITHER_RE.search(prose_no_ph)
+        if m2:
+            hits.append(
+                {
+                    "rule_id": "MICRO_BRANCHING_IN_MOTIVATION",
+                    "severity": "info",
+                    "category": "readability",
+                    "span": m2.group(0)[:90],
+                    "message": (
+                        "Branching 'either ... or ...' inside motivation/abstract — prune secondary branches "
+                        "before locking the Skeleton IR."
+                    ),
+                }
+            )
+    return hits
+
+
+def check_unanchored_defensive_hedge(masked_prose: str) -> list[dict[str, str]]:
+    """Detect isolated defensive reviewer-warding clauses (`UNANCHORED_DEFENSIVE_HEDGE`)."""
+    hits: list[dict[str, str]] = []
+    for sent in split_prose_sentences_for_lint(masked_prose):
+        has_anchor = bool(re.search(r"<(?:CITE|REF)_[1-9]\d*>|\\(?:cite|ref|eqref)\b", sent))
+        if has_anchor:
+            continue
+        m = _THIS_DISTINCT_RE.search(sent) or _INITIAL_DISTINCT_UNLIKE_RE.search(sent)
+        if m:
+            hits.append(
+                {
+                    "rule_id": "UNANCHORED_DEFENSIVE_HEDGE",
+                    "severity": "info",
+                    "category": "readability",
+                    "span": PLACEHOLDER_RE.sub(" PH ", sent).strip()[:90],
+                    "message": (
+                        "Unanchored defensive contrast ('distinct from' / 'Unlike ...' without citation/section "
+                        "anchor) — prune as `[weight: cut_candidate]` or anchor to a concrete reference."
+                    ),
+                }
+            )
+            break
+    return hits
+
+
+def check_analogy_object(prose_no_ph: str) -> list[dict[str, str]]:
+    """Flag prose equivalence/analogy bridges (`ANALOGY_OBJECT_CHECK`) to verify LHS vs RHS objects."""
+    m = _ANALOGY_BRIDGE_RE.search(prose_no_ph)
+    if not m:
+        return []
+    return [
+        {
+            "rule_id": "ANALOGY_OBJECT_CHECK",
+            "severity": "info",
+            "category": "readability",
+            "span": m.group(0)[:90],
+            "message": (
+                "Prose equivalence/analogy bridge detected — verify LHS and RHS are genuinely the same "
+                "mathematical object (not a mere count coincidence)."
+            ),
+        }
+    ]
+
+
+def check_scope_misreading_stress_test(
+    text: str,
+    *,
+    role: str | None = None,
+    is_abstract: bool = False,
+    is_raw_latex: bool = True,
+) -> list[dict[str, str]]:
+    """Emit advisory `SCOPE_MISREADING_STRESS_TEST` when setup/result/theorem or symmetry/duality claims lack a concrete example cue."""
+    role_norm = (role or "").strip().lower()
+    if is_abstract and role_norm not in _SCOPE_ROLES:
+        return []
+    if is_raw_latex:
+        mres = mask_text(text.replace("\r\n", "\n"), mask_numbers=True, preserve_comments=False)
+        prose_no_ph = PLACEHOLDER_RE.sub(" PH ", mres.masked)
+    else:
+        prose_no_ph = PLACEHOLDER_RE.sub(" PH ", text)
+
+    triggered = role_norm in _SCOPE_ROLES
+    if not triggered and role_norm not in _MOTIVATION_ROLES:
+        triggered = bool(_SCOPE_CLAIM_RE.search(prose_no_ph))
+    if not triggered:
+        return []
+
+    if _CONCRETE_EXAMPLE_CUE_RE.search(text) or _CONCRETE_EXAMPLE_CUE_RE.search(prose_no_ph):
+        return []
+
+    return [
+        {
+            "rule_id": "SCOPE_MISREADING_STRESS_TEST",
+            "severity": "info",
+            "category": "readability",
+            "span": f"role={role_norm or 'auto'}",
+            "message": (
+                "Scope-misreading stress test: clarify the full model/symmetry class scope and pair the "
+                "abstract statement with a concrete or counter-stereotype example (e.g., `for instance`, `e.g.`)."
+            ),
+        }
+    ]
+
+
+def detect_phase15_advisory_flags(
+    text: str,
+    *,
+    is_raw_latex: bool = True,
+    role: str | None = None,
+    is_abstract: bool = False,
+    allowed_compounds: set[str] | None = None,
+    allowed_jargon: set[str] | None = None,
+    include_coined_terms: bool = True,
+) -> list[dict[str, str]]:
+    """Run all deterministic Phase 1.5 advisory checks (reused by `mentor_lint`, `audit`, and `scanner`)."""
+    raw = text.replace("\r\n", "\n").replace("\r", "\n").strip()
+    if is_raw_latex:
+        mres = mask_text(raw, mask_numbers=True, preserve_comments=False)
+        masked = mres.masked
+    else:
+        masked = raw
+    prose_no_ph = PLACEHOLDER_RE.sub(" PH ", masked)
+
+    flags: list[dict[str, str]] = []
+    flags.extend(
+        check_micro_branching_in_motivation(
+            prose_no_ph, role=role, is_abstract=is_abstract
+        )
+    )
+    flags.extend(check_unanchored_defensive_hedge(masked))
+    flags.extend(check_analogy_object(prose_no_ph))
+    flags.extend(
+        check_scope_misreading_stress_test(
+            raw, role=role, is_abstract=is_abstract, is_raw_latex=is_raw_latex
+        )
+    )
+    if include_coined_terms:
+        for item in detect_coined_physics_terms(
+            raw,
+            is_raw_latex=is_raw_latex,
+            allowed_compounds=allowed_compounds,
+            allowed_jargon=allowed_jargon,
+        ):
+            flags.append(
+                {
+                    "rule_id": "COINED_PHYSICS_TERM",
+                    "severity": "info",
+                    "category": "coined_physics_term",
+                    "span": str(item["term"]),
+                    "message": (
+                        f"Candidate non-standard coined physics term '{item['term']}' — verify whether a "
+                        "standard literature name exists before locking the Skeleton IR."
+                    ),
+                }
+            )
+    return flags
+
+
 def lint_physics_prose(
     text: str,
     *,
     is_raw_latex: bool = True,
     known_acronyms: set[str] | None = None,
     rules: ProjectRules | None = None,
+    profile: str = "prl_main",
+    role: str | None = None,
+    is_abstract: bool = False,
 ) -> MentorLintReport:
     """Run advisory universal readability lints + optional `.asr-rules.yaml` checks on a paragraph.
 
@@ -663,6 +932,7 @@ def lint_physics_prose(
     issues: list[MentorLintIssue] = []
 
     raw_text = text.replace("\r\n", "\n").replace("\r", "\n").strip()
+    resolved_profile = resolve_lint_profile(profile, text=raw_text, is_abstract=is_abstract)
     if is_raw_latex:
         mask_res = mask_text(raw_text, mask_numbers=True, preserve_comments=True)
         prose = mask_res.masked
@@ -879,7 +1149,127 @@ def lint_physics_prose(
                     )
                     break
 
+    # 8. P0 Concept Density Budget (`CONCEPT_DENSITY_ALERT`)
+    density_info = compute_concept_density(
+        raw_text,
+        is_raw_latex=is_raw_latex,
+        rules=rules,
+        known_acronyms=known_acronyms,
+        profile=resolved_profile,
+    )
+    if density_info["triggered"]:
+        issues.append(
+            MentorLintIssue(
+                rule_id="CONCEPT_DENSITY_ALERT",
+                severity="warn",
+                message=(
+                    f"High paragraph concept density ({density_info['concept_density_per_100w']}/100w > "
+                    f"{density_info['density_cap']}/100w; load={density_info['concept_load']} = "
+                    f"{density_info['new_symbols_count']} symbols + {density_info['new_terms_count']} terms + "
+                    f"{density_info['prose_paren_pairs']} prose parens) — split or move technical scaffolding to SM."
+                ),
+                span=f"load={density_info['concept_load']} ({density_info['concept_density_per_100w']}/100w)",
+                category="readability",
+            )
+        )
+
+    # 9. P0 Abstract Symbol Budget (`ABSTRACT_SYMBOL_BUDGET`)
+    abstract_disallowed: list[str] = []
+    if is_abstract and resolved_profile == "prl_main":
+        abstract_disallowed = check_abstract_symbol_budget(raw_text, is_raw_latex=is_raw_latex)
+        if abstract_disallowed:
+            issues.append(
+                MentorLintIssue(
+                    rule_id="ABSTRACT_SYMBOL_BUDGET",
+                    severity="warn",
+                    message=(
+                        "PRL abstract contains variable/compound math symbols outside the minimal "
+                        "allowlist (Pauli-$[XYZ]$, $\\mathbb{Z}_2$, $\\mathbb{Z}_N$, $\\mathrm{U}(1)$, "
+                        "$1\\mathrm{D}$/$2\\mathrm{D}$/$3\\mathrm{D}$) — replace with plain physical wording."
+                    ),
+                    span=", ".join(abstract_disallowed[:5])[:90],
+                    category="readability",
+                )
+            )
+
+    # 10. P0 Coined Physics Term Census (`COINED_PHYSICS_TERM`)
+    coined_term_hits = detect_coined_physics_terms(
+        raw_text,
+        is_raw_latex=is_raw_latex,
+        allowed_compounds=allowed_compounds,
+        allowed_jargon=allowed_jargon,
+    )
+    for citem in coined_term_hits:
+        issues.append(
+            MentorLintIssue(
+                rule_id="COINED_PHYSICS_TERM",
+                severity="info",
+                message=(
+                    f"Candidate non-standard coined physics term '{citem['term']}' — verify whether a "
+                    "standard literature term exists rather than coining a new label."
+                ),
+                span=str(citem["term"]),
+                category="coined_physics_term",
+            )
+        )
+
+    # 11. P0 Sentence Load & Prose Parenthetical Tax (`SENTENCE_LOAD_METRICS`)
+    sent_info = analyze_sentence_load(
+        raw_text,
+        is_raw_latex=is_raw_latex,
+        profile=resolved_profile,
+    )
+    if sent_info["long_sentence_count"] > 0:
+        issues.append(
+            MentorLintIssue(
+                rule_id="SENTENCE_LOAD_LONG_SENTENCE",
+                severity="warn",
+                message=(
+                    f"Long sentence ({sent_info['max_sentence_words']} words > "
+                    f"{sent_info['long_sentence_cap']}w {resolved_profile} cap) — split into shorter causal sentences."
+                ),
+                span=f"max={sent_info['max_sentence_words']}w ({sent_info['long_sentence_count']} long)",
+                category="readability",
+            )
+        )
+    if sent_info["max_sentence_parens"] >= 2 or sent_info["prose_paren_count"] >= 4:
+        issues.append(
+            MentorLintIssue(
+                rule_id="SENTENCE_LOAD_PARENS",
+                severity="warn",
+                message=(
+                    f"High prose parenthetical load (max/sentence={sent_info['max_sentence_parens']}, "
+                    f"paragraph={sent_info['prose_paren_count']}, excluding refs/subpanels/acronyms) — "
+                    "weave parenthetical conditions directly into prose."
+                ),
+                span=f"max_sent={sent_info['max_sentence_parens']}, para={sent_info['prose_paren_count']}",
+                category="readability",
+            )
+        )
+
+    # 12. Phase 1.5 Advisory Checks (Micro-Branching, Unanchored Hedges, Analogy Object, Scope Stress Test)
+    phase15_flags = detect_phase15_advisory_flags(
+        raw_text,
+        is_raw_latex=is_raw_latex,
+        role=role,
+        is_abstract=is_abstract,
+        allowed_compounds=allowed_compounds,
+        allowed_jargon=allowed_jargon,
+        include_coined_terms=False,
+    )
+    for pf in phase15_flags:
+        issues.append(
+            MentorLintIssue(
+                rule_id=pf["rule_id"],
+                severity=pf["severity"],
+                message=pf["message"],
+                span=pf["span"],
+                category=pf["category"],
+            )
+        )
+
     metrics: dict[str, object] = {
+        "profile": resolved_profile,
         "word_count": n_words,
         "coined_hyphens": len(coined_hyphens),
         "coined_hyphens_per_100w": coined_per_100,
@@ -890,5 +1280,17 @@ def lint_physics_prose(
         "parenthetical_count": len(parens),
         "long_parenthetical_count": len(long_parens),
         "comma_which_count": len(comma_which),
+        "concept_load": density_info["concept_load"],
+        "new_symbols_count": density_info["new_symbols_count"],
+        "new_terms_count": density_info["new_terms_count"],
+        "prose_paren_pairs": density_info["prose_paren_pairs"],
+        "concept_density_per_100w": density_info["concept_density_per_100w"],
+        "max_sentence_words": sent_info["max_sentence_words"],
+        "long_sentence_count": sent_info["long_sentence_count"],
+        "prose_paren_count": sent_info["prose_paren_count"],
+        "max_sentence_parens": sent_info["max_sentence_parens"],
+        "sentence_load_level": sent_info["sentence_load_level"],
+        "coined_physics_terms": [c["term"] for c in coined_term_hits][:12],
+        "abstract_disallowed_symbols": abstract_disallowed[:12],
     }
     return MentorLintReport(issue_count=len(issues), issues=issues, metrics=metrics)

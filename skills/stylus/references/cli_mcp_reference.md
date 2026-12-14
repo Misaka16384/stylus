@@ -1,4 +1,4 @@
-# Stylus v5.0.0 — Extended CLI, MCP & Protocol Reference
+# Stylus v5.1.0 — Extended CLI, MCP & Protocol Reference
 
 Companion reference for [`../SKILL.md`](../SKILL.md) (kept external so `SKILL.md` stays well under agent 24 KB context limits). Every `stylus` / `stylus-mcp` invocation also works identically under the legacy `asr` / `asr-mcp` aliases.
 
@@ -60,11 +60,13 @@ When running `stylus setup` or `stylus install-agent`, Stylus checks for existin
 
 ### Layer A — Main + Appendix + SM Notation, Definitions, Acronyms, Jargon & Shorthand (`scan-paper`)
 
-In Stylus v5.0.0, Layer A scans **Abstract, Main Text, Appendix, AND Supplemental Material (`--sm`)** uniformly (closing the SM/Appendix blind spot):
+In Stylus v5.1.0, Layer A scans **Abstract, Main Text, Appendix, AND Supplemental Material (`--sm`)** uniformly (closing the SM/Appendix blind spot) and supports `--profile auto|prl_main|sm_appendix`:
 
 - **`suspect_undefined_symbols`**: symbols used without nearby definition cues, or first introduced inside a parenthetical or figure caption before being defined in the main text.
+- **`once_used_symbols_or_terms` (`ONCE_USED_SYMBOL_OR_TERM`)**: main-prose symbols (e.g., `\rho_*`, `\tilde{\alpha}_R`, `q_T`) and rare coined modifiers (`zero-spread`, `\tau-equivariant`, `*-isomorphism`) appearing **exactly once** in main prose — replace with plain physical wording or move to SM.
+- **`abstract_symbol_budget` (`ABSTRACT_SYMBOL_BUDGET`)**: active in `prl_main` / `auto` PRL abstracts; flags variable symbols (`$s$`, `$\ell$`) or compound formulas (`$\eta(x)$`, `$\Lambda(w)$`) outside the minimal allowlist (`Pauli-$[XYZ]$`, `$\mathbb{Z}_2$`, `$\mathbb{Z}_N$`, `$\mathrm{U}(1)$`, `$1\mathrm{D}$`/`$2\mathrm{D}$`/`$3\mathrm{D}$`).
 - **`acronym_issues`**: acronyms defined only in the Abstract and never re-expanded on first Main-Text use (from Introduction onward), one-off acronyms, plus unexpanded Appendix/SM acronyms.
-- **`jargon_findings` (Four-Category Protocol across Main + Appendix + SM)**:
+- **`jargon_findings` (Five-Category Protocol across Main + Appendix + SM)**:
   - **`unpackable_compound`** *(e.g., `reflection-twisted`, `central-Z`, `tau-commuting`)*: syntactically self-evident coined hyphen compounds — unpack directly into plain English.
   - **`vague_metaphor`** *(e.g., `interaction's geometry`, `encode`, bare `shift`, `algebraic structure`, `tapestry`/`machinery`)*: semantically ambiguous phrasing. Check `defined_in_paper`:
     - If `false`, inspect surrounding manuscript equations/definitions and propose a concrete, paper-grounded replacement (e.g., `"spatial support of a single interaction"`).
@@ -72,50 +74,81 @@ In Stylus v5.0.0, Layer A scans **Abstract, Main Text, Appendix, AND Supplementa
     - On single-paragraph excerpts lacking manuscript context, **flag for the author — never invent physical meaning**.
   - **`non_academic_jargon` (`R12_engineering_jargon`)**: CS/ML/audit-harness engineering terminology leaking into physics manuscripts (`benchmark`, `pipeline`, `protocol`, `certify`/`certified`/`certificate`/`certification`, `sanity-check`, `harness`, `runbook`, `guardrail`, `telemetry`, `workflow`, `ground-truth`, `end-to-end`, `ablation`, `ledger`). Replace with physics-journal equivalents (`test`, `procedure`, `scheme`, `numerical check`, `verify`, `bound`, `proof`), or explicitly whitelist domain-valid terms (e.g. a quantum communication `protocol`) via `allowed_jargon` in `.asr-rules.yaml`.
   - **`internal_shorthand` (`R13_internal_shorthand_id`)**: unexpanded code/experiment/table identifiers leaking into prose (`top4`, `v4`, `q2b`, `run1`, `exp2`, `Ew`, `E3`, `E5`, `E7`, `B1`, etc.) outside math/commands and standard section/symmetry references (`Sec. S5`, `Lemma S11`, `Z2`, `U1`, `T1`, `H0`). Unpack or explicitly define locally.
+  - **`coined_physics_term` (`COINED_PHYSICS_TERM`)**: flags `\emph{...}` / `` ``...'' `` 2–4 word phrases and repeated (`>=2`) non-standard physics modifiers (`edge twist`, `site-centered`, `raw duality`, `boundary choice`) outside `STANDARD_PHYSICS_PHRASES` / `allowed_compounds` / `allowed_jargon`. Verify whether a standard literature name exists instead of coining a new term.
 - **`sm_notation_divergences`**: Main ↔ SM notation synchronization check flagging subscripted math symbols (e.g. `$B_m$`, `$E_3$`, `$E_5$`) appearing ≥3 times in Appendix/SM with 0 occurrences in Main Text, noting `count_sm`, `count_main`, `defined_in_sm`, and `locations`.
 - **`project_banned` / `project_preferred`**: hits from optional `.asr-rules.yaml` with exact `file:line`.
 
-### Layer B — Narrative Architecture & Supplemental Material
+### Layer B — Narrative Architecture, Cognitive Load & Dual-Mode SM (`scan-paper` & `lint`)
 
 - Inspect `sections`, `structure_summary`, and `structure_alerts`:
   - `BURIED_MAIN_RESULT`: key claim or main theorem arrives too late without early physical motivation.
   - `FORMALISM_WALL`: long stretches of abstract definitions before any concrete physical example or statement of main results.
   - `SM_TOC_BLOAT`: overly dense Supplemental Material scaffolding or repetitive cross-references.
   - `HEAVY_SM_DEPENDENCE`: main text cannot be read self-contained without constantly flipping to the SM.
+- **`core_symbol_audit` (`CORE_SYMBOL_ANCHOR_AUDIT` / `BURIED_CORE_SYMBOL`)**: ranks Top-5 main-text domain symbols (`occurrences_main >= 3`) and checks whether their first prose definition has a high-visibility anchor (display equation within same paragraph/±2 lines, `\emph`/`\textbf`/definition/theorem, or same-section figure PDF/caption featuring the symbol or its Greek Unicode glyph via `expand_symbol_aliases`). Flags `BURIED_CORE_SYMBOL` when unanchored inside a `> 120w` paragraph at word offset `>= 25`.
+- **`cohesion_alerts` (`INTER_PARAGRAPH_COHESION_CHECK`)**: catches (1) `defined_then_dropped` (named/local symbols introduced in a paragraph and absent from the rest of the section & main text), (2) `unintroduced_outlook_detail` (concrete numeric sizes e.g. `20- and 27-qubit` or unexpanded acronyms appearing cold in Discussion/Outlook), and (3) `fragmented_concept` (re-defined across multiple non-adjacent main sections without cross-reference).
+- **`paragraph_load_alerts` (`CONCEPT_DENSITY_ALERT`)**: computes `(new_symbols_count + new_terms_count + prose_paren_pairs) / 100w` per paragraph (excluding acronym definitions `(MPS)` from double-counting and collapsing `$H = H_0 + H_1$` to 1 stem); alerts when `> 4.0 / 100w` (`prl_main`, load `>= 4`) or `> 6.0 / 100w` (`sm_appendix`, load `>= 5`).
+- **`sentence_load_alerts` (`SENTENCE_LOAD_METRICS`)**: tracks `max_sentence_words` (`> 40w` in `prl_main`, `> 55w` in `sm_appendix` -> `SENTENCE_LOAD_LONG_SENTENCE`) and non-ref/non-subpanel/non-acronym prose parentheticals (`>= 2` in one sentence or `>= 4` in one paragraph -> `SENTENCE_LOAD_PARENS`) across body paragraphs and figure captions.
+- **Dual-Mode Rules (`--profile auto|prl_main|sm_appendix`, stored in `sm_readability_alerts`)**:
+  - `UNSPECIFIC_SM_CITE` (`prl_main`): flags `\cite{SM}` in Main Text without a section/equation/figure locator in `[...]` or within ±60 chars.
+  - `SM_PARAGRAPH_WALL` (`sm_appendix`): flags SM/Appendix paragraphs `> 150` prose words.
+  - `SM_SYMBOL_REANCHOR_REMINDER` (`sm_appendix`): reminds to restate the English physical name and definition back-reference when a domain symbol reappears in SM after `>= 1200` words of absence (measured strictly within SM).
+  - `SM_ORPHAN_SECTION` (`sm_appendix`): checks top-level SM `\section`s for `\label` (on same or next line) and Main-Text references.
 
-### Layer C — Figure Captions & Visual/Typesetting Readiness
+### Layer C — Figure Captions, `PDF_TEXT_VS_CAPTION_SYNC` & Visual/Typesetting Readiness
 
 - Inspect `figures` for missing `\includegraphics` assets, empty or non-self-contained captions, undefined symbols/acronyms inside captions, and inconsistent subfigure labels (`(a)` vs `a)`).
+- **`PDF_TEXT_VS_CAPTION_SYNC` (`pdf_text_preview`, `pdf_sync_issues`, `visual_review_readiness.pdf_sync_issue_count`)**: uses PyMuPDF to extract embedded `.pdf` figure text and compare against caption + body prose, flagging stale/unsynced figure tokens (`OLD`, `eOLD`), caption `Step N` claims missing in the PDF (`Step 0`), multiple `L=`/`N=` sizes in PDF omitted from caption, and visual legend-tax phrases (`ringed bead`, `dashed even-d`, `open symbols`, `hollow`, `solid arcs`, `dashed arcs`).
 - Inspect `visual_review_readiness.compiled_pdfs` and `figures[*].image_paths`.
 
-### Visual & Typesetting Legibility Checklist (`render-pages`)
+### Visual & Typesetting Legibility Checklist (`render-pages`, Layer V1 + Layer V2)
 
 ```text
-CLI: stylus render-pages main.pdf --out ./_asr_pages [--pages 1-8] [--dpi 150] [--max-pages 20] [--json | --no-json]
-MCP: render_pdf_for_visual_review(pdf_path, out_dir, pages=None, dpi=150, max_pages=20)
+CLI: stylus render-pages main.pdf --out ./_asr_pages [--pages 1-8] [--dpi 150] [--max-pages 20] [--extract-text | --no-extract-text] [--json | --no-json]
+MCP: render_pdf_for_visual_review(pdf_path, out_dir, pages=None, dpi=150, max_pages=20, extract_text=True)
 ```
 
-Check strictly for **scientific legibility and typesetting defects** (NEVER police color palettes or subjective styling):
-1. Equations, wide formulas, or tables overflowing margins / two-column boundaries;
-2. Clipped floats, distorted aspect ratios, or awkward half-empty page breaks;
-3. Illegible tiny axis ticks, subfigure labels, or math annotations;
-4. Overlapping text, curve labels, or legends obscuring plotted data;
-5. Mismatch between rendered figure labels (`(a)`, `(b)`, symbol names) and caption/main text.
+`RenderResult` includes `visual_review_protocol`, `layer_v2_checklist`, and `extracted_page_texts` (when `extract_text=True`). Check strictly for **scientific legibility and visual information architecture** (NEVER police color palettes or decorative aesthetics):
+- **Layer V1 (Typesetting):**
+  1. Equations, wide formulas, or tables overflowing margins / two-column boundaries;
+  2. Clipped floats, distorted aspect ratios, or awkward half-empty page breaks;
+  3. Illegible tiny axis ticks, subfigure labels, or math annotations;
+  4. Overlapping text, curve labels, or legends obscuring plotted data;
+  5. Mismatch between rendered figure labels (`(a)`, `(b)`, symbol names) and caption/main text.
+- **Layer V2 (Visual Information Architecture — `layer_v2_checklist`):**
+  1. `VISUAL_HIERARCHY`: top-3 core concepts/mechanisms/quantities occupy primary visual boxes/panels (not footnotes or small arrow tags).
+  2. `SELF_EVIDENCE_AND_LEGEND_TAX`: schematics are self-evident without decoding an auxiliary key; captions/prose avoid legend-decoding jargon (`ringed bead`, `dashed arcs`).
+  3. `MINIMAL_DATA_FOCUS`: numeric plots do not crowd primary curves with flat near-zero baselines or redundant scatter better stated in 1 sentence.
+  4. `CROSS_PANEL_ENCODING_CONSISTENCY`: open/filled markers and dashed/solid styles maintain identical semantics across all subpanels.
 
-### Phase 1.5 — Pre-Draft Physics Causality & Academic Register Gate (Brain-Owned)
+### Phase 1.5 — Pre-Draft Physics Causality, Scope & Focus Gate (Brain-Owned)
 
 Run **BEFORE** extracting any Skeleton IR or locking a paragraph into Phase 2 zero-drift drafting:
 1. **(a) Physical Causality & Subject/Verb Accuracy:**
    - Check symmetry definitions: Hamiltonian commutation defines a symmetry (`[H, U] = 0`), **not** "swapping/exchanging sites yields a symmetry".
    - Check symmetry breaking/reduction direction: a uniform symmetry **breaks down to** / is reduced to a modulated symmetry, **not** "expands into" a modulated symmetry.
    - Check causal arrows and logical modality (`implies` vs `is equivalent to`, necessary vs sufficient).
-2. **(b) Mathematical Object Precision:**
+2. **(b) Mathematical Object Precision, `ANALOGY_OBJECT_CHECK` & `SCOPE_MISREADING_STRESS_TEST`:**
    - Never conflate a single-quasiparticle variational excitation upper bound `$E_{\mathrm{QP}}(0)$` with the exact bulk/spectral gap.
    - Never conflate a degenerate ground-state multiplet/manifold with isolated minima or a unique ground state.
    - Never conflate an obstruction/no-go theorem (`forbids`/`rules out`) with an existence guarantee.
-3. **(c) R12/R13 Engineering Jargon & SM Shorthand Cleanup:**
-   - Remove remaining `non_academic_jargon` (R12) and `internal_shorthand` (R13) across Main Text and SM, and harmonize `sm_notation_divergences`.
+   - **`ANALOGY_OBJECT_CHECK`**: for any prose bridge (`correspond to`, `analogous to`, `for instance`, `the three ... are the ...`), verify LHS and RHS are genuinely the same mathematical object (never equate distinct objects by a count coincidence).
+   - **`SCOPE_MISREADING_STRESS_TEST`**: on `setup` / `result` / `theorem` / `definition` paragraphs (surfaced in `check_skeleton_drift.phase15_flags` and `mentor_lint --role setup|result|theorem`), confirm abstract symmetry/duality/theorem claims state full model-class scope and include at least one concrete or counter-stereotype example (`e.g.`, `for instance`, concrete `$H$`).
+3. **(c) R12/R13 Engineering Jargon, SM Shorthand & `COINED_PHYSICS_TERM` Cleanup:**
+   - Remove remaining `non_academic_jargon` (R12), `internal_shorthand` (R13), and non-standard `coined_physics_term` (`COINED_PHYSICS_TERM`) across Main Text and SM, and harmonize `sm_notation_divergences`.
    - Record deprecated source phrases in `paper_context.json` (`approved_rephrases`) or `.asr-rules.yaml` (`banned_phrases`) so Phase 2 automatically feeds them into `forbidden_terms`.
+4. **(d) Narrative Focus, Defensive-Hedge Pruning & `[weight: ...]` Two-Step Workflow:**
+   - Flag & trim **`MICRO_BRANCHING_IN_MOTIVATION`** (non-load-bearing `extend or replace` / `either ... or ...` hedges in motivation/abstract contexts) and **`UNANCHORED_DEFENSIVE_HEDGE`** (isolated `This ... is distinct from ...` / `Unlike ...` reviewer-warding clauses lacking a citation/section anchor).
+   - **Two-Step `[weight: core | context | cut_candidate]` Pruning Workflow (Worked Example):**
+     1. *Triage*: Brain tags bullets `[weight: core]`, `[weight: context]`, or `[weight: cut_candidate]`:
+        ```text
+        [ROLE] intro
+        [POINTS]
+        - [rigor: literature] [weight: core] Longer-range interactions induce spatially modulated symmetries~\cite{Sala2022}.
+        - [rigor: context] [weight: cut_candidate] Note that this symmetry class is distinct from fermionic classifications.
+        ```
+     2. *Confirm & Prune BEFORE `check-skeleton`*: Author confirms deleting `cut_candidate` bullets; Brain updates **both** `original` and skeleton (`prune_skeleton_cut_candidates(skeleton)`), then runs `stylus check-skeleton` (any unpruned `cut_candidate` warns `unpruned_cut_candidates:N` in `SkeletonCheckReport`).
+     3. *Zero OOD Guarantee*: `mask`, `validate`, `check-skeleton`, `draft`, `redraft`, `draft-batch`, and `audit` all strip `[weight: ...]` tags deterministically before masking or prompting Comet-4.0.
 
 ### `paper_context.json` Structure
 
@@ -172,7 +205,7 @@ Exported by `stylus scan-paper main.tex [--sm supplement.tex] --export-context p
 
 ### Fidelity-Tiered Style-First Ranking & Native `### PREV_END` Continuity (`stylus draft`)
 
-Under Stylus v5.0.0, candidates are sorted by **`(fidelity_tier, style_penalty, adjacent_4gram_repeats, len(warnings), not is_clean, candidate_index)`**:
+Under Stylus v5.1.0, candidates are sorted by **`(fidelity_tier, style_penalty, adjacent_4gram_repeats, len(warnings), not is_clean, candidate_index)`**:
 - **Tier 0 (`fidelity_tier == 0`)**: zero missing/extra placeholders, zero missing locked terms, `high_drift_count == 0`, zero forbidden term hits, zero `prev_bleed_overlap` / `inert_prev_token_leak`, zero syntax repairs needed. Within Tier 0, pure PRL/PRB voice (`style_penalty`, which applies a **`1.50×`** penalty per long parenthetical and `+0.35×` per cross-paragraph boundary collision) ALWAYS wins.
 - **Tier 1 (`fidelity_tier == 1`)**: syntax-only repair (`dmath_as_ref`, `bare_ref_parens`) with `high_drift_count == 0` and zero dropped placeholders/locked terms/forbidden hits/prev bleed.
 - **Tier 2 (`fidelity_tier == 2`, `needs_redraft: true`)**: any missing placeholder, missing locked term, high-severity drift alert (`drift:<code>`), forbidden term hit (`forbidden_term:<term>`), verbatim preceding-paragraph bleed (`prev_bleed_overlap:<N>` for ≥4 overlapping non-skeleton 5-grams), or leaked inert continuity tag (`inert_prev_token_leak:<TOK>`). A smoother Tier-2 candidate NEVER outranks a Tier-0 candidate.
@@ -261,7 +294,8 @@ Under Stylus v5.0.0, candidates are sorted by **`(fidelity_tier, style_penalty, 
 - **Default `--log-only` (`run_build=False`)**: instant, side-effect-free `.log` regression parsing.
 - **Active compile `--run-build` (`run_build=True`)**: runs detected TeX engine (`latexmk` > `pdflatex` > `xelatex` > `lualatex`, configurable via `--engine`).
 - **PRL length check**: pass `--page-limit 4` (`page_limit=4`) to flag `page_limit_exceeded`.
-- **Reported fields**: `status` (`ok | warnings | failed | log_missing | engine_missing`), `errors`, `undefined_refs`, `undefined_citations`, `multiply_defined_labels`, `overfull_hboxes` (`>= overfull_threshold_pt`, default `5.0` pt), `page_count`, `page_limit_exceeded`, and `suggested_render_pages` (feed directly to `stylus render-pages --pages <pages>`).
+- **External Ref Binding & Bundle Freshness (`EXTREF_BINDING_AND_BUNDLE_FRESHNESS`)**: automatically verifies `\declareexternalref{label}{val}` and `\extref{label}` against compiled `*.aux` `\newlabel` entries (`orphan_external_ref`, `external_ref_value_mismatch`, `undeclared_extref`, with a `partner_aux_missing` guardrail when a partner `.tex` has not been compiled yet) and flags stale `submission/*_arxiv.tex` / `submission/figures/*` bundles (`stale_submission_bundles`, escalating `"ok"` to `"warnings"`).
+- **Reported fields**: `status` (`ok | warnings | failed | log_missing | engine_missing`), `errors`, `undefined_refs`, `undefined_citations`, `multiply_defined_labels`, `overfull_hboxes` (`>= overfull_threshold_pt`, default `5.0` pt), `external_ref_issues`, `stale_submission_bundles`, `page_count`, `page_limit_exceeded`, and `suggested_render_pages` (feed directly to `stylus render-pages --pages <pages>`).
 
 ---
 
@@ -284,8 +318,8 @@ stylus serve-cmd [--preset default|12gb|8gb|apple-16gb|cpu] [--device Vulkan0] [
 stylus colab-serve start|tunnel|status|cmd|stop [--gpu T4|L4] [--transport auto|ssh|exec_bridge] [--no-json]
 
 # Phase 1 — Whole-Manuscript Review (Zero GPU, Main + Appendix + SM)
-stylus scan-paper main.tex [--sm supplement.tex] [--rules .asr-rules.yaml] [--export-context paper_context.json] [--json | --no-json]
-stylus render-pages main.pdf --out ./_asr_pages [--pages 1-8] [--dpi 150] [--max-pages 20] [--json | --no-json]
+stylus scan-paper main.tex [--sm supplement.tex] [--rules .asr-rules.yaml] [--profile auto|prl_main|sm_appendix] [--export-context paper_context.json] [--json | --no-json]
+stylus render-pages main.pdf --out ./_asr_pages [--pages 1-8] [--dpi 150] [--max-pages 20] [--extract-text | --no-extract-text] [--json | --no-json]
 
 # Phase 2 — Masking, PhysAnchor, Skeleton Gate, Drafting, Guided Redraft, Batch SM, Audit, Lint & Build Gate
 stylus mask [FILE|-]
@@ -316,7 +350,7 @@ stylus audit --original draft.tex --candidate cand.tex [--skeleton skeleton.txt]
   [--physanchor path/to/physanchor.toml] [--known-acronyms "MPS,DMRG"] [--strict-alerts] [--json | --no-json]
 stylus check-build main.tex [--log-only | --run-build] [--engine auto|latexmk|pdflatex|xelatex|lualatex] \
   [--overfull-pt 5.0] [--page-limit 4] [--timeout 120] [--json | --no-json]
-stylus lint [FILE] [--masked] [--context paper_context.json] [--rules .asr-rules.yaml] [--known-acronyms "MPS,DMRG"]
+stylus lint [FILE] [--masked] [--context paper_context.json] [--rules .asr-rules.yaml] [--known-acronyms "MPS,DMRG"] [--profile auto|prl_main|sm_appendix] [--role abstract|intro|setup|derivation|result|discussion] [--abstract | --no-abstract]
 ```
 
 ---
@@ -325,8 +359,8 @@ stylus lint [FILE] [--masked] [--context paper_context.json] [--rules .asr-rules
 
 1. `detect_environment(workspace_dir=".", check_server=True)`
 2. `list_styles()`
-3. `scan_latex_paper(main_tex, sm_tex=None, rules_path=None, export_context=None)`
-4. `render_pdf_for_visual_review(pdf_path, out_dir, pages=None, dpi=150, max_pages=20)`
+3. `scan_latex_paper(main_tex, sm_tex=None, rules_path=None, export_context=None, profile="auto")`
+4. `render_pdf_for_visual_review(pdf_path, out_dir, pages=None, dpi=150, max_pages=20, extract_text=True)`
 5. `check_latex_build(tex_path, run_build=False, engine="auto", overfull_threshold_pt=5.0, page_limit=None, timeout_seconds=120)`
 6. `physanchor_to_skeleton(toml_path, node_ids=None, role="derivation", transition="", include_closure=True, eval_json=None, allow_refuted=False)`
 7. `check_skeleton_draft(original, skeleton, variant="auto", context_path=None, rules_path=None)`
@@ -335,7 +369,7 @@ stylus lint [FILE] [--masked] [--context paper_context.json] [--rules .asr-rules
 10. `draft_latex_batch(items, style="prb_prx", n=4, seed=42, concurrency=None, adaptive_waves=True, wave_size=2, auto_redraft=True, context_path=None, rules_path=None)`
 11. `validate_latex_draft(skeleton, candidate, style="prl")`
 12. `audit_latex_rewrite(original, candidate, skeleton=None, style="prl", physanchor_toml=None, known_acronyms=None, context_path=None, rules_path=None, locked_terms=None, strict_alerts=True)`
-13. `mentor_lint_draft(text, known_acronyms=None, context_path=None, rules_path=None)`
+13. `mentor_lint_draft(text, known_acronyms=None, context_path=None, rules_path=None, profile="prl_main", role=None, is_abstract=False)`
 
 ---
 

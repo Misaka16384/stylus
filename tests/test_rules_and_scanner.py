@@ -22,7 +22,7 @@ from asr.rules import (
     merge_rules_and_context,
     save_paper_context,
 )
-from asr.scanner import scan_paper
+from asr.scanner import SourceLine, scan_paper
 
 
 # ---------------------------------------------------------------------------
@@ -528,4 +528,227 @@ known_symbols:
     assert "E3" in wl_shorthands
     assert "B_m" not in wl_divs
     assert "Q_a" in wl_divs
+
+
+# ---------------------------------------------------------------------------
+# 6. Stylus v5.0 M5: Paragraph IDs, P0/P1 Whole-Manuscript Rules & Dual Mode
+# ---------------------------------------------------------------------------
+
+
+def test_source_line_default_compat_and_m5_once_used_abstract_cohesion_and_load(
+    tmp_path: Path,
+) -> None:
+    # Backward compatibility of SourceLine(...) without paragraph_id
+    legacy_line = SourceLine(file="a.tex", line_no=1, text="hello", region="main")
+    assert legacy_line.paragraph_id == 0
+
+    main_tex = tmp_path / "main.tex"
+    main_tex.write_text(
+        r"""
+\documentclass[aps,prl,twocolumn]{revtex4-2}
+\begin{document}
+\begin{abstract}
+We study a spin chain with variable $\eta(x)$ and coupling $\Lambda(w)$ in $1\mathrm{D}$ with Pauli-$Z$ operators.
+\end{abstract}
+\maketitle
+\section{Introduction}
+In our setup, the transformation $\Theta$ is a zero-spread, $\tau$-equivariant $*$-isomorphism (which fixes a raw duality), yielding a state $\rho_*$ (with auxiliary edge twist and non-standard parameter $q_T$) and a separate label (used to track finite-size scaling in our numerical test) while we also mention $\Lambda$ and $\Lambda$ and $\Lambda$.
+
+Next paragraph continues the analysis using $\Theta$ without revisiting those auxiliary variables again, and note how a very long single sentence in PRL prose that keeps adding subordinate clauses and technical details without breaking into shorter causal steps easily exceeds forty prose words across the paragraph.
+
+\section{Mechanism}
+Here we test the raw duality and edge twist again, and define \emph{dual sector slicing} in this section.
+Here is a second paragraph in Mechanism.
+
+\section{Discussion}
+We confirm our results on 20- and 27-qubit rings with unintroduced XYZT diagnostics, and again define \emph{dual sector slicing} without referencing the earlier section.
+
+See Supplemental Material~\cite{SM} for further details.
+Specific constructions appear in SM Sec.~S1~\cite{SM} and \cite[Sec.~S2]{SM}.
+\end{document}
+""",
+        encoding="utf-8",
+    )
+
+    sm_tex = tmp_path / "supplement.tex"
+    long_sm_para = " ".join(["auxiliary"] * 165)
+    spacer_words = " ".join(["analysis"] * 1250)
+    sm_tex.write_text(
+        r"""
+\documentclass[aps,prl,onecolumn]{revtex4-2}
+\renewcommand{\thesection}{S\arabic{section}}
+\begin{document}
+\section{Referenced SM Section}
+\label{sm:sec1}
+Here $\Lambda$ appears early in SM.
+
+"""
+        + long_sm_para
+        + "\n\n"
+        + spacer_words
+        + r"""
+
+Later in SM, $\Lambda$ reappears after more than twelve hundred words.
+
+\section{Unlabeled Orphan SM Section}
+This section lacks a label and is never referenced from Main Text.
+\end{document}
+""",
+        encoding="utf-8",
+    )
+
+    report, _ = scan_paper(main_tex, sm_tex=sm_tex, profile="auto")
+    assert report.profile == "prl_main"
+
+    # 1. ONCE_USED_SYMBOL_OR_TERM
+    once_syms = {x.term for x in report.once_used_symbols_or_terms if x.kind == "symbol"}
+    once_terms = {x.term for x in report.once_used_symbols_or_terms if x.kind == "term"}
+    assert "\\rho_*" in once_syms
+    assert "q_T" in once_syms
+    assert "zero-spread" in once_terms
+    assert "\\tau-equivariant" in once_terms
+    assert "*-isomorphism" in once_terms
+
+    # 2. ABSTRACT_SYMBOL_BUDGET
+    assert report.abstract_symbol_budget["checked"] is True
+    assert report.abstract_symbol_budget["passed"] is False
+    assert any("\\eta(x)" in s for s in report.abstract_symbol_budget["disallowed_symbols"])
+    assert any("ABSTRACT_SYMBOL_BUDGET" in a for a in report.structure_alerts)
+
+    # 3. COINED_PHYSICS_TERM in jargon_findings
+    coined = {j.term.lower() for j in report.jargon_findings if j.category == "coined_physics_term"}
+    assert "raw duality" in coined
+    assert "edge twist" in coined
+
+    # 4. INTER_PARAGRAPH_COHESION_CHECK (all 3 kinds)
+    coh_kinds = {(c.kind, c.target) for c in report.cohesion_alerts}
+    assert ("defined_then_dropped", "\\rho_*") in coh_kinds
+    assert any(k == "unintroduced_outlook_detail" and "20- and 27-qubit" in t for k, t in coh_kinds)
+    assert ("unintroduced_outlook_detail", "XYZT") in coh_kinds
+    assert ("fragmented_concept", "dual sector slicing") in coh_kinds
+
+    # 5. CONCEPT_DENSITY_ALERT & SENTENCE_LOAD_METRICS
+    assert len(report.paragraph_load_alerts) >= 1
+    assert any(s["rule_id"] in {"SENTENCE_LOAD_LONG_SENTENCE", "SENTENCE_LOAD_PARENS"} for s in report.sentence_load_alerts)
+
+    # 6. Dual-mode UNSPECIFIC_SM_CITE (catches bare \cite{SM}, allows SM Sec.~S1 & \cite[Sec.~S2]{SM})
+    unspec = [a for a in report.structure_alerts if a.startswith("UNSPECIFIC_SM_CITE")]
+    assert len(unspec) == 1
+    assert "1 generic SM citation" in unspec[0]
+
+    # 7. SM readability rules (wall, 1200w reanchor, orphan section)
+    sm_kinds = {a["kind"] for a in report.sm_readability_alerts}
+    assert "SM_PARAGRAPH_WALL" in sm_kinds
+    assert "SM_SYMBOL_REANCHOR_REMINDER" in sm_kinds
+    assert "SM_ORPHAN_SECTION" in sm_kinds
+    orphan_titles = {a["title"] for a in report.sm_readability_alerts if a["kind"] == "SM_ORPHAN_SECTION"}
+    assert "Unlabeled Orphan SM Section" in orphan_titles
+    assert "Referenced SM Section" not in orphan_titles
+
+    # Invalid profile raises ValueError
+    with pytest.raises(ValueError, match="Invalid profile"):
+        scan_paper(main_tex, profile="bogus")
+
+
+def test_core_symbol_anchor_audit_buried_vs_figure_and_pdf_sync_in_scanner(
+    tmp_path: Path,
+) -> None:
+    fitz = pytest.importorskip("pymupdf")
+
+    # Build real single-page figure PDFs with PyMuPDF
+    fig_anchored_pdf = tmp_path / "fig_lambda.pdf"
+    doc1 = fitz.open()
+    page1 = doc1.new_page()
+    page1.insert_text((72, 72), "Rewrite in w: Λ(w) = 1 + w")
+    doc1.save(str(fig_anchored_pdf))
+    doc1.close()
+
+    fig_stale_pdf = tmp_path / "fig_stale.pdf"
+    doc2 = fitz.open()
+    page2 = doc2.new_page()
+    page2.insert_text((72, 72), "Step 1: OLD phase and eOLD curve")
+    doc2.save(str(fig_stale_pdf))
+    doc2.close()
+
+    # Case A: \Lambda buried in >120w paragraph at offset >= 25 without display eq/bold/figure anchor
+    filler_lead = " ".join(["lattice"] * 35)
+    filler_tail = " ".join(["coupling"] * 95)
+    buried_tex = tmp_path / "buried.tex"
+    buried_tex.write_text(
+        rf"""
+\documentclass[aps,prl,twocolumn]{{revtex4-2}}
+\begin{{document}}
+\section{{Setup}}
+{filler_lead} and we introduce the central polynomial $\Lambda$ here before continuing with {filler_tail}.
+Later we evaluate $\Lambda$, $\Lambda$, and $\Lambda$ again.
+\end{{document}}
+""",
+        encoding="utf-8",
+    )
+    rep_buried, _ = scan_paper(buried_tex)
+    audit_by_sym = {item.symbol: item for item in rep_buried.core_symbol_audit}
+    assert "\\Lambda" in audit_by_sym
+    assert audit_by_sym["\\Lambda"].has_high_visibility_anchor is False
+    assert audit_by_sym["\\Lambda"].buried is True
+    assert any(a.startswith("BURIED_CORE_SYMBOL: \\Lambda") for a in rep_buried.structure_alerts)
+
+    # Case B: \Lambda anchored by Greek Unicode glyph Λ in figure PDF + stale OLD/Step 0 caught by PDF_TEXT_VS_CAPTION_SYNC
+    anchored_tex = tmp_path / "anchored.tex"
+    anchored_tex.write_text(
+        rf"""
+\documentclass[aps,prl,twocolumn]{{revtex4-2}}
+\begin{{document}}
+\section{{Setup}}
+{filler_lead} and we introduce the central polynomial $\Lambda$ here before continuing with {filler_tail}.
+\begin{{figure}}
+\includegraphics{{fig_lambda.pdf}}
+\caption{{Dictionary for $\Lambda$.}}
+\label{{fig:lam}}
+\end{{figure}}
+Later we evaluate $\Lambda$, $\Lambda$, and $\Lambda$ again.
+\begin{{figure}}
+\includegraphics{{fig_stale.pdf}}
+\caption{{Step~0 initialization and Step~1 comparison.}}
+\label{{fig:stale}}
+\end{{figure}}
+\end{{document}}
+""",
+        encoding="utf-8",
+    )
+    rep_anchored, _ = scan_paper(anchored_tex)
+    audit_ok = {item.symbol: item for item in rep_anchored.core_symbol_audit}
+    assert "\\Lambda" in audit_ok
+    assert audit_ok["\\Lambda"].has_high_visibility_anchor is True
+    assert audit_ok["\\Lambda"].anchor_type == "figure_anchor"
+    assert audit_ok["\\Lambda"].buried is False
+
+    fig_stale = next(f for f in rep_anchored.figures if f.label == "fig:stale")
+    assert any("OLD" in iss for iss in fig_stale.pdf_sync_issues)
+    assert any("Step 0" in iss for iss in fig_stale.pdf_sync_issues)
+    assert rep_anchored.visual_review_readiness["pdf_sync_issue_count"] >= 2
+    assert any(a.startswith("PDF_TEXT_VS_CAPTION_SYNC:") for a in rep_anchored.structure_alerts)
+
+
+def test_standalone_sm_without_appendix_does_not_emit_false_orphan_section(tmp_path: Path) -> None:
+    """Scanning a standalone SM file without \\appendix must not flag labeled SM sections as unreferenced from absent Main Text."""
+    sm_only = tmp_path / "supplement.tex"
+    sm_only.write_text(
+        r"""\documentclass{revtex4-2}
+\renewcommand{\thesection}{S\arabic{section}}
+\begin{document}
+\section{First SM Section}\label{sm:s1}
+Details of the derivation.
+\section{Unlabeled SM Section}
+Missing label should still be flagged.
+\end{document}
+""",
+        encoding="utf-8",
+    )
+    rep, _ = scan_paper(sm_only, profile="auto")
+    assert rep.profile == "sm_appendix"
+    orphans = [a for a in rep.sm_readability_alerts if a["kind"] == "SM_ORPHAN_SECTION"]
+    orphan_labels = {a["label"] for a in orphans}
+    assert "sm:s1" not in orphan_labels
+    assert None in orphan_labels
+
 

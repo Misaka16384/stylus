@@ -795,4 +795,68 @@ def test_inline_missing_premises_adds_absent_items_and_avoids_duplicate_existing
     assert "[POINTS]" not in plain_updated
 
 
+def test_extract_skeleton_weights_prune_cut_candidates_and_locked_terms() -> None:
+    from asr.postprocess import (
+        extract_skeleton_weights,
+        inline_missing_premises_into_skeleton,
+        prune_skeleton_cut_candidates,
+    )
+
+    skeleton = (
+        "[ROLE] result\r\n"
+        "[POINTS]\r\n"
+        "- [rigor: derivation] [weight: core] Derive the [[Lieb--Schultz--Mattis]] bound for $H$ "
+        "with math $[weight: core]$ untouched.\r\n"
+        "- [weight: context] [rigor: literature] Compare with [[Toric Code]] literature.\r\n"
+        "- [weight: cut_candidate] Secondary branch on [[2D pocket]].\r\n"
+        "[CONDITIONS]\r\n"
+        "- [weight: cut_candidate] Unanchored defensive hedge.\r\n"
+        "[CAVEATS]\r\n"
+        "- [weight: context] Finite-size observation only.\r\n"
+    )
+
+    # 1. Strip weights without dropping cut_candidates
+    stripped, summary = extract_skeleton_weights(skeleton, drop_cut_candidates=False)
+    assert "[weight:" not in stripped.replace("$[weight: core]$", "")
+    assert "$[weight: core]$" in stripped
+    assert "- [rigor: derivation] Derive the [[Lieb--Schultz--Mattis]] bound for $H$ " in stripped
+    assert "- [rigor: literature] Compare with [[Toric Code]] literature." in stripped
+    assert "- Secondary branch on [[2D pocket]]." in stripped
+    assert "[CONDITIONS]" in stripped
+    assert summary == {
+        "core": [
+            "Derive the Lieb--Schultz--Mattis bound for $H$ with math $[weight: core]$ untouched."
+        ],
+        "context": [
+            "Compare with Toric Code literature.",
+            "Finite-size observation only.",
+        ],
+        "cut_candidate": [
+            "Secondary branch on 2D pocket.",
+            "Unanchored defensive hedge.",
+        ],
+    }
+
+    # 2. Prune cut_candidates & drop emptied [CONDITIONS] header cleanly
+    pruned = prune_skeleton_cut_candidates(skeleton)
+    assert "[weight:" not in pruned.replace("$[weight: core]$", "")
+    assert "Secondary branch" not in pruned
+    assert "Unanchored defensive hedge" not in pruned
+    assert "[CONDITIONS]" not in pruned
+    assert "[CAVEATS]\r\n- Finite-size observation only." in pruned
+
+    # 3. extract_locked_terms strips [weight: ...] BEFORE extracting terms
+    locked_clean, terms = extract_locked_terms(skeleton)
+    assert "[weight:" not in locked_clean.replace("$[weight: core]$", "")
+    assert terms == ["Lieb--Schultz--Mattis", "Toric Code", "2D pocket"]
+
+    # 4. inline_missing_premises_into_skeleton strips [weight: ...] cleanly (even if missing_premises=[])
+    inlined_empty = inline_missing_premises_into_skeleton(skeleton, [])
+    assert "[weight:" not in inlined_empty.replace("$[weight: core]$", "")
+    inlined_with = inline_missing_premises_into_skeleton(skeleton, ["multiplicity-free"])
+    assert "[weight:" not in inlined_with.replace("$[weight: core]$", "")
+    assert "multiplicity-free" in inlined_with
+
+
+
 

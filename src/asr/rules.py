@@ -16,13 +16,25 @@ Design contract (ASR v4 — Two-Layer Readability Rules):
 from __future__ import annotations
 
 import json
+import re
+from collections import Counter
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any
 
 import yaml
 
+from asr.masker import PLACEHOLDER_RE, _scan_balanced, mask_text
+
 RULES_FILENAME = ".asr-rules.yaml"
+
+JARGON_CATEGORIES: tuple[str, ...] = (
+    "vague_metaphor",
+    "unpackable_compound",
+    "non_academic_jargon",
+    "internal_shorthand",
+    "coined_physics_term",
+)
 
 
 @dataclass
@@ -273,3 +285,918 @@ def merge_rules_and_context(
         ),
     )
     return effective, acronyms, approved
+
+
+# ---------------------------------------------------------------------------
+# Shared Coined Compound, Coined Physics Term & Symbol Extraction Helpers
+# ---------------------------------------------------------------------------
+
+# Standard physics hyphenated terms exempt from R4 coined-compound & coined-term counting
+STANDARD_HYPHEN_TERMS: frozenset[str] = frozenset(
+    {
+        "non-abelian",
+        "non-hermitian",
+        "non-interacting",
+        "non-local",
+        "non-trivial",
+        "non-unitary",
+        "non-orientable",
+        "non-invertible",
+        "non-clifford",
+        "non-stabilizer",
+        "non-palindromic",
+        "non-degenerate",
+        "non-equilibrium",
+        "non-perturbative",
+        "non-linear",
+        "many-body",
+        "short-range",
+        "long-range",
+        "finite-range",
+        "time-reversal",
+        "symmetry-protected",
+        "symmetry-broken",
+        "symmetry-breaking",
+        "symmetry-enriched",
+        "translation-invariant",
+        "frustration-free",
+        "self-dual",
+        "self-duality",
+        "order-disorder",
+        "first-order",
+        "second-order",
+        "one-dimensional",
+        "two-dimensional",
+        "three-dimensional",
+        "higher-dimensional",
+        "lower-dimensional",
+        "odd-dimensional",
+        "even-dimensional",
+        "sub-dimensional",
+        "nearest-neighbor",
+        "next-nearest-neighbor",
+        "real-space",
+        "momentum-space",
+        "ground-state",
+        "steady-state",
+        "finite-size",
+        "finite-temperature",
+        "zero-energy",
+        "zero-temperature",
+        "low-energy",
+        "high-energy",
+        "well-known",
+        "well-established",
+        "well-defined",
+        "so-called",
+        "on-site",
+        "in-plane",
+        "out-of-plane",
+        "bulk-boundary",
+        "bulk-edge",
+        "string-net",
+        "coupled-wire",
+        "coupled-layer",
+        "point-group",
+        "space-time",
+        "chern-simons",
+        "wess-zumino",
+        "kramers-wannier",
+        "landau-ginzburg",
+        "landau-ginzburg-wilson",
+        "rokhsar-kivelson",
+        "xu-moore",
+        "x-cube",
+        "cross-entropy",
+        "area-law",
+        "volume-law",
+        "power-law",
+        "qubit-based",
+        "spin-liquid",
+        "multi-channel",
+        "single-site",
+        "one-site",
+        "two-site",
+        "two-body",
+        "three-body",
+        "four-body",
+        "odd-body",
+        "even-body",
+        "two-spin",
+        "three-spin",
+        "seven-spin",
+        "free-fermion",
+        "exact-diagonalization",
+        "tensor-network",
+        "matrix-product",
+        "measurement-induced",
+        "condensed-matter",
+        "field-theoretic",
+        "topological-charge",
+        "system-environment",
+        "system-size-dependent",
+        "system-size-independent",
+        "higher-order",
+        "operator-algebraic",
+        "position-dependent",
+        "half-chain",
+        "square-free",
+        "multiplicity-free",
+        "locality-preserving",
+        "support-preserving",
+        "no-go",
+        "controlled-z",
+        "even-span",
+        "odd-span",
+        "open-boundary",
+        "periodic-boundary",
+        "infinite-volume",
+        "single-qudit",
+        "mean-field",
+        "weak-coupling",
+        "strong-coupling",
+        "double-exponential",
+    }
+)
+
+_STANDARD_COUNT_COMPOUND_RE = re.compile(
+    r"^(?:one|two|three|four|five|six|seven|eight|nine|ten|single|double|triple|multi|few|many|"
+    r"odd|even|half|full|unit|finite|infinite|short|long|nearest|next|low|high|zero|first|second|third)"
+    r"-(?:site|body|spin|cell|fold|step|layer|leg|band|qubit|qudit|particle|component|"
+    r"sublattice|parameter|term|mode|point|prime|integer|dimensional|channel|sector|block|loop)$",
+    re.IGNORECASE,
+)
+
+_EXTRA_STANDARD_MATH_HYPHENS: frozenset[str] = frozenset(
+    {
+        "self-adjoint",
+        "non-residue",
+        "non-scalar",
+        "non-zero",
+        "non-negative",
+        "non-positive",
+        "non-empty",
+        "non-singular",
+        "non-vanishing",
+        "non-commuting",
+        "non-commutative",
+        "non-orthogonal",
+        "non-collinear",
+        "non-coplanar",
+        "straight-line",
+        "right-hand",
+        "left-hand",
+        "closed-form",
+        "eigen-state",
+        "spin-orbit",
+        "particle-hole",
+        "electron-electron",
+        "electron-phonon",
+        "spin-spin",
+        "site-dependent",
+        "time-dependent",
+        "time-independent",
+        "scale-invariant",
+        "gauge-invariant",
+        "parity-odd",
+        "parity-even",
+        "anti-unitary",
+        "anti-hermitian",
+        "quasi-local",
+        "quasi-periodic",
+        "quasi-particle",
+        "semi-infinite",
+        "semi-classical",
+        "pseudo-spin",
+        "super-exchange",
+        "coarse-grained",
+        "fine-tuned",
+        "well-separated",
+        "pair-wise",
+    }
+)
+
+
+def find_coined_compounds(
+    prose_no_ph: str,
+    *,
+    allowed_compounds: set[str] | None = None,
+) -> list[str]:
+    """Return non-standard hyphenated compound tokens (excluding standard physics & project whitelist)."""
+    extra_ok = {c.lower() for c in (allowed_compounds or set())}
+    found: list[str] = []
+    for tok in re.findall(r"\b[A-Za-z]+(?:-[A-Za-z]+)+\b", prose_no_ph):
+        low = tok.lower()
+        if (
+            low in STANDARD_HYPHEN_TERMS
+            or low in _EXTRA_STANDARD_MATH_HYPHENS
+            or low in extra_ok
+            or _STANDARD_COUNT_COMPOUND_RE.match(low)
+        ):
+            continue
+        if low.startswith("ph-") or low.endswith("-ph") or len(tok) <= 4:
+            continue
+        found.append(tok)
+    return found
+
+
+# Curated standard physics phrases exempt from `COINED_PHYSICS_TERM`
+STANDARD_PHYSICS_PHRASES: frozenset[str] = frozenset(
+    {
+        "trivially gapped",
+        "non-invertible",
+        "non-invertible symmetry",
+        "non-invertible symmetries",
+        "bond algebra",
+        "bond algebras",
+        "self-dual",
+        "self-duality",
+        "modulated symmetry",
+        "modulated symmetries",
+        "kramers-wannier",
+        "kramers-wannier duality",
+        "lieb-schultz-mattis",
+        "injective mps",
+        "'t hooft anomaly",
+        "t hooft anomaly",
+        "hooft anomaly",
+        "string order",
+        "string order parameter",
+        "split property",
+        "parent hamiltonian",
+        "parent hamiltonians",
+        "unit cell",
+        "unit cells",
+        "first-order",
+        "second-order",
+        "short-range",
+        "long-range",
+        "short-range entangled",
+        "long-range entangled",
+        "ground state",
+        "ground states",
+        "excited state",
+        "excited states",
+        "product state",
+        "product states",
+        "matrix product",
+        "matrix product state",
+        "matrix product states",
+        "tensor network",
+        "tensor networks",
+        "topological phase",
+        "topological phases",
+        "topological order",
+        "topological charge",
+        "topological charges",
+        "anyon fusion",
+        "charge fusion",
+        "fusion rule",
+        "fusion rules",
+        "quasiparticle mobility",
+        "spin chain",
+        "spin chains",
+        "spin liquid",
+        "spin liquids",
+        "quantum phase",
+        "quantum phases",
+        "phase transition",
+        "phase transitions",
+        "phase diagram",
+        "order parameter",
+        "order parameters",
+        "correlation length",
+        "correlation function",
+        "entanglement entropy",
+        "energy gap",
+        "excitation gap",
+        "spectral gap",
+        "spin gap",
+        "lattice site",
+        "lattice sites",
+        "lattice model",
+        "lattice models",
+        "hilbert space",
+        "hilbert spaces",
+        "fock space",
+        "pauli operator",
+        "pauli operators",
+        "pauli matrix",
+        "pauli matrices",
+        "local operator",
+        "local operators",
+        "local hamiltonian",
+        "local hamiltonians",
+        "local unitary",
+        "unitary circuit",
+        "unitary circuits",
+        "shallow circuit",
+        "shallow circuits",
+        "finite depth",
+        "area law",
+        "volume law",
+        "power law",
+        "algebraic decay",
+        "exponential decay",
+        "symmetry breaking",
+        "symmetry-protected topological",
+        "global symmetry",
+        "global symmetries",
+        "local symmetry",
+        "gauge symmetry",
+        "gauge theory",
+        "gauge theories",
+        "gauge field",
+        "translation symmetry",
+        "reflection symmetry",
+        "spatial reflection",
+        "time reversal",
+        "critical point",
+        "critical points",
+        "fixed point",
+        "fixed points",
+        "bond dimension",
+        "bond dimensions",
+        "finite size",
+        "thermodynamic limit",
+        "continuum limit",
+        "low energy",
+        "high energy",
+        "zero mode",
+        "zero modes",
+        "edge mode",
+        "edge modes",
+        "domain wall",
+        "domain walls",
+        "quantum hall",
+        "fractional quantum hall",
+        "chern number",
+        "winding number",
+        "berry phase",
+        "partition function",
+        "wave function",
+        "wave functions",
+        "density matrix",
+        "reduced density matrix",
+        "expectation value",
+        "eigenstate thermalization",
+        "free fermion",
+        "free fermions",
+        "exact diagonalization",
+        "renormalization group",
+        "conformal field theory",
+        "field theory",
+        "mean field",
+        "perturbation theory",
+        "leading order",
+        "higher order",
+        "boundary condition",
+        "boundary conditions",
+        "periodic boundary",
+        "open boundary",
+        "system size",
+        "odd prime",
+        "even integer",
+        "odd integer",
+        "abelian group",
+        "non-abelian group",
+        "dual hamiltonian",
+        "dual theory",
+        "duality transformation",
+        "symplectic form",
+        "commutation relation",
+        "commutation relations",
+        "stabilizer code",
+        "stabilizer state",
+        "surface code",
+        "toric code",
+        "cluster state",
+        "graph state",
+        "quantum circuit",
+        "quantum circuits",
+        "strange correlator",
+        "strange correlators",
+        "central charge",
+        "scaling dimension",
+        "critical exponent",
+        "critical exponents",
+        "universality class",
+        "gapless phase",
+        "gapped phase",
+        "gapped phases",
+        "symmetry defect",
+        "symmetry defects",
+        "twist defect",
+        "twist defects",
+        "anomaly inflow",
+        "mixed anomaly",
+        "projective representation",
+        "tensor product",
+        "direct sum",
+        "inner product",
+        "basis state",
+        "basis states",
+        "local term",
+        "local terms",
+        "interaction term",
+        "interaction terms",
+        "coupling constant",
+        "coupling strength",
+        "magnetic field",
+        "transverse field",
+        "ising model",
+        "heisenberg model",
+        "hubbard model",
+        "kitaev model",
+        "bare hamiltonian",
+        "bare coupling",
+        "bare mass",
+        "bare operator",
+        "bare parameter",
+        "spatial support",
+        "half chain",
+        "infinite chain",
+        "finite chain",
+        "infinite volume",
+        "quantum state",
+        "quantum states",
+        "pure state",
+        "mixed state",
+        "steady state",
+        "thermal state",
+        "else-nayak index",
+    }
+)
+
+_HEADING_STRIP_RE = re.compile(
+    r"\\(?:letterhead|section|subsection|subsubsection|paragraph|title)\*?\s*\{[^{}]*\}(?:\s*\{[^{}]*\})?"
+)
+_EMPH_OR_QUOTE_RE = re.compile(
+    r"\\emph\{([^{}]{2,80})\}|``([^'']{2,80})''"
+)
+_COINED_STOPWORDS: frozenset[str] = frozenset(
+    {
+        "the", "a", "an", "and", "or", "but", "nor", "for", "of", "in", "on", "at", "to",
+        "from", "by", "with", "as", "into", "onto", "upon", "over", "under", "between",
+        "among", "through", "across", "around", "about", "against", "without", "within",
+        "during", "before", "after", "above", "below", "near", "is", "are", "was", "were",
+        "be", "been", "being", "have", "has", "had", "do", "does", "did", "can", "could",
+        "may", "might", "will", "would", "shall", "should", "must", "this", "that", "these",
+        "those", "such", "each", "every", "all", "any", "some", "many", "few", "more",
+        "most", "less", "least", "several", "various", "certain", "other", "another",
+        "same", "different", "similar", "new", "old", "large", "small", "high", "low",
+        "first", "second", "third", "last", "next", "previous", "following", "main",
+        "only", "also", "even", "still", "just", "very", "well", "not", "no", "none",
+        "here", "there", "then", "thus", "hence", "therefore", "however", "moreover",
+        "where", "when", "while", "whereas", "although", "though", "because", "since",
+        "if", "unless", "until", "whether", "which", "who", "whom", "whose", "what",
+        "its", "their", "our", "your", "his", "her", "it", "they", "we", "you", "one",
+        "two", "three", "four", "five", "six", "seven", "eight", "nine", "ten",
+        "ph", "fig", "eq", "ref", "sec", "app", "tab", "table", "figure", "section",
+        "equation", "appendix", "theorem", "lemma", "proposition", "corollary", "remark",
+        "show", "shows", "shown", "find", "finds", "found", "use", "uses", "used", "using",
+        "consider", "considers", "considered", "define", "defines", "defined", "obtain",
+        "obtains", "obtained", "give", "gives", "given", "take", "takes", "taken", "make",
+        "makes", "made", "study", "studies", "studied", "analyze", "analyzes", "analyzed",
+        "observe", "observes", "observed", "yield", "yields", "preserve", "preserves",
+        "change", "changes", "describe", "describes", "combine", "combines", "apply",
+        "applies", "applied", "follow", "follows", "remain", "remains", "hold", "holds",
+        "appear", "appears", "exist", "exists", "contain", "contains", "require", "requires",
+        "depend", "depends", "arise", "arises", "lead", "leads", "prove", "proves",
+        "proved", "proven", "note", "notes", "noted", "see", "called", "termed", "known",
+        "particular", "example", "instance", "general", "contrast", "fact", "principle",
+        "addition", "turn", "case", "cases", "way", "ways", "part", "parts", "hand",
+        "both", "either", "neither", "respectively", "specifically", "explicitly",
+        "directly", "previously", "similarly", "accordingly", "consequently", "furthermore",
+        "more", "work", "paper", "result", "results", "model", "models", "system",
+        "systems", "data", "set", "sets", "form", "forms", "type", "types", "kind",
+        "level", "number", "numbers", "value", "values",
+    }
+)
+_GENERIC_EMPH_PHRASES: frozenset[str] = frozenset(
+    {
+        "in particular",
+        "for example",
+        "for instance",
+        "at least",
+        "at most",
+        "if and only if",
+        "as well as",
+        "on the other hand",
+        "in general",
+        "in fact",
+        "in contrast",
+        "in principle",
+        "a priori",
+        "et al",
+        "any single",
+        "every single",
+        "not only",
+        "even if",
+        "only if",
+        "such that",
+        "so that",
+        "more generally",
+        "strictly speaking",
+        "up to",
+    }
+)
+
+
+def _normalize_physics_phrase(raw: str) -> str:
+    s = raw.strip().lower()
+    s = s.replace("--", "-").replace("—", "-").replace("–", "-")
+    s = re.sub(r"\s+", " ", s)
+    return s
+
+
+def _is_exempt_physics_term(
+    norm: str,
+    *,
+    allowed_compounds: set[str] | None = None,
+    allowed_jargon: set[str] | None = None,
+) -> bool:
+    if not norm:
+        return True
+    extra_cmp = {_normalize_physics_phrase(x) for x in (allowed_compounds or set()) if x.strip()}
+    extra_jarg = {_normalize_physics_phrase(x) for x in (allowed_jargon or set()) if x.strip()}
+    candidates = {norm}
+    if norm.endswith("ies") and len(norm) > 4:
+        candidates.add(norm[:-3] + "y")
+    elif norm.endswith("s") and not norm.endswith("ss") and len(norm) > 3:
+        candidates.add(norm[:-1])
+
+    for cand in candidates:
+        if (
+            cand in STANDARD_PHYSICS_PHRASES
+            or cand in STANDARD_HYPHEN_TERMS
+            or cand in _EXTRA_STANDARD_MATH_HYPHENS
+            or cand in extra_cmp
+            or cand in extra_jarg
+            or _STANDARD_COUNT_COMPOUND_RE.match(cand)
+        ):
+            return True
+    return False
+
+
+def detect_coined_physics_terms(
+    text: str,
+    *,
+    is_raw_latex: bool = True,
+    allowed_compounds: set[str] | None = None,
+    allowed_jargon: set[str] | None = None,
+    min_repeats: int = 2,
+) -> list[dict[str, Any]]:
+    """Detect candidate non-standard coined physics terms (`COINED_PHYSICS_TERM`).
+
+    Extracts:
+    1. `\\emph{...}` and `` ``...'' `` 2--4 word phrases (plus coined hyphenated
+       compounds inside emphasis/quotes), ignoring section headings (`\\letterhead`,
+       `\\section`, etc.) and pure math spans.
+    2. Repeated (`>= min_repeats`) non-standard hyphenated compounds (`find_coined_compounds`)
+       and repeated (`>= min_repeats`) adjacent two-word physics modifiers (`edge twist`,
+       `raw duality`, `boundary choice`, etc.).
+
+    Exempts `STANDARD_PHYSICS_PHRASES`, `STANDARD_HYPHEN_TERMS`, `_EXTRA_STANDARD_MATH_HYPHENS`,
+    `allowed_compounds`, and `allowed_jargon`.
+    """
+    cleaned = text.replace("\r\n", "\n").replace("\r", "\n")
+    cleaned = _HEADING_STRIP_RE.sub(" ", cleaned)
+    if is_raw_latex:
+        mres = mask_text(cleaned, mask_numbers=True, preserve_comments=False)
+        masked = mres.masked
+    else:
+        masked = cleaned
+
+    findings_by_norm: dict[str, dict[str, Any]] = {}
+
+    # 1. Explicit \emph{...} and ``...'' phrases
+    for m in _EMPH_OR_QUOTE_RE.finditer(masked):
+        raw_inner = (m.group(1) or m.group(2) or "").strip()
+        if not raw_inner:
+            continue
+        inner_no_ph = PLACEHOLDER_RE.sub(" ", raw_inner)
+        inner_no_ph = re.sub(r"\\[A-Za-z]+\*?", " ", inner_no_ph)
+        tokens = re.findall(r"[A-Za-z][A-Za-z'-]*", inner_no_ph)
+        if not tokens:
+            continue
+        # Allow 1-token coined hyphenated compounds inside \emph{}, or 2-4 word phrases
+        is_hyphen = len(tokens) == 1 and "-" in tokens[0] and len(tokens[0]) > 4
+        if not is_hyphen and not (2 <= len(tokens) <= 4):
+            continue
+        surface = " ".join(tokens)
+        norm = _normalize_physics_phrase(surface)
+        if norm in _GENERIC_EMPH_PHRASES:
+            continue
+        if all(t.lower() in _COINED_STOPWORDS for t in tokens):
+            continue
+        if _is_exempt_physics_term(
+            norm, allowed_compounds=allowed_compounds, allowed_jargon=allowed_jargon
+        ):
+            continue
+        rec = findings_by_norm.get(norm)
+        if rec is None:
+            findings_by_norm[norm] = {
+                "term": surface,
+                "normalized": norm,
+                "kind": "emphasized",
+                "count": 1,
+            }
+        else:
+            rec["count"] += 1
+
+    # Strip remaining formatting macros for plain prose scan
+    prose_plain = re.sub(r"\\(?:emph|textbf|textit|textrm|textsl|textsc)\{([^{}]*)\}", r"\1", masked)
+    prose_plain = prose_plain.replace("``", " ").replace("''", " ")
+    prose_no_ph = PLACEHOLDER_RE.sub(" PH ", prose_plain)
+
+    # 2. Repeated non-standard hyphenated compounds
+    cmp_hits = find_coined_compounds(prose_no_ph, allowed_compounds=allowed_compounds)
+    cmp_counts: Counter[str] = Counter()
+    cmp_surface: dict[str, str] = {}
+    for tok in cmp_hits:
+        norm = _normalize_physics_phrase(tok)
+        if _is_exempt_physics_term(
+            norm, allowed_compounds=allowed_compounds, allowed_jargon=allowed_jargon
+        ):
+            continue
+        cmp_counts[norm] += 1
+        cmp_surface.setdefault(norm, tok)
+
+    for norm, cnt in cmp_counts.items():
+        if cnt >= min_repeats:
+            if norm in findings_by_norm:
+                findings_by_norm[norm]["count"] = max(findings_by_norm[norm]["count"], cnt)
+            else:
+                findings_by_norm[norm] = {
+                    "term": cmp_surface[norm],
+                    "normalized": norm,
+                    "kind": "repeated_compound",
+                    "count": cnt,
+                }
+
+    # 3. Repeated adjacent two-word physics modifiers (within same clause, whitespace-only separator)
+    # Scan word tokens sequentially so overlapping pairs (e.g. "preserve boundary choice") are never skipped.
+    bigram_counts: Counter[str] = Counter()
+    bigram_surface: dict[str, str] = {}
+    word_spans = list(re.finditer(r"(?<![A-Za-z-])[A-Za-z]{3,}(?![A-Za-z-])", prose_no_ph))
+    for idx in range(len(word_spans) - 1):
+        m1, m2 = word_spans[idx], word_spans[idx + 1]
+        gap = prose_no_ph[m1.end() : m2.start()]
+        if not gap or not gap.isspace():
+            continue
+        w1, w2 = m1.group(0), m2.group(0)
+        l1, l2 = w1.lower(), w2.lower()
+        if l1 in _COINED_STOPWORDS or l2 in _COINED_STOPWORDS:
+            continue
+        # Skip all-uppercase acronyms or TitleCase proper nouns (author names / section headers)
+        if w1.isupper() or w2.isupper():
+            continue
+        if w1[0].isupper() and w2[0].isupper():
+            continue
+        # Skip common -ly adverbs modifying another word (e.g. "physically realized")
+        if l1.endswith("ly") and l1 not in {"only"}:
+            continue
+        norm = f"{l1} {l2}"
+        if _is_exempt_physics_term(
+            norm, allowed_compounds=allowed_compounds, allowed_jargon=allowed_jargon
+        ):
+            continue
+        bigram_counts[norm] += 1
+        bigram_surface.setdefault(norm, f"{w1} {w2}")
+
+    for norm, cnt in bigram_counts.items():
+        if cnt >= min_repeats:
+            if norm in findings_by_norm:
+                findings_by_norm[norm]["count"] = max(findings_by_norm[norm]["count"], cnt)
+            else:
+                findings_by_norm[norm] = {
+                    "term": bigram_surface[norm],
+                    "normalized": norm,
+                    "kind": "repeated_bigram",
+                    "count": cnt,
+                }
+
+    return list(findings_by_norm.values())
+
+
+# ---------------------------------------------------------------------------
+# Shared Greek / Local Symbol Extraction & Abstract Symbol Budget Helpers
+# ---------------------------------------------------------------------------
+
+TRACKED_GREEK_MACROS: frozenset[str] = frozenset(
+    {
+        "\\alpha", "\\beta", "\\gamma", "\\delta", "\\epsilon", "\\varepsilon", "\\zeta",
+        "\\eta", "\\theta", "\\vartheta", "\\kappa", "\\lambda", "\\mu", "\\nu", "\\xi",
+        "\\rho", "\\sigma", "\\tau", "\\upsilon", "\\phi", "\\varphi", "\\chi", "\\psi",
+        "\\omega", "\\Gamma", "\\Delta", "\\Theta", "\\Lambda", "\\Xi", "\\Pi", "\\Sigma",
+        "\\Phi", "\\Psi", "\\Omega",
+    }
+)
+
+_STD_MATH_IGNORE: frozenset[str] = frozenset(
+    {
+        "\\sum", "\\prod", "\\int", "\\oint", "\\lim", "\\max", "\\min", "\\sup", "\\inf",
+        "\\sin", "\\cos", "\\tan", "\\exp", "\\log", "\\ln", "\\det", "\\dim", "\\ker",
+        "\\gcd", "\\deg", "\\arg", "\\bmod", "\\pmod", "\\mod", "\\hom", "\\rank", "\\tr",
+        "\\Tr", "\\Re", "\\Im", "\\operatorname", "\\mathrm", "\\mathbf", "\\mathit",
+        "\\mathsf", "\\mathtt", "\\mathbb", "\\mathcal", "\\mathfrak", "\\mathscr",
+        "\\text", "\\textrm", "\\textbf", "\\textit", "\\mbox", "\\hbox", "\\emph",
+        "\\frac", "\\dfrac", "\\tfrac", "\\sqrt", "\\left", "\\right", "\\big", "\\Big",
+        "\\bigg", "\\Bigg", "\\bigl", "\\bigr", "\\Bigl", "\\Bigr", "\\cdot", "\\cdots",
+        "\\ldots", "\\dots", "\\times", "\\otimes", "\\oplus", "\\bigoplus", "\\bigotimes",
+        "\\circ", "\\star", "\\ast", "\\pm", "\\mp", "\\le", "\\leq", "\\ge", "\\geq",
+        "\\ll", "\\gg", "\\neq", "\\ne", "\\approx", "\\sim", "\\simeq", "\\cong",
+        "\\equiv", "\\propto", "\\subset", "\\subseteq", "\\supset", "\\in", "\\notin",
+        "\\to", "\\mapsto", "\\rightarrow", "\\leftarrow", "\\leftrightarrow", "\\Rightarrow",
+        "\\Leftarrow", "\\Leftrightarrow", "\\implies", "\\iff", "\\forall", "\\exists",
+        "\\partial", "\\nabla", "\\infty", "\\emptyset", "\\varnothing", "\\dagger",
+        "\\mid", "\\parallel", "\\perp", "\\angle", "\\bar", "\\overline", "\\hat",
+        "\\widehat", "\\tilde", "\\widetilde", "\\vec", "\\dot", "\\ddot", "\\check",
+        "\\acute", "\\grave", "\\breve", "\\quad", "\\qquad", "\\,", "\\;", "\\:", "\\!",
+        "\\begin", "\\end", "\\label", "\\eqref", "\\ref", "\\cite", "\\nonumber", "\\notag",
+        "\\tag", "\\phantom", "\\underbrace", "\\overbrace", "\\overset", "\\underset",
+        "\\stackrel", "\\binom", "\\choose", "\\pi", "\\ell", "\\mathrm{i}", "\\mathrm{d}",
+        "\\mathrm{e}", "\\mathrm{id}",
+    }
+)
+
+_ACCENT_WRAP_RE = re.compile(
+    r"\\(?:tilde|widetilde|hat|widehat|bar|overline|vec|dot|ddot|check)\s*\{([^{}]+)\}"
+)
+_LOCAL_GREEK_SUB_RE = re.compile(
+    r"((?:\\(?:tilde|widetilde|hat|widehat|bar|overline)\s*\{)?\\(?:"
+    + "|".join(g.lstrip("\\") for g in sorted(TRACKED_GREEK_MACROS))
+    + r")\}?(?:_\{[^{}]+\}|_[A-Za-z0-9*]|'\*|\^\*|\^\{[^{}]*\})*)"
+)
+_LOCAL_LATIN_SUB_RE = re.compile(
+    r"(?<![A-Za-z\\])([A-Za-z](?:_\{[^{}]+\}|_[A-Za-z0-9*])(?:\^\*|\^\{[^{}]*\})*)"
+)
+_DUMMY_INDEX_RE = re.compile(
+    r"\\(?:sum|prod|bigoplus|bigotimes|bigcup|bigcap)_\{?\s*([a-zA-Z])(?:\b|[=\\,\s])"
+)
+
+
+def _strip_math_delimiters(raw: str) -> str:
+    s = raw.strip()
+    if s.startswith("$$") and s.endswith("$$") and len(s) >= 4:
+        return s[2:-2]
+    if s.startswith("\\[") and s.endswith("\\]") and len(s) >= 4:
+        return s[2:-2]
+    if s.startswith("\\(") and s.endswith("\\)") and len(s) >= 4:
+        return s[2:-2]
+    if s.startswith("$") and s.endswith("$") and len(s) >= 2:
+        return s[1:-1]
+    return s
+
+
+def _symbol_base_stem(tok: str) -> str:
+    """Collapse indexed/decorated symbol variants to a canonical base stem (`H_0` -> `H`, `\\tilde{\\alpha}_R` -> `\\alpha`)."""
+    s = tok.strip()
+    # Unwrap accents like \tilde{\alpha}_R -> \alpha_R
+    for _ in range(2):
+        s = _ACCENT_WRAP_RE.sub(r"\1", s)
+    # Strip trailing subscripts / superscripts / primes / call args
+    s = re.sub(r"(?:_\{[^{}]*\}|_[A-Za-z0-9*]+|\^\{[^{}]*\}|\^[A-Za-z0-9*]+|'+)$", "", s)
+    # Handle decorated font commands like \mathcal{Q}_0 -> \mathcal{Q}
+    fm = re.match(r"^(\\(?:mathbb|mathcal|mathfrak)\{[^{}]+\})", s)
+    if fm:
+        return fm.group(1)
+    # Handle Greek macro with trailing artifacts
+    gm = re.match(r"^(\\[A-Za-z]+)", s)
+    if gm:
+        return gm.group(1)
+    return s.strip()
+
+
+def extract_local_symbol_tokens(
+    raw_math_items: list[str],
+    *,
+    known_symbols: set[str] | None = None,
+) -> list[str]:
+    """Extract tracked Greek, decorated, custom-macro, and subscripted/uppercase local symbols."""
+    known_exact = {k.strip() for k in (known_symbols or set()) if k.strip()}
+    tokens: list[str] = []
+
+    for raw in raw_math_items:
+        inner = _strip_math_delimiters(raw)
+        inner = re.sub(r"\\label\{[^}]*\}", " ", inner)
+        inner = re.sub(r"\\(?:text|textrm|textbf|textit|mbox)\{[^{}]*\}", " ", inner)
+        dummies = set(_DUMMY_INDEX_RE.findall(inner))
+
+        # 1. Decorated font symbols (\mathcal{Q}, \mathbb{Z}, \mathfrak{g})
+        font_re = re.compile(r"(\\(?:mathbb|mathcal|mathfrak)\s*(?:\{[^{}]{1,12}\}|[A-Za-z])(?:_\{[^{}]+\}|_[A-Za-z0-9*])?)")
+        for fm in font_re.finditer(inner):
+            tok = re.sub(r"\s+", "", fm.group(1))
+            if tok not in known_exact:
+                tokens.append(tok)
+
+        # 2. Greek letters with optional accent/subscript/superscript (\rho_*, \tilde{\alpha}_R)
+        for gm in _LOCAL_GREEK_SUB_RE.finditer(inner):
+            tok = re.sub(r"\s+", "", gm.group(1))
+            if tok not in known_exact:
+                tokens.append(tok)
+
+        # 3. Subscripted Latin symbols (q_T, V_R, H_0, Z_j) after removing font/Greek spans
+        rem = font_re.sub(" ", inner)
+        rem = _LOCAL_GREEK_SUB_RE.sub(" ", rem)
+        # Unwrap \mathrm{...} inside subscripts (e.g., N_{\mathrm{odd}} -> N_{odd})
+        rem = re.sub(r"\\(?:mathrm|mathsf|mathtt|mathit|text)\{([^{}]*)\}", r"\1", rem)
+        no_cmds = re.sub(r"\\[A-Za-z@]+", " ", rem)
+        for sm in _LOCAL_LATIN_SUB_RE.finditer(no_cmds):
+            tok = sm.group(1)
+            base = tok[0]
+            if base in dummies or tok in known_exact:
+                continue
+            tokens.append(tok)
+
+        # 4. Bare uppercase physics symbols (excluding D for 1D/2D/3D, subscripts/superscripts, and dummy vars)
+        no_sub = _LOCAL_LATIN_SUB_RE.sub(" ", no_cmds)
+        no_sub = re.sub(r"[_^](?:\{[^{}]*\}|[A-Za-z0-9*])", " ", no_sub)
+        for lm in re.finditer(r"(?<![A-Za-z])([A-Z])(?![A-Za-z])", no_sub):
+            ch = lm.group(1)
+            if ch in dummies or ch == "D" or ch in known_exact:
+                continue
+            tokens.append(ch)
+
+        # 5. Non-standard single-token custom macros (not in _STD_MATH_IGNORE or TRACKED_GREEK_MACROS)
+        for cm in re.findall(r"\\[A-Za-z@]+", inner):
+            if cm in _STD_MATH_IGNORE or cm in TRACKED_GREEK_MACROS or cm in known_exact:
+                continue
+            tokens.append(cm)
+
+    return list(dict.fromkeys(tokens))
+
+
+def extract_prose_symbol_stems(
+    raw_math_items: list[str],
+    *,
+    known_symbols: set[str] | None = None,
+) -> list[str]:
+    """Extract distinct canonical math symbol base stems from inline math spans.
+
+    Anti-overcount guarantee: indexed variants sharing a base stem inside an inline
+    definition span (e.g., `$H = H_0 + H_1$`) collapse to a single stem `H`, and
+    symbols present in `known_symbols` (either exact token or base stem) are excluded.
+    """
+    norm_known = {k.strip() for k in (known_symbols or set()) if k.strip()}
+    known_stems = {_symbol_base_stem(k) for k in norm_known}
+    stems: list[str] = []
+
+    for raw in raw_math_items:
+        local_toks = extract_local_symbol_tokens([raw], known_symbols=norm_known)
+        span_stems: list[str] = []
+        for tok in local_toks:
+            stem = _symbol_base_stem(tok)
+            if not stem or tok in norm_known or stem in norm_known or stem in known_stems:
+                continue
+            if stem not in span_stems:
+                span_stems.append(stem)
+        for stem in span_stems:
+            if stem not in stems:
+                stems.append(stem)
+
+    return stems
+
+
+_ABSTRACT_ALLOWED_SPAN_RE = re.compile(
+    r"^(?:"
+    r"\\mathbb\{Z\}_(?:\{[A-Za-z0-9]+\}|[A-Za-z0-9])(?:\s*\\times\s*\\mathbb\{Z\}_(?:\{[A-Za-z0-9]+\}|[A-Za-z0-9]))*|"
+    r"\\?(?:mathrm\{)?U\}?\(1\)|"
+    r"[1-4]\s*(?:\\mathrm\{D\}|D)|"
+    r"\([1-3]\+1\)\s*(?:\\mathrm\{D\}|D)|"
+    r"[+-]?\d+(?:\.\d+)?"
+    r")$"
+)
+
+
+def check_abstract_symbol_budget(
+    text: str,
+    *,
+    is_raw_latex: bool = True,
+) -> list[str]:
+    """Return disallowed math spans in a PRL Abstract (`ABSTRACT_SYMBOL_BUDGET`).
+
+    Exempts only a minimal domain-conventional allowlist: `Pauli-$[XYZ]$`,
+    `$\\mathbb{Z}_2$`, `$\\mathbb{Z}_N$`, `$\\mathrm{U}(1)$`, and `$1\\mathrm{D}$`/`$2\\mathrm{D}$`/`$3\\mathrm{D}$`.
+    """
+    if not is_raw_latex:
+        return []
+    mres = mask_text(text.replace("\r\n", "\n"), mask_numbers=False, preserve_comments=False)
+    disallowed: list[str] = []
+    for tok, raw_math in mres.mapping.items():
+        if not tok.startswith(("<MATH_", "<DMATH_")):
+            continue
+        inner = re.sub(r"\s+", " ", _strip_math_delimiters(raw_math).strip())
+        # Check Pauli-$X$/$Y$/$Z$ context immediately preceding this placeholder
+        pos = mres.masked.find(tok)
+        before = mres.masked[max(0, pos - 12) : pos] if pos >= 0 else ""
+        if re.search(r"\bPauli[-\s~]*$", before, re.IGNORECASE) and re.fullmatch(
+            r"(?:[XYZ]|\\sigma_[xyz]|\\tau_[xyz])", inner
+        ):
+            continue
+        if _ABSTRACT_ALLOWED_SPAN_RE.fullmatch(re.sub(r"\s+", "", inner)):
+            continue
+        disallowed.append(raw_math)
+    return disallowed
+

@@ -1,0 +1,244 @@
+"""Tests for Layer V2 visual review, PyMuPDF text extraction, and PDF-vs-caption sync (`asr.pdf_render`)."""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+
+import pymupdf
+import pytest
+
+from asr.pdf_render import (
+    LATEX_GREEK_TO_UNICODE,
+    LAYER_V2_CHECKLIST,
+    UNICODE_TO_LATEX_GREEK,
+    VISUAL_REVIEW_PROTOCOL,
+    RenderResult,
+    check_pdf_caption_sync,
+    expand_symbol_aliases,
+    extract_pdf_text_info,
+    render_pdf_pages,
+)
+
+
+def _create_test_pdf(path: Path, page_texts: list[str]) -> Path:
+    """Create a real multi-page synthetic PDF with full Unicode support using PyMuPDF."""
+    import html
+
+    doc = pymupdf.open()
+    try:
+        for text in page_texts:
+            page = doc.new_page()
+            html_body = "<br>".join(html.escape(line) for line in text.splitlines())
+            page.insert_htmlbox(
+                pymupdf.Rect(50, 50, 550, 750),
+                f"<div style='font-size:11pt'>{html_body}</div>",
+            )
+        doc.save(str(path))
+    finally:
+        doc.close()
+    return path
+
+
+def test_render_result_layer_v2_defaults_and_serialization() -> None:
+    res = RenderResult(
+        pdf_path="paper.pdf",
+        out_dir="out",
+        backend="fitz",
+        dpi=150,
+    )
+    assert res.visual_review_protocol == VISUAL_REVIEW_PROTOCOL
+    assert "Layer V1" in res.visual_review_protocol
+    assert "Layer V2" in res.visual_review_protocol
+    assert "NEVER police color palettes" in res.visual_review_protocol
+
+    ids = [item["id"] for item in res.layer_v2_checklist]
+    assert ids == [
+        "VISUAL_HIERARCHY",
+        "SELF_EVIDENCE_AND_LEGEND_TAX",
+        "MINIMAL_DATA_FOCUS",
+        "CROSS_PANEL_ENCODING_CONSISTENCY",
+    ]
+    assert len(res.layer_v2_checklist) == len(LAYER_V2_CHECKLIST) == 4
+    assert all(isinstance(v, str) and v for item in res.layer_v2_checklist for v in item.values())
+    assert res.extracted_page_texts == {}
+
+    # Mutating one RenderResult checklist must not mutate module constant
+    res.layer_v2_checklist[0]["id"] = "MUTATED"
+    assert LAYER_V2_CHECKLIST[0]["id"] == "VISUAL_HIERARCHY"
+
+    payload = json.loads(json.dumps(res.to_dict()))
+    assert payload["extracted_page_texts"] == {}
+    assert len(payload["layer_v2_checklist"]) == 4
+
+
+def test_latex_greek_to_unicode_and_expand_symbol_aliases() -> None:
+    expected_pairs = {
+        r"\Lambda": "Λ",
+        r"\eta": "η",
+        r"\varphi": "φ",
+        r"\rho": "ρ",
+        r"\alpha": "α",
+        r"\omega": "ω",
+        r"\Delta": "Δ",
+        r"\Omega": "Ω",
+    }
+    for macro, glyph in expected_pairs.items():
+        assert LATEX_GREEK_TO_UNICODE[macro] == glyph
+    assert UNICODE_TO_LATEX_GREEK["Λ"] == r"\Lambda"
+    assert UNICODE_TO_LATEX_GREEK["η"] == r"\eta"
+
+    assert {r"\Lambda", "Λ"} <= expand_symbol_aliases(r"\Lambda")
+    assert {r"\Lambda", "Λ"} <= expand_symbol_aliases("Λ")
+    assert {r"\varphi", r"\phi", "φ"} <= expand_symbol_aliases(r"\varphi")
+    assert {r"\eta", "η"} <= expand_symbol_aliases(r"$\eta$")
+    assert {r"\rho_*", "ρ_*", "ρ*"} <= expand_symbol_aliases(r"\rho_*")
+
+
+def test_dummy_corrupt_and_missing_pdf_never_crash(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    missing_pdf = tmp_path / "does_not_exist.pdf"
+    info_missing = extract_pdf_text_info(missing_pdf)
+    assert info_missing["available"] is False
+    assert info_missing["error"]
+    assert info_missing["page_texts"] == {}
+    assert info_missing["tokens"] == []
+
+    sync_missing = check_pdf_caption_sync(missing_pdf, "Step 0 plot.")
+    assert sync_missing["pdf_readable"] is False
+    assert sync_missing["synced"] is True
+    assert sync_missing["issues"] == []
+
+    # Stub / corrupt PDF bytes (`%PDF-1.4` like existing unit tests)
+    stub_pdf = tmp_path / "stub.pdf"
+    stub_pdf.write_bytes(b"%PDF-1.4\n%%EOF\n")
+    info_stub = extract_pdf_text_info(stub_pdf)
+    assert info_stub["available"] is False
+    assert info_stub["page_texts"] == {}
+
+    sync_stub = check_pdf_caption_sync(stub_pdf, "Caption with Step 0.")
+    assert sync_stub["pdf_readable"] is False
+    assert sync_stub["missing_steps"] == []
+
+    # render_pdf_pages with extract_text=True on stub PDF must succeed cleanly
+    import subprocess
+
+    monkeypatch.setattr("asr.pdf_render.detect_pdf_renderer", lambda: ("pdftoppm", "/usr/bin/pdftoppm"))
+
+    def _fake_run(cmd, **_kwargs):
+        prefix = Path(cmd[-1])
+        Path(f"{prefix}-1.png").write_bytes(b"\x89PNG\r\n\x1a\n")
+        return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+    monkeypatch.setattr("asr.pdf_render.subprocess.run", _fake_run)
+    res = render_pdf_pages(stub_pdf, tmp_path / "out_stub", pages="1", extract_text=True)
+    assert res.pages_rendered == [1]
+    assert res.extracted_page_texts == {}
+
+
+def test_real_pymupdf_pdf_render_and_text_extraction(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    pdf_path = _create_test_pdf(
+        tmp_path / "fig_sample.pdf",
+        [
+            "Step 1\nRewrite in w\n\u039b(w)\n\u22123 \u22122 \u22121\nL = 14\nOLD\neOLD\n",
+            "Step 2\nL = 21\neSPT\n",
+        ],
+    )
+
+    info = extract_pdf_text_info(pdf_path)
+    assert info["available"] is True
+    assert info["page_count"] == 2
+    assert "-3 -2 -1" in info["page_texts"][1]
+    assert "\u039b(w)" in info["page_texts"][1]
+    assert "\u2212" not in info["full_text"]
+    assert set(info["tokens"]) >= {"OLD", "eOLD", "eSPT"}
+    assert info["step_numbers"] == [1, 2]
+    assert info["size_tags"] == ["L=14", "L=21"]
+
+    # Force fitz/pymupdf render backend to verify actual rendering + text extraction
+    monkeypatch.setattr("asr.pdf_render.detect_pdf_renderer", lambda: ("fitz", "pymupdf"))
+    res = render_pdf_pages(pdf_path, tmp_path / "pages_on", pages="1-2", dpi=150, extract_text=True)
+    assert res.backend == "fitz"
+    assert res.pages_rendered == [1, 2]
+    assert all(Path(p).is_file() for p in res.image_paths)
+    assert set(res.extracted_page_texts.keys()) == {1, 2}
+    assert "OLD" in res.extracted_page_texts[1]
+    assert "eSPT" in res.extracted_page_texts[2]
+    assert len(res.layer_v2_checklist) == 4
+
+    # extract_text=False skips text extraction
+    res_no_txt = render_pdf_pages(pdf_path, tmp_path / "pages_off", pages="1", dpi=120, extract_text=False)
+    assert res_no_txt.extracted_page_texts == {}
+
+
+def test_check_pdf_caption_sync_catches_stale_terms_steps_sizes_and_legend_tax(tmp_path: Path) -> None:
+    pdf_path = _create_test_pdf(
+        tmp_path / "fig_complex.pdf",
+        [
+            (
+                "Cluster Geometry (Steps 1\u20133)\n"
+                "OLD\neOLD\neSPT\nMPS\nSPT\nCUSTOM\n"
+                "GHz meV PDF URL FIG MAX MIN ALL YES NO AND FOR NOT\n"
+                "L = 14\nL = 21\nlegacy_label\n\u03c1_*\n"
+            )
+        ],
+    )
+
+    caption = (
+        r"Decision flowchart. Step~0 reduces clusters while Steps~1--3 test symmetry. "
+        r"Comparing $(e_{\mathrm{SPT}})$ at $L = 21$ with ringed bead, open symbols, and solid arcs."
+    )
+    body = (
+        r"In the main text we verify MPS and SPT phases with $e_{\mathrm{SPT}}$, "
+        r"avoiding dashed even-$d$, hollow markers, and dashed arcs."
+    )
+
+    sync = check_pdf_caption_sync(
+        pdf_path,
+        caption,
+        body_text=body,
+        known_acronyms={"CUSTOM"},
+        deprecated_terms={"legacy_label", r"\rho_*"},
+    )
+    assert sync["pdf_readable"] is True
+    assert sync["synced"] is False
+    assert set(sync["stale_pdf_terms"]) == {"OLD", "eOLD", "legacy_label", r"\rho_*"}
+    assert sync["missing_steps"] == [0]
+    assert sync["omitted_size_tags"] == ["L=14"]
+    assert set(sync["legend_tax_terms"]) == {
+        "ringed bead",
+        "dashed even-d",
+        "open symbols",
+        "hollow",
+        "solid arcs",
+        "dashed arcs",
+    }
+    assert any("OLD" in issue for issue in sync["issues"])
+    assert any("eOLD" in issue for issue in sync["issues"])
+    assert any("Step 0" in issue for issue in sync["issues"])
+    assert any("L=14" in issue for issue in sync["issues"])
+
+
+def test_check_pdf_caption_sync_clean_case_passes(tmp_path: Path) -> None:
+    pdf_path = _create_test_pdf(
+        tmp_path / "fig_clean.pdf",
+        ["Step 1\nPM\nSPT\nGHz\nL = 14\nL = 21\nN = 7\n"],
+    )
+    caption = r"Step~1 phase diagram showing $\mathrm{PM}$ and SPT phases at $L = 14$ and $L = 21$ ($N = 7$)."
+    sync = check_pdf_caption_sync(pdf_path, caption)
+    assert sync["pdf_readable"] is True
+    assert sync["synced"] is True
+    assert sync["issues"] == []
+    assert sync["stale_pdf_terms"] == []
+    assert sync["missing_steps"] == []
+    assert sync["omitted_size_tags"] == []
+    assert sync["legend_tax_terms"] == []
+
+    # Also test shorthand size list `$L = 14, 21$` in caption
+    caption_list = r"Step~1 phase diagram showing $\mathrm{PM}$ and SPT phases for $L = 14, 21$."
+    sync_list = check_pdf_caption_sync(pdf_path, caption_list)
+    assert sync_list["synced"] is True
+    assert sync_list["omitted_size_tags"] == []
