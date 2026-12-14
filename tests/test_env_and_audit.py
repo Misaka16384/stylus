@@ -16,12 +16,15 @@ from asr.audit import (
     HIGH_RISK_ALERT_CODES,
     AuditReport,
     SkeletonCheckReport,
+    assess_skeleton_density,
     audit_draft,
     check_skeleton_drift,
+    compute_audit_density_comparison,
     evaluate_candidate_drift,
     extract_mandatory_premises,
 )
 from asr.config import ValidationConfig
+from asr.density_remediation import build_density_remediation
 from asr.env import EnvReport, _detect_hardware_backend_hint, detect_environment
 from asr.masker import mask_text
 from asr.validator import is_negated_in_clause, validate_candidate
@@ -1663,6 +1666,454 @@ def test_check_skeleton_drift_extracts_weights_warns_unpruned_and_populates_phas
     assert not any(w.startswith("unpruned_cut_candidates:") for w in rep_pruned.warnings)
     assert "[CAVEATS]" not in pruned_skel
     assert "[weight:" not in pruned_skel
+
+
+# ---------------------------------------------------------------------------
+# Wave 2B: Actionable Density Remediation, Skeleton Gate, Audit Density & P0-4
+# ---------------------------------------------------------------------------
+
+
+def test_density_remediation_h3_splits_causal_guards_and_actionable_items() -> None:
+    # 1. Natural topic-shift + anaphoric glue: S0 introduces setup, S1 begins with
+    #    anaphoric "This construction unifies..." (must NOT split after S0), S2 begins
+    #    with "Physically, ..." shifting to new symbols (MUST split cleanly after S1).
+    topic_shift_para = (
+        "We construct a lattice Hamiltonian $H = \\sum_j (J X_j X_{j+1} + h Z_j)$ on a "
+        "periodic chain of $L$ sites hosting a symmetry-protected phase. "
+        "This construction unifies the projective boundary action $U_\\alpha$ with the "
+        "bulk flux sector $\\Phi_0$ across all even system sizes. "
+        "Physically, coupling the edge spins to an external bath $\\Gamma_b$ (with spectral "
+        "cutoff $\\omega_c$ well below the bulk gap $\\Delta_b$ in the weak-coupling regime) "
+        "shifts the correlation length $\\xi_b$ (see SM Sec. II) while introducing an "
+        "auxiliary diagnostic $\\mathcal{K}_a$. "
+        "This behavior is distinct from the isolated clean chain without dissipation."
+    )
+    rem = build_density_remediation(topic_shift_para, profile="prl_main", role="intro")
+    assert rem["suggested_split_after_sentence"] == 1
+    assert rem["split_confidence"] == "high"
+    assert "discourse_topic_shift" in rem["split_rationale"]
+    assert rem["culprit_sentence_index"] == 2
+    assert rem["culprit_load"]["words"] > 0
+    assert rem["culprit_load"]["symbols"] >= 2
+    assert rem["culprit_load"]["parens"] == 1
+    assert rem["culprit_load"]["load_score"] > 0.0
+    # Non-ref paren caught with split_or_move_to_sm (>=8 words); `(see SM Sec. II)` excluded
+    assert len(rem["unpack_parentheticals"]) == 1
+    assert rem["unpack_parentheticals"][0]["s"] == 2
+    assert rem["unpack_parentheticals"][0]["action"] == "split_or_move_to_sm"
+    assert "SM Sec." not in rem["unpack_parentheticals"][0]["snippet"]
+    # Single-use decorated symbol flagged standalone, and defensive hedge flagged
+    assert "\\mathcal{K}_a" in rem.get("offload_symbols", [])
+    assert any(c["rule_id"] == "UNANCHORED_DEFENSIVE_HEDGE" for c in rem.get("cut_candidates", []))
+    assert "split_paragraph_after_S1" in rem.get("recommended_actions", [])
+
+    # Explicit paper_once_used_symbols narrows offload list deterministically
+    rem_once = build_density_remediation(
+        topic_shift_para,
+        profile="prl_main",
+        paper_once_used_symbols={"\\mathcal{K}_a"},
+    )
+    assert rem_once.get("offload_symbols") == ["\\mathcal{K}_a"]
+
+    # 2. Tight causal derivation chain -> H3 MUST abstain rather than severing logic
+    causal_chain = (
+        "We apply a unitary transformation $U$ to the spin-chain Hamiltonian $H_0$ so that "
+        "the bulk interactions decouple cleanly into independent local clusters on the ring. "
+        "Therefore, every local charge operator $Q_j$ commutes identically with the transformed "
+        "Hamiltonian $H'$ across all boundary sectors without introducing extra mixing terms. "
+        "Hence, the ground-state manifold splits into exact degenerate multiplets labeled by "
+        "the conserved parity eigenvalues $p_k \\in \\{\\pm 1\\}$ throughout the gapped regime. "
+        "Consequently, the finite-size energy splitting decays exponentially with the chain "
+        "length $L$ once the bulk correlation length $\\xi$ remains strictly finite."
+    )
+    rem_causal = build_density_remediation(causal_chain, profile="prl_main")
+    assert rem_causal["suggested_split_after_sentence"] is None
+    assert rem_causal["split_confidence"] == "none"
+    assert rem_causal["split_rationale"] == "causal_chain_intact_prefer_sentence_prune"
+
+    # 3. Single long sentence (>40w prose) -> abstains and advises internal sentence split
+    single_long = (
+        "We demonstrate that the modulated one-dimensional lattice Hamiltonian $H$ with "
+        "nearest-neighbor couplings $J_1$ and next-nearest-neighbor couplings $J_2$ exhibits "
+        "an anomalous symmetry-protected boundary multiplet whenever the periodic system size "
+        "satisfies the exact parity divisibility condition across all translation-invariant "
+        "sectors while preserving the finite bulk spectral gap throughout the thermodynamic limit."
+    )
+    rem_single = build_density_remediation(single_long, profile="prl_main")
+    assert rem_single["suggested_split_after_sentence"] is None
+    assert rem_single["split_rationale"] == "single_sentence_split_internally"
+    assert any(a.startswith("split_long_sentence_S0(") for a in rem_single.get("recommended_actions", []))
+
+    # 4. Short 2-sentence paragraph -> abstains cleanly
+    short_two = "We consider a gapped spin chain $H$. Its ground state is unique under periodic boundaries."
+    rem_short = build_density_remediation(short_two, profile="prl_main")
+    assert rem_short["suggested_split_after_sentence"] is None
+    assert rem_short["split_rationale"] == "too_short_for_paragraph_split"
+
+    # 5. Equation trailer ("where ...") & short lead-in -> never creates <20-word orphan
+    leadin_trailer = (
+        "Three extensions follow directly. "
+        "First, consider the projected Hamiltonian $H_{\\mathrm{eff}} = P H P$ on a ring of $L$ sites "
+        "with local couplings $J_1$ and $J_2$. "
+        "where $P = \\prod_j P_j$ projects onto the low-energy subspace at every site. "
+        "Physically, adding a weak transverse field $g$ lifts the residual degeneracy and opens "
+        "a measurable spectral gap $\\Delta_g$ in the finite-size excitation spectrum."
+    )
+    rem_orphan = build_density_remediation(leadin_trailer, profile="prl_main")
+    assert rem_orphan["suggested_split_after_sentence"] != 0
+    assert rem_orphan["suggested_split_after_sentence"] != 1
+
+    # 6. Pre-masked `mask_res` with comments strips `<COMMENT_k>` and pure-English Track 3
+    #    bottleneck is pinpointed via `prose_load`
+    prose_dense = (
+        "We examine transport across clean quantum wires. % internal note ignored\n"
+        "Although disorder suppresses ballistic conduction, whereas weak interactions enhance "
+        "backscattering because momentum relaxation accelerates whenever umklapp scattering "
+        "activates, the interplay of boundary contact resistance and thermalization complicates "
+        "the extraction of intrinsic conductivities. "
+        "Standard numerical benchmarks confirm these trends."
+    )
+    mres_cmt = mask_text(prose_dense, mask_numbers=True, preserve_comments=True)
+    rem_prose = build_density_remediation(
+        prose_dense,
+        mask_res=mres_cmt,
+        profile="prl_main",
+        density_info={"trigger_reasons": ["prose_cognitive_load"]},
+    )
+    assert rem_prose["culprit_sentence_index"] == 1
+    assert rem_prose["culprit_load"]["prose_load"] > 0.0
+    assert "simplify_dense_prose_clauses" in rem_prose.get("recommended_actions", [])
+    assert "internal note" not in rem_prose["culprit_sentence_snippet"]
+
+    # 7. Blocker 1 regression: context-merged `rules.known_symbols` + `seen_symbols` / `exempt_symbols`
+    #    must keep active symbols visible in `culprit_load["symbols"]` instead of erasing them
+    from asr.rules import PaperContext, ProjectRules
+
+    crowded_ctx_para = (
+        "Using the previously established notation, we relate the Hamiltonian $H$ with couplings "
+        "$J$ and $\\alpha$ and field $\\beta$ on a ring of $L$ sites to the bulk gap $\\Delta$, "
+        "correlation length $\\xi$, flux $\\Phi$, and curvature $\\Omega$ across the low-energy sector."
+    )
+    all_nine = {"H", "J", "\\alpha", "\\beta", "L", "\\Delta", "\\xi", "\\Phi", "\\Omega"}
+    merged_rules = ProjectRules(known_symbols=sorted(all_nine))
+    rem_explicit = build_density_remediation(
+        crowded_ctx_para,
+        rules=merged_rules,
+        seen_symbols=all_nine,
+        exempt_symbols=set(),
+        profile="prl_main",
+    )
+    assert rem_explicit["culprit_load"]["symbols"] == 9
+    rem_deducted = build_density_remediation(
+        crowded_ctx_para,
+        rules=merged_rules,
+        seen_symbols=all_nine,
+        profile="prl_main",
+    )
+    assert rem_deducted["culprit_load"]["symbols"] == 9
+
+    # `audit_draft(..., context=...)` also separates `defined_symbols` (prior) from `known_symbols` (exempt)
+    ctx_audit = PaperContext(defined_symbols=sorted(all_nine))
+    rep_ctx_aud = audit_draft(crowded_ctx_para, crowded_ctx_para, context=ctx_audit, profile="prl_main")
+    assert rep_ctx_aud.mentor_lint["metrics"]["novel_symbols_count"] == 0
+    assert rep_ctx_aud.mentor_lint["metrics"]["active_symbols_count"] == 9
+    assert rep_ctx_aud.mentor_lint["metrics"]["active_symbol_crowding_triggered"] is True
+    assert rep_ctx_aud.mentor_lint["remediation"]["culprit_load"]["symbols"] == 9
+
+
+def test_check_skeleton_drift_density_gate_routing_abstract_and_strict_density() -> None:
+    # 1. Clean PRL skeleton -> keep, not overloaded
+    clean_orig = (
+        "We study a one-dimensional spin model $H_0$ on a periodic ring of $L$ sites. "
+        "Its bulk excitation gap $\\Delta$ remains finite throughout the gapped phase."
+    )
+    clean_skel = (
+        "[ROLE] setup\n"
+        "[POINTS]\n"
+        "- [rigor: definition] Study one-dimensional spin model $H_0$ on periodic ring of $L$ sites.\n"
+        "- [rigor: derivation] Bulk excitation gap $\\Delta$ remains finite in gapped phase.\n"
+    )
+    rep_clean = check_skeleton_drift(clean_orig, clean_skel, profile="prl_main")
+    assert rep_clean.passed is True
+    assert rep_clean.density_assessment["overloaded"] is False
+    assert rep_clean.density_assessment["recommended_action"] == "keep"
+    assert not any(w.startswith("skeleton_overload:") for w in rep_clean.warnings)
+
+    # 2. Overloaded skeleton rescued by pruning `[weight: cut_candidate]` -> advisory prune,
+    #    passes EVEN under `strict_density=True` because overload vanishes after pruning
+    prunable_orig = (
+        "We define a one-dimensional lattice Hamiltonian $H$ with nearest-neighbor couplings "
+        "$J_1$ and $J_2$ together with a transverse field $h$ and weak perturbation $g$. "
+        "The resulting model preserves the global symmetry $U_1$ and hosts a finite bulk "
+        "excitation gap $\\Delta$ that remains robust across finite periodic chains. "
+        "As an optional aside for completeness, an auxiliary parameter $\\kappa_1$ and a "
+        "secondary field $\\lambda_2$ appear only in supplementary checks and do not enter "
+        "the main phase diagram."
+    )
+    prunable_skel = (
+        "[ROLE] setup\n"
+        "[POINTS]\n"
+        "- [weight: core] Define lattice Hamiltonian $H$ with coupling $J_1$ and $J_2$.\n"
+        "- [weight: core] Include transverse field $h$ and perturbation $g$.\n"
+        "- [weight: core] Model preserves symmetry $U_1$ with finite bulk gap $\\Delta$.\n"
+        "- [weight: context] Bulk gap remains robust in finite chains.\n"
+        "[CAVEATS]\n"
+        "- [weight: cut_candidate] Optional aside on auxiliary parameter $\\kappa_1$.\n"
+        "- [weight: cut_candidate] Optional aside on secondary field $\\lambda_2$.\n"
+        "- [weight: cut_candidate] Additional background note for completeness.\n"
+    )
+    rep_prune = check_skeleton_drift(prunable_orig, prunable_skel, profile="prl_main", strict_density=True)
+    assert rep_prune.density_assessment["overloaded"] is True
+    assert rep_prune.density_assessment["overload_reasons_after_prune"] == []
+    assert rep_prune.density_assessment["recommended_action"] == "prune_cut_candidates"
+    assert "skeleton_overload:prune_cut_candidates" in rep_prune.warnings
+    assert rep_prune.passed is True
+
+    # 3. Truly overloaded PRL skeleton (6 points + 2 symbol-routed conditions + 1 global caveat)
+    heavy_orig = (
+        "We construct a modulated spin chain $H_N$ with period $N$ on $L$ sites with $N \\mid L$. "
+        "Its symmetry generator $G_N$ satisfies a projective algebra with phase factor $\\omega_N$. "
+        "The invariant $\\mathcal{I}_N$ distinguishes the symmetry-protected sectors cleanly. "
+        "Physically, we benchmark the entanglement spectrum $S_E$ using tensor-network states "
+        "with bond dimension $\\chi \\ge 128$. "
+        "The correlation length $\\xi_\\chi$ converges rapidly as truncation error $\\epsilon_T$ vanishes. "
+        "Boundary fidelity $F_b$ matches the analytical prediction within numerical precision. "
+        "All results assume zero temperature and short-range interactions."
+    )
+    heavy_skel = (
+        "[ROLE] result\n"
+        "[POINTS]\n"
+        "- [weight: core] Construct modulated spin chain $H_N$ with period $N$ on $L$ sites.\n"
+        "- [weight: core] Symmetry generator $G_N$ obeys projective algebra with phase $\\omega_N$.\n"
+        "- [weight: core] Invariant $\\mathcal{I}_N$ distinguishes symmetry-protected sectors.\n"
+        "- [weight: core] Physically, benchmark entanglement spectrum $S_E$ with tensor-network states.\n"
+        "- [weight: core] Correlation length $\\xi_\\chi$ converges as truncation error $\\epsilon_T$ vanishes.\n"
+        "- [weight: core] Boundary fidelity $F_b$ matches analytical prediction within numerical precision.\n"
+        "[CONDITIONS]\n"
+        "- System length satisfies $N \\mid L$.\n"
+        "- Tensor-network bond dimension satisfies $\\chi \\ge 128$.\n"
+        "[CAVEATS]\n"
+        "- All results assume zero temperature and short-range interactions.\n"
+    )
+    rep_advisory = check_skeleton_drift(heavy_orig, heavy_skel, profile="prl_main", strict_density=False)
+    assert rep_advisory.passed is True
+    assert "skeleton_overload:split_paragraph" in rep_advisory.warnings
+    da = rep_advisory.density_assessment
+    assert da["overloaded"] is True
+    assert da["split_allowed"] is True
+    assert da["recommended_action"] == "split_paragraph"
+    split = da["suggested_split"]
+    assert split is not None
+    assert len(split["paragraph_1_bullets"]) >= 2
+    assert len(split["paragraph_2_bullets"]) >= 2
+    # Symbol affinity routes `$N \mid L$` to P1 and `$\chi \ge 128$` to P2; global caveat to shared
+    p1_snippets = " ".join(b["snippet"] for b in split["paragraph_1_bullets"])
+    p2_snippets = " ".join(b["snippet"] for b in split["paragraph_2_bullets"])
+    shared_snippets = " ".join(b["snippet"] for b in split["shared_conditions_or_caveats"])
+    assert "N \\mid L" in p1_snippets
+    assert "\\chi \\ge 128" in p2_snippets
+    assert "zero temperature" in shared_snippets
+
+    # Strict density mode escalates unprunable overload into a hard error
+    rep_strict = check_skeleton_drift(heavy_orig, heavy_skel, profile="prl_main", strict_density=True)
+    assert rep_strict.passed is False
+    assert any(e.startswith("skeleton_overload:") for e in rep_strict.hard_errors)
+
+    # 4. Overloaded `[ROLE] abstract` NEVER recommends splitting paragraph
+    abs_skel = heavy_skel.replace("[ROLE] result", "[ROLE] abstract")
+    da_abs = assess_skeleton_density(abs_skel, profile="prl_main")
+    assert da_abs["overloaded"] is True
+    assert da_abs["split_allowed"] is False
+    assert da_abs["recommended_action"] == "prune_cut_candidates"
+    assert da_abs["suggested_split"] is None
+
+    # 5. `sm_appendix` tolerates a 7-bullet skeleton that `prl_main` flags
+    seven_bullet_skel = (
+        "[ROLE] derivation\n"
+        "[POINTS]\n"
+        "- Start from lattice model $H$ on ring.\n"
+        "- Rewrite terms in momentum basis.\n"
+        "- Group commuting local blocks.\n"
+        "- Apply canonical unitary rotation.\n"
+        "- Isolate boundary zero-mode subspace.\n"
+        "- Verify spectral gap remains open.\n"
+        "- Collect finite-size scaling bounds.\n"
+    )
+    da_prl = assess_skeleton_density(seven_bullet_skel, profile="prl_main")
+    da_sm = assess_skeleton_density(seven_bullet_skel, profile="sm_appendix")
+    assert da_prl["overloaded"] is True
+    assert da_sm["overloaded"] is False
+    assert da_sm["recommended_action"] == "keep"
+
+    # 6. Pre-masked Case B resolves `entity_mapping` from original LaTeX
+    orig_m = mask_text(clean_orig, mask_numbers=True, preserve_comments=False)
+    masked_skel = (
+        "[ROLE] setup\n"
+        "[POINTS]\n"
+        f"- Study one-dimensional spin model <MATH_1> on periodic ring of <MATH_2> sites.\n"
+        f"- Bulk excitation gap <MATH_3> remains finite in gapped phase.\n"
+    )
+    assert orig_m.total_placeholders >= 3
+    rep_case_b = check_skeleton_drift(clean_orig, masked_skel, profile="prl_main")
+    assert rep_case_b.passed is True
+    assert rep_case_b.density_assessment["metrics"]["distinct_active_symbols"] >= 2
+
+    # 7. JSON round-trip preserves `density_assessment`
+    payload = json.loads(json.dumps(rep_advisory.to_dict()))
+    assert payload["density_assessment"]["recommended_action"] == "split_paragraph"
+    assert payload["density_assessment"]["suggested_split"] == split
+
+
+def test_audit_draft_density_comparison_regression_and_prl_tightening_zero_fp() -> None:
+    # 1. Merged mega-sentence (>40w, +8w jump) -> medium DENSITY_REGRESSION,
+    #    NOT in HIGH_RISK_ALERT_CODES, fidelity_passed=True, strict_alerts=True still passes!
+    orig_split = (
+        "We analyze a one-dimensional spin chain $H_0$ under periodic boundary conditions. "
+        "The nearest-neighbor coupling $J$ opens a bulk excitation gap $\\Delta$ across the phase. "
+        "Numerical diagonalization confirms that the finite-size splitting decays exponentially "
+        "with the chain length $L$ throughout the gapped regime."
+    )
+    cand_merged = (
+        "We analyze a one-dimensional spin chain $H_0$ under periodic boundary conditions in which "
+        "the nearest-neighbor coupling $J$ opens a bulk excitation gap $\\Delta$ across the phase "
+        "while numerical diagonalization confirms that the finite-size splitting decays exponentially "
+        "with the chain length $L$ throughout the gapped regime."
+    )
+    rep_reg = audit_draft(orig_split, cand_merged, strict_alerts=True, profile="prl_main")
+    assert "DENSITY_REGRESSION" not in HIGH_RISK_ALERT_CODES
+    assert rep_reg.density_comparison["verdict"] == "regressed"
+    assert rep_reg.density_comparison["delta"]["max_sentence_words"] >= 8
+    dens_alerts = [a for a in rep_reg.drift_alerts if a.code == "DENSITY_REGRESSION"]
+    assert len(dens_alerts) == 1
+    assert dens_alerts[0].severity == "medium"
+    assert rep_reg.hard_passed is True
+    assert rep_reg.fidelity_passed is True
+    assert rep_reg.high_alert_count == 0
+
+    # 2. Splitting an overly long sentence -> verdict="improved", zero DENSITY_REGRESSION
+    rep_imp = audit_draft(cand_merged, orig_split, profile="prl_main")
+    assert rep_imp.density_comparison["verdict"] == "improved"
+    assert not any(a.code == "DENSITY_REGRESSION" for a in rep_imp.drift_alerts)
+
+    # 3. Cramming 2 short prose parentheticals into one sentence -> DENSITY_REGRESSION
+    orig_clean = (
+        "The lattice Hamiltonian $H$ exhibits a gapped ground state on even rings "
+        "and preserves translation symmetry across all lattice sites."
+    )
+    cand_parens = (
+        "The lattice Hamiltonian $H$ (on even rings) exhibits a gapped ground state "
+        "and preserves translation symmetry (across all sites)."
+    )
+    comp_p, alert_p = compute_audit_density_comparison(orig_clean, cand_parens, profile="prl_main")
+    assert comp_p["verdict"] == "regressed"
+    assert alert_p is not None and alert_p.code == "DENSITY_REGRESSION"
+
+    # 4. PRL prose tightening conserving the exact same 4 math symbols -> ZERO false positive!
+    orig_wordy = (
+        "In this section we examine in detail the low-energy properties of the lattice "
+        "Hamiltonian $H$ with exchange coupling $J$ on a periodic ring. "
+        "Careful finite-size scaling of the numerical spectrum clearly demonstrates that "
+        "the bulk spectral gap $\\Delta$ remains strictly positive across the entire parameter "
+        "window under consideration. "
+        "Moreover, direct evaluation of the two-point spin correlation function shows that "
+        "the bulk correlation length $\\xi$ stays uniformly bounded as the system size grows "
+        "toward the thermodynamic limit in every sector."
+    )
+    cand_tight = (
+        "We analyze the low-energy spectrum of the lattice Hamiltonian $H$ with coupling $J$. "
+        "Finite-size scaling shows that the bulk gap $\\Delta$ stays strictly positive across "
+        "the parameter window, while the correlation length $\\xi$ remains bounded in the "
+        "thermodynamic limit."
+    )
+    rep_tight = audit_draft(orig_wordy, cand_tight, profile="prl_main")
+    assert rep_tight.density_comparison["delta"]["concept_load"] == 0
+    assert rep_tight.density_comparison["verdict"] != "regressed"
+    assert not any(a.code == "DENSITY_REGRESSION" for a in rep_tight.drift_alerts)
+
+    # 5. Pure-English Track 3 clause cramming -> DENSITY_REGRESSION via prose_cognitive_load
+    orig_plain = (
+        "Disorder suppresses ballistic transport in clean wires. "
+        "Weak interactions enhance backscattering when umklapp processes activate. "
+        "Contact resistance also affects the measured conductance."
+    )
+    cand_crammed = (
+        "Although disorder suppresses ballistic transport, whereas weak interactions enhance "
+        "backscattering because momentum relaxation accelerates whenever umklapp scattering "
+        "activates, the interplay of boundary contact resistance and thermalization complicates "
+        "the extraction of intrinsic conductivities; moreover, finite-temperature dephasing "
+        "obscures the scaling behavior."
+    )
+    comp_t3, alert_t3 = compute_audit_density_comparison(orig_plain, cand_crammed, profile="prl_main")
+    assert comp_t3["delta"]["prose_cognitive_load"] >= 2.0
+    assert comp_t3["verdict"] == "regressed"
+    assert alert_t3 is not None and alert_t3.code == "DENSITY_REGRESSION"
+
+    # 6. Empty candidate -> empty density_comparison
+    rep_empty = audit_draft(orig_clean, "")
+    assert rep_empty.density_comparison == {}
+
+    # 7. JSON serialization preserves `density_comparison`
+    payload = json.loads(json.dumps(rep_reg.to_dict()))
+    assert payload["density_comparison"]["verdict"] == "regressed"
+    assert "prose_cognitive_load" in payload["density_comparison"]["candidate"]
+
+
+def test_p04_quantifier_each_and_dynamic_closed_non_prefix_zero_fp() -> None:
+    # 1. `every` <-> `each` and `for all` <-> `for each` -> ZERO QUANTIFIER_SHIFT
+    rep_every_each = audit_draft(
+        "Every local term in $H$ preserves the symmetry.",
+        "Each local term in $H$ preserves the symmetry.",
+        strict_alerts=True,
+    )
+    assert not any(a.code == "QUANTIFIER_SHIFT" for a in rep_every_each.drift_alerts)
+    assert rep_every_each.hard_passed is True
+    assert rep_every_each.fidelity_passed is True
+
+    rep_all_each = audit_draft(
+        "For all sites $j$, the coupling $J_j$ is real.",
+        "For each site $j$, the coupling $J_j$ is real.",
+        strict_alerts=True,
+    )
+    assert not any(a.code == "QUANTIFIER_SHIFT" for a in rep_all_each.drift_alerts)
+    assert rep_all_each.fidelity_passed is True
+
+    # 2. Reciprocal `"each other"` is NOT a universal quantifier
+    rep_recip = audit_draft(
+        "The boundary modes interact with each other.",
+        "The boundary modes mutually interact.",
+        strict_alerts=True,
+    )
+    assert not any(a.code == "QUANTIFIER_SHIFT" for a in rep_recip.drift_alerts)
+
+    # 3. Dynamic closed-up `non<stem>` <-> `non-<stem>` -> ZERO NEGATION_SHIFT (both directions)
+    rep_non_a = audit_draft(
+        "The circuit prepares a non-stabilizer resource state with non-Clifford gates.",
+        "The circuit prepares a nonstabilizer resource state with nonClifford gates.",
+        strict_alerts=True,
+    )
+    assert not any(a.code == "NEGATION_SHIFT" for a in rep_non_a.drift_alerts)
+    assert rep_non_a.fidelity_passed is True
+
+    rep_non_b = audit_draft(
+        "The circuit prepares a nonstabilizer resource state with nonClifford gates.",
+        "The circuit prepares a non-stabilizer resource state with non-Clifford gates.",
+        strict_alerts=True,
+    )
+    assert not any(a.code == "NEGATION_SHIFT" for a in rep_non_b.drift_alerts)
+    assert rep_non_b.fidelity_passed is True
+
+    # 4. Genuine polarity flip (`non-stabilizer` -> `stabilizer`) STILL triggers HIGH NEGATION_SHIFT
+    rep_flip = audit_draft(
+        "The circuit prepares a non-stabilizer resource state.",
+        "The circuit prepares a stabilizer resource state.",
+        strict_alerts=True,
+    )
+    neg_alerts = [a for a in rep_flip.drift_alerts if a.code == "NEGATION_SHIFT"]
+    assert len(neg_alerts) == 1
+    assert neg_alerts[0].severity == "high"
+    assert rep_flip.hard_passed is False
+    assert rep_flip.fidelity_passed is False
+
 
 
 

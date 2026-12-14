@@ -1207,12 +1207,16 @@ def compute_style_score(
 
     Formula:
         ``report.prose_penalty + 0.35 * adj_4gram_repeats + 0.60 * ai_ism_count
-          + 1.50 * long_paren_count + 0.35 * prev_boundary_collisions``
+          + 1.50 * long_paren_count + multi_paren_penalty + 0.35 * prev_boundary_collisions``
 
     where ``ai_ism_count`` counts ``residual_ai_isms`` warnings in ``report.warnings``,
     ``long_paren_count`` counts ``R7_long_parenthetical`` / ``R7_parenthetical_clutter``
     from ``asr.mentor_lint.lint_physics_prose(unmasked_text)`` excluding ``<REF_k>``
-    equation references, and ``prev_boundary_collisions`` is 0 unless ``prev_end`` is given.
+    equation references, ``multi_paren_penalty`` reuses ``lint_report.metrics`` (zero extra
+    lint calls) to penalize ``>= 2`` short non-ref/non-subpanel/non-acronym prose
+    parentheticals crammed into one sentence (or ``>= 3`` across a paragraph when not
+    already captured by ``R7``), and ``prev_boundary_collisions`` is 0 unless ``prev_end``
+    is given.
 
     Returns ``(style_penalty_rounded_3, adj_4gram_repeats, long_paren_count)``.
     """
@@ -1228,11 +1232,23 @@ def compute_style_score(
         if issue.rule_id in ("R7_long_parenthetical", "R7_parenthetical_clutter")
     )
 
+    max_sent_parens = int(lint_report.metrics.get("max_sentence_parens", 0) or 0)
+    prose_paren_count = int(lint_report.metrics.get("prose_paren_count", 0) or 0)
+    multi_paren_penalty = 0.0
+    if max_sent_parens >= 2:
+        if long_paren_count == 0:
+            multi_paren_penalty += 1.60 + 0.80 * (max_sent_parens - 2)
+        else:
+            multi_paren_penalty += 0.80 * (max_sent_parens - 1)
+    if prose_paren_count >= 3 and long_paren_count == 0:
+        multi_paren_penalty += 0.50 * (prose_paren_count - 2)
+
     style_penalty = round(
         report.prose_penalty
         + 0.35 * adj_4gram_repeats
         + 0.60 * ai_ism_count
         + 1.50 * long_paren_count
+        + multi_paren_penalty
         + 0.35 * prev_collisions,
         3,
     )

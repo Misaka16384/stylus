@@ -858,5 +858,68 @@ def test_extract_skeleton_weights_prune_cut_candidates_and_locked_terms() -> Non
     assert "multiplicity-free" in inlined_with
 
 
+def test_compute_style_score_penalizes_multi_short_prose_parens_and_exempts_refs(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import asr.postprocess as pp_mod
+
+    call_count = 0
+    orig_lint = pp_mod.lint_physics_prose
+
+    def _counting_lint(*args, **kwargs):
+        nonlocal call_count
+        call_count += 1
+        return orig_lint(*args, **kwargs)
+
+    monkeypatch.setattr(pp_mod, "lint_physics_prose", _counting_lint)
+
+    rep_zero = ValidationReport(passed=True, prose_penalty=0.0, warnings=[], word_ratio=1.0)
+
+    # 1. Two short (<6 words) non-ref prose parentheticals crammed into one sentence -> +1.60 penalty
+    two_in_one = (
+        "The Hamiltonian $H$ (for even $L$) preserves translation symmetry "
+        "(up to a phase) at fixed coupling $g$."
+    )
+    score_2in1, adj_2in1, lp_2in1 = compute_style_score(
+        mask_text(two_in_one).masked, two_in_one, rep_zero
+    )
+    assert call_count == 1  # Zero extra lint calls!
+    assert adj_2in1 == 0
+    assert lp_2in1 == 0
+    assert score_2in1 == pytest.approx(1.60)
+
+    # 2. Three short prose parentheticals spread across separate sentences -> +0.50 penalty
+    three_spread = (
+        "We fix the coupling $g$ (on open chains). "
+        "The bulk gap $\\Delta$ stays finite (for odd $L$). "
+        "Boundary modes decay exponentially (at low energy)."
+    )
+    score_3sp, _, lp_3sp = compute_style_score(
+        mask_text(three_spread).masked, three_spread, rep_zero
+    )
+    assert lp_3sp == 0
+    assert score_3sp == pytest.approx(0.50)
+
+    # 3. Negative controls: two short parens in DIFFERENT sentences, or ref/subpanel/acronym parens -> 0.0
+    two_separate = (
+        "We fix the coupling $g$ (on open chains). "
+        "The bulk gap $\\Delta$ stays finite (for odd $L$)."
+    )
+    score_2sep, _, _ = compute_style_score(
+        mask_text(two_separate).masked, two_separate, rep_zero
+    )
+    assert score_2sep == pytest.approx(0.0)
+
+    clean_refs_and_acronym = (
+        r"Using density matrix renormalization group (DMRG), we confirm the bulk gap "
+        r"in Eq.~(\ref{eq:1}) and Fig.~2(a) (see Ref.~\cite{wen1990})."
+    )
+    score_clean, _, _ = compute_style_score(
+        mask_text(clean_refs_and_acronym).masked, clean_refs_and_acronym, rep_zero
+    )
+    assert score_clean == pytest.approx(0.0)
+
+
+
 
 

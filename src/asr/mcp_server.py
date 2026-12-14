@@ -19,6 +19,7 @@ from pathlib import Path
 from typing import NoReturn
 
 import httpx
+import yaml
 
 from asr import __version__
 from asr.audit import (
@@ -53,6 +54,27 @@ def _normalize_text_input(text: str) -> str:
     if text.startswith("\ufeff"):
         text = text[1:]
     return text.replace("\r\n", "\n").replace("\r", "\n")
+
+
+def _split_lint_symbols(
+    loaded_rules: ProjectRules | None,
+    loaded_ctx: PaperContext | None,
+) -> tuple[set[str] | None, set[str] | None]:
+    """Separate manuscript `defined_symbols` (`prior_symbols`) from static whitelist `known_symbols` (`exempt_symbols`)."""
+    prior_syms = (
+        {s.strip() for s in loaded_ctx.defined_symbols if s and s.strip()}
+        if loaded_ctx is not None and loaded_ctx.defined_symbols
+        else None
+    )
+    if loaded_rules is not None:
+        exempt_syms: set[str] | None = {
+            s.strip() for s in loaded_rules.known_symbols if s and s.strip()
+        }
+    elif loaded_ctx is not None:
+        exempt_syms = set()
+    else:
+        exempt_syms = None
+    return prior_syms, exempt_syms
 
 
 def _merge_forbidden_terms(
@@ -151,7 +173,7 @@ def build_mcp_server(config_path: Path | None = None):
                 _fail(f"Project rules YAML not found: {rules_path}")
             try:
                 loaded_rules = load_project_rules(p_rules)
-            except (OSError, ValueError) as exc:
+            except (OSError, yaml.YAMLError, ValueError) as exc:
                 _fail(f"Invalid project rules file ({rules_path}): {exc}")
         return loaded_rules, loaded_ctx
 
@@ -244,7 +266,7 @@ def build_mcp_server(config_path: Path | None = None):
                 ctx = report.build_paper_context(effective_rules)
                 saved = await asyncio.to_thread(save_paper_context, ctx, export_context)
                 payload["exported_context_path"] = str(saved.resolve())
-        except (FileNotFoundError, OSError, ValueError, RuntimeError) as exc:
+        except (FileNotFoundError, OSError, yaml.YAMLError, ValueError, RuntimeError) as exc:
             _fail(f"Failed to scan LaTeX paper: {exc}")
         return json.dumps(payload, indent=2, ensure_ascii=False)
 
@@ -315,11 +337,17 @@ def build_mcp_server(config_path: Path | None = None):
         variant: str = "auto",
         context_path: str | None = None,
         rules_path: str | None = None,
+        profile: str = "prl_main",
+        strict_density: bool = False,
     ) -> str:
-        """Deterministically check Step-1 drift (Original Draft -> Paragraph Skeleton IR) and surface vague input phrases before drafting."""
+        """Deterministically check Step-1 drift (Original Draft -> Paragraph Skeleton IR), pre-draft density overload, and vague input phrases before drafting."""
         if variant not in {"auto", "physanchor_ir", "plain_bullets"}:
             _fail(
                 f"Invalid variant '{variant}'. Expected one of: auto, physanchor_ir, plain_bullets."
+            )
+        if (profile or "").strip().lower() not in VALID_LINT_PROFILES:
+            _fail(
+                f"Invalid profile '{profile}'. Expected one of: auto, prl_main, sm_appendix."
             )
         loaded_rules, loaded_ctx = _load_rules_ctx(rules_path, context_path)
         report = check_skeleton_drift(
@@ -328,6 +356,8 @@ def build_mcp_server(config_path: Path | None = None):
             variant=variant,
             rules=loaded_rules,
             context=loaded_ctx,
+            profile=profile,
+            strict_density=strict_density,
         )
         return json.dumps(report.to_dict(), indent=2, ensure_ascii=False)
 
@@ -421,11 +451,14 @@ def build_mcp_server(config_path: Path | None = None):
         payload = resp.to_dict()
         if (loaded_rules is not None or loaded_ctx is not None) and resp.best_text:
             eff_rules, eff_acronyms, _ = merge_rules_and_context(rules=loaded_rules, context=loaded_ctx)
+            prior_syms, exempt_syms = _split_lint_symbols(loaded_rules, loaded_ctx)
             payload["context_lint"] = lint_physics_prose(
                 resp.best_text,
                 is_raw_latex=True,
                 known_acronyms=eff_acronyms or None,
                 rules=eff_rules,
+                prior_symbols=prior_syms,
+                exempt_symbols=exempt_syms,
             ).to_dict()
         return json.dumps(payload, indent=2, ensure_ascii=False)
 
@@ -504,11 +537,14 @@ def build_mcp_server(config_path: Path | None = None):
         payload = resp.to_dict()
         if (loaded_rules is not None or loaded_ctx is not None) and resp.best_text:
             eff_rules, eff_acronyms, _ = merge_rules_and_context(rules=loaded_rules, context=loaded_ctx)
+            prior_syms, exempt_syms = _split_lint_symbols(loaded_rules, loaded_ctx)
             payload["context_lint"] = lint_physics_prose(
                 resp.best_text,
                 is_raw_latex=True,
                 known_acronyms=eff_acronyms or None,
                 rules=eff_rules,
+                prior_symbols=prior_syms,
+                exempt_symbols=exempt_syms,
             ).to_dict()
         return json.dumps(payload, indent=2, ensure_ascii=False)
 
@@ -681,9 +717,14 @@ def build_mcp_server(config_path: Path | None = None):
         rules_path: str | None = None,
         locked_terms: list[str] | None = None,
         strict_alerts: bool = True,
+        profile: str = "auto",
     ) -> str:
-        """Run deterministic cross-step audit (Original Draft <-> Final Candidate) with entity conservation, locked-term checks, 12 drift alert classes (9 high-risk hard-blockers under default `strict_alerts=True`), `fidelity_passed` / `missing_premises`, mentor lint, context rephrases, and claim checklist."""
-        profile = _get_style(style)
+        """Run deterministic cross-step audit (Original Draft <-> Final Candidate) with entity conservation, locked-term checks, 13 drift alert classes (9 high-risk hard-blockers under default `strict_alerts=True` + medium `DENSITY_REGRESSION`), `density_comparison`, `fidelity_passed` / `missing_premises`, mentor lint, context rephrases, and claim checklist."""
+        if (profile or "").strip().lower() not in VALID_LINT_PROFILES:
+            _fail(
+                f"Invalid profile '{profile}'. Expected one of: auto, prl_main, sm_appendix."
+            )
+        style_profile = _get_style(style)
         p_toml = Path(physanchor_toml) if physanchor_toml else None
         if p_toml is not None and not p_toml.exists():
             _fail(f"PhysAnchor manifest not found: {physanchor_toml}")
@@ -694,13 +735,14 @@ def build_mcp_server(config_path: Path | None = None):
                 _normalize_text_input(original),
                 _normalize_text_input(candidate),
                 skeleton_text=_normalize_text_input(skeleton) if skeleton is not None else None,
-                validation_config=profile.validation,
+                validation_config=style_profile.validation,
                 physanchor_toml=p_toml,
                 known_acronyms=set(known_acronyms) if known_acronyms else None,
                 rules=loaded_rules,
                 context=loaded_ctx,
                 locked_terms=locked_terms,
                 strict_alerts=strict_alerts,
+                profile=profile,
             )
         except (FileNotFoundError, OSError, ValueError, RuntimeError) as exc:
             _fail(f"Audit failed: {exc}")
@@ -716,7 +758,7 @@ def build_mcp_server(config_path: Path | None = None):
         role: str | None = None,
         is_abstract: bool = False,
     ) -> str:
-        """Run advisory universal readability lints, concept-density/sentence-load checks, Phase 1.5 focus/scope flags, and optional `.asr-rules.yaml` checks on a physics LaTeX paragraph."""
+        """Run advisory universal readability lints, three-track concept-density/sentence-load checks + actionable remediation, Phase 1.5 focus/scope flags, and optional `.asr-rules.yaml` checks on a physics LaTeX paragraph."""
         if (profile or "").strip().lower() not in VALID_LINT_PROFILES:
             _fail(
                 f"Invalid profile '{profile}'. Expected one of: auto, prl_main, sm_appendix."
@@ -727,6 +769,7 @@ def build_mcp_server(config_path: Path | None = None):
             context=loaded_ctx,
             extra_known_acronyms=set(known_acronyms) if known_acronyms else None,
         )
+        prior_syms, exempt_syms = _split_lint_symbols(loaded_rules, loaded_ctx)
         eff_is_abstract = is_abstract or ((role or "").strip().lower() == "abstract")
         rep = lint_physics_prose(
             _normalize_text_input(text),
@@ -736,6 +779,8 @@ def build_mcp_server(config_path: Path | None = None):
             profile=profile,
             role=role,
             is_abstract=eff_is_abstract,
+            prior_symbols=prior_syms,
+            exempt_symbols=exempt_syms,
         )
         return json.dumps(rep.to_dict(), indent=2, ensure_ascii=False)
 

@@ -223,6 +223,27 @@ def _load_optional_rules_and_context(
     return loaded_rules, loaded_ctx
 
 
+def _split_lint_symbols(
+    loaded_rules: Optional[ProjectRules],
+    loaded_ctx: Optional[PaperContext],
+) -> tuple[Optional[set[str]], Optional[set[str]]]:
+    """Separate manuscript `defined_symbols` (`prior_symbols`) from static whitelist `known_symbols` (`exempt_symbols`)."""
+    prior_syms = (
+        {s.strip() for s in loaded_ctx.defined_symbols if s and s.strip()}
+        if loaded_ctx is not None and loaded_ctx.defined_symbols
+        else None
+    )
+    if loaded_rules is not None:
+        exempt_syms: Optional[set[str]] = {
+            s.strip() for s in loaded_rules.known_symbols if s and s.strip()
+        }
+    elif loaded_ctx is not None:
+        exempt_syms = set()
+    else:
+        exempt_syms = None
+    return prior_syms, exempt_syms
+
+
 def _merge_forbidden_terms(
     explicit: Optional[list[str]],
     loaded_rules: Optional[ProjectRules],
@@ -431,7 +452,7 @@ def _format_draft_human(result: DraftResponse, context_lint: dict | None = None)
             f"adapter_label={adapter} | seed={cand.seed} | "
             f"style_penalty={cand.style_penalty:.3f} | "
             f"adjacent_4gram_repeats={cand.adjacent_4gram_repeats} | "
-            f"word_ratio={cand.word_ratio:.2f}{round_suffix}"
+            f"word_ratio={cand.word_ratio:.2f} | max_sw={cand.max_sentence_words}w{round_suffix}"
         )
         if cand.needs_redraft:
             lines.append("  needs_redraft: True (run `stylus redraft` instead of manual `(...)` patches)")
@@ -715,11 +736,14 @@ def _run_draft(
     context_lint: dict | None = None
     if (loaded_rules is not None or loaded_ctx is not None) and result.best_text:
         eff_rules, eff_acronyms, _ = merge_rules_and_context(rules=loaded_rules, context=loaded_ctx)
+        prior_syms, exempt_syms = _split_lint_symbols(loaded_rules, loaded_ctx)
         context_lint = lint_physics_prose(
             result.best_text,
             is_raw_latex=True,
             known_acronyms=eff_acronyms or None,
             rules=eff_rules,
+            prior_symbols=prior_syms,
+            exempt_symbols=exempt_syms,
         ).to_dict()
 
     if as_json:
@@ -867,9 +891,17 @@ def scan_paper_cmd(
         for jf in report.jargon_findings
         if jf.category not in {"non_academic_jargon", "internal_shorthand", "coined_physics_term"}
     ]
+    total_jargon = int(
+        report.structure_summary.get("total_jargon_findings", len(report.jargon_findings))
+    )
+    jargon_cnt_str = (
+        f"{len(report.jargon_findings)}/{total_jargon}"
+        if total_jargon > len(report.jargon_findings)
+        else f"{total_jargon}"
+    )
     typer.echo(
         f"Layer A — symbols: {len(report.suspect_undefined_symbols)} suspect / {len(report.defined_symbols)} defined | "
-        f"acronyms: {len(report.acronym_issues)} issue(s) | jargon/rules: {len(report.jargon_findings)} finding(s) "
+        f"acronyms: {len(report.acronym_issues)} issue(s) | jargon/rules: {jargon_cnt_str} finding(s) "
         f"(non_academic_jargon={len(non_acad)}, internal_shorthand={len(shorthands)}, coined_physics_term={len(coined_terms)}) | "
         f"once_used={len(report.once_used_symbols_or_terms)} | sm_notation_divergences: {len(report.sm_notation_divergences)}"
     )
@@ -919,13 +951,16 @@ def scan_paper_cmd(
             )
 
     ss = report.structure_summary
+    total_para_alerts = int(ss.get("total_paragraph_load_alerts", len(report.paragraph_load_alerts)))
+    total_sent_alerts = int(ss.get("total_sentence_load_alerts", len(report.sentence_load_alerts)))
+    total_sm_alerts = int(ss.get("total_sm_readability_alerts", len(report.sm_readability_alerts)))
     typer.echo(
         f"Layer B — main sections: {ss.get('main_section_count', 0)}, "
         f"SM/appendix headings: {ss.get('sm_and_appendix_heading_count', 0)} (depth {ss.get('sm_max_nesting_depth', 0)}), "
         f"words before 1st theorem: {ss.get('words_before_first_theorem')} | "
-        f"concept_density_alerts={len(report.paragraph_load_alerts)} | "
-        f"sentence_load_alerts={len(report.sentence_load_alerts)} | "
-        f"cohesion_alerts={len(report.cohesion_alerts)} | sm_alerts={len(report.sm_readability_alerts)}"
+        f"concept_density_alerts={total_para_alerts} | "
+        f"sentence_load_alerts={total_sent_alerts} | "
+        f"cohesion_alerts={len(report.cohesion_alerts)} | sm_alerts={total_sm_alerts}"
     )
     for item in report.core_symbol_audit:
         tag = "BURIED" if item.buried else (item.anchor_type or "unanchored")
@@ -934,6 +969,67 @@ def scan_paper_cmd(
         )
     for al in report.structure_alerts:
         typer.echo(f"  [STRUCT] {al}")
+    if report.paragraph_load_alerts:
+        shown_p = report.paragraph_load_alerts[:5]
+        cap_lbl = f"{len(shown_p)}/{total_para_alerts} shown" if total_para_alerts > len(shown_p) else f"{total_para_alerts}"
+        typer.echo(f"  paragraph_load_alerts ({cap_lbl}):")
+        for pa in shown_p:
+            reasons = ",".join(pa.get("trigger_reasons") or ())
+            reason_part = f", {reasons}" if reasons else ""
+            rem = pa.get("remediation") if isinstance(pa.get("remediation"), dict) else None
+            rem_parts: list[str] = []
+            if rem:
+                cl = rem.get("culprit_load") or {}
+                rem_parts.append(f"culprit=S{rem.get('culprit_sentence_index', 0)}({cl.get('words', 0)}w)")
+                sk = rem.get("suggested_split_after_sentence")
+                if sk is not None:
+                    rem_parts.append(f"split=after_S{sk}({rem.get('split_confidence', '')})")
+                else:
+                    rem_parts.append("split=none")
+                acts = rem.get("recommended_actions") or []
+                if acts:
+                    rem_parts.append(f"actions={','.join(str(a) for a in acts[:3])}")
+            rem_suffix = f" | {' | '.join(rem_parts)}" if rem_parts else ""
+            typer.echo(
+                f"    [DENSITY] {pa.get('location', '?')} "
+                f"({pa.get('word_count', 0)}w, load={pa.get('concept_load', 0)} "
+                f"[{pa.get('concept_density_per_100w', 0)}/100w]{reason_part}){rem_suffix}"
+            )
+    if report.sentence_load_alerts:
+        shown_s = report.sentence_load_alerts[:5]
+        cap_lbl = f"{len(shown_s)}/{total_sent_alerts} shown" if total_sent_alerts > len(shown_s) else f"{total_sent_alerts}"
+        typer.echo(f"  sentence_load_alerts ({cap_lbl}):")
+        for sa in shown_s:
+            culp_part = (
+                f", culprit=S{sa['culprit_sentence_index']}"
+                if "culprit_sentence_index" in sa
+                else ""
+            )
+            typer.echo(
+                f"    [SENT_LOAD] {sa.get('location', '?')} "
+                f"({sa.get('rule_id', 'SENTENCE_LOAD')}: max={sa.get('max_sentence_words', 0)}w, "
+                f"parens={sa.get('prose_paren_count', 0)} [max {sa.get('max_sentence_parens', 0)}/sent]{culp_part})"
+            )
+    if report.cohesion_alerts:
+        shown_c = report.cohesion_alerts[:5]
+        cap_lbl = f"{len(shown_c)}/{len(report.cohesion_alerts)} shown" if len(report.cohesion_alerts) > len(shown_c) else f"{len(report.cohesion_alerts)}"
+        typer.echo(f"  cohesion_alerts ({cap_lbl}):")
+        for ca in shown_c:
+            typer.echo(f"    [COHESION] {ca.kind}: {ca.target} ({ca.location})")
+    if report.sm_readability_alerts:
+        shown_sm = report.sm_readability_alerts[:5]
+        cap_lbl = f"{len(shown_sm)}/{total_sm_alerts} shown" if total_sm_alerts > len(shown_sm) else f"{total_sm_alerts}"
+        typer.echo(f"  sm_readability_alerts ({cap_lbl}):")
+        for sma in shown_sm:
+            kind = sma.get("kind", "SM_ALERT")
+            loc = sma.get("location", "?")
+            if kind == "SM_PARAGRAPH_WALL":
+                info = f"{sma.get('word_count', 0)}w"
+            elif kind == "SM_SYMBOL_REANCHOR_REMINDER":
+                info = f"{sma.get('symbol', '?')}, gap={sma.get('gap_words', 0)}w"
+            else:
+                info = str(sma.get("title") or sma.get("label") or sma.get("section") or "")
+            typer.echo(f"    [SM_READ] {kind} at {loc}" + (f" ({info})" if info else ""))
 
     vr = report.visual_review_readiness
     typer.echo(
@@ -1124,6 +1220,17 @@ def check_skeleton_cmd(
         bool,
         typer.Option("--mask-numbers/--no-mask-numbers", help="Enforce numeric and unit entity conservation."),
     ] = True,
+    profile: Annotated[
+        str,
+        typer.Option("--profile", help="Density gate profile: auto | prl_main | sm_appendix (default: prl_main)."),
+    ] = "prl_main",
+    strict_density: Annotated[
+        bool,
+        typer.Option(
+            "--strict-density/--no-strict-density",
+            help="Escalate unprunable skeleton cognitive overload into a hard error (exit 2).",
+        ),
+    ] = False,
     context_path: Annotated[
         Optional[Path],
         typer.Option("--context", help="Optional paper_context.json from `stylus scan-paper --export-context`."),
@@ -1132,11 +1239,21 @@ def check_skeleton_cmd(
         Optional[Path],
         typer.Option("--rules", help="Optional .asr-rules.yaml project rulebook."),
     ] = None,
+    as_json: Annotated[
+        bool,
+        typer.Option("--json/--no-json", help="Emit JSON report (default) or concise human-readable summary."),
+    ] = True,
 ) -> None:
-    """Deterministically verify Step-1 drift (Original Draft -> Paragraph Skeleton IR) before drafting."""
+    """Deterministically verify Step-1 drift & pre-draft skeleton density (Original Draft -> Paragraph Skeleton IR)."""
     if variant not in {"auto", "physanchor_ir", "plain_bullets"}:
         typer.echo(
             f"Error: invalid --variant '{variant}'. Expected one of: auto, physanchor_ir, plain_bullets.",
+            err=True,
+        )
+        raise typer.Exit(code=2)
+    if profile.strip().lower() not in VALID_LINT_PROFILES:
+        typer.echo(
+            f"Error: invalid --profile '{profile}'. Expected one of: auto, prl_main, sm_appendix.",
             err=True,
         )
         raise typer.Exit(code=2)
@@ -1154,8 +1271,50 @@ def check_skeleton_cmd(
         mask_numbers=mask_numbers,
         rules=loaded_rules,
         context=loaded_ctx,
+        profile=profile,
+        strict_density=strict_density,
     )
-    typer.echo(json.dumps(report.to_dict(), indent=2, ensure_ascii=False))
+    if as_json:
+        typer.echo(json.dumps(report.to_dict(), indent=2, ensure_ascii=False))
+    else:
+        verdict = "PASS" if report.passed else "FAIL"
+        typer.echo(
+            f"check-skeleton: {verdict} (variant={report.detected_variant} | "
+            f"word_ratio={report.word_ratio:.2f} | orig={report.original_word_count}w | "
+            f"skel={report.skeleton_word_count}w)"
+        )
+        if report.hard_errors:
+            typer.echo("hard errors:")
+            for err in report.hard_errors:
+                typer.echo(f"  - {err}")
+        if report.warnings:
+            typer.echo(f"warnings: {', '.join(report.warnings)}")
+        if report.drift_alerts:
+            typer.echo(f"drift alerts ({len(report.drift_alerts)}):")
+            for alert in report.drift_alerts:
+                typer.echo(f"  - [{alert.severity.upper()}] {alert.code}: {alert.detail}")
+        da = report.density_assessment
+        if da:
+            reasons = da.get("overload_reasons") or []
+            reason_str = f" | overload_reasons={', '.join(reasons)}" if reasons else ""
+            typer.echo(
+                f"density_assessment: profile={da.get('profile')} | overloaded={da.get('overloaded')} | "
+                f"recommended_action={da.get('recommended_action')}{reason_str}"
+            )
+            split = da.get("suggested_split")
+            if isinstance(split, dict):
+                p1 = split.get("paragraph_1_bullets") or []
+                p2 = split.get("paragraph_2_bullets") or []
+                shared = split.get("shared_conditions_or_caveats") or []
+                p1_ids = ", ".join(f"#{b['bullet_index']}({b['section']})" for b in p1)
+                p2_ids = ", ".join(f"#{b['bullet_index']}({b['section']})" for b in p2)
+                typer.echo(
+                    f"  suggested_split: P1 (~{split.get('estimated_words_p1', 0)}w): [{p1_ids}] "
+                    f"vs P2 (~{split.get('estimated_words_p2', 0)}w): [{p2_ids}]"
+                )
+                if shared:
+                    sh_ids = ", ".join(f"#{b['bullet_index']}({b['section']})" for b in shared)
+                    typer.echo(f"  shared_conditions_or_caveats: [{sh_ids}]")
     if not report.passed:
         raise typer.Exit(code=2)
 
@@ -1519,11 +1678,14 @@ def redraft_cmd(
     context_lint: dict | None = None
     if (loaded_rules is not None or loaded_ctx is not None) and result.best_text:
         eff_rules, eff_acronyms, _ = merge_rules_and_context(rules=loaded_rules, context=loaded_ctx)
+        prior_syms, exempt_syms = _split_lint_symbols(loaded_rules, loaded_ctx)
         context_lint = lint_physics_prose(
             result.best_text,
             is_raw_latex=True,
             known_acronyms=eff_acronyms or None,
             rules=eff_rules,
+            prior_symbols=prior_syms,
+            exempt_symbols=exempt_syms,
         ).to_dict()
 
     if as_json:
@@ -1758,6 +1920,10 @@ def audit_cmd(
         bool,
         typer.Option("--strict-alerts", help="Also fail hard_passed and exit with code 2 if any high-severity drift alerts exist."),
     ] = False,
+    profile: Annotated[
+        str,
+        typer.Option("--profile", help="Density comparison profile: auto | prl_main | sm_appendix (default: auto)."),
+    ] = "auto",
     config_path: Annotated[
         Optional[Path],
         typer.Option("--config", "-c", help="Path to styles.yaml config."),
@@ -1767,9 +1933,15 @@ def audit_cmd(
         typer.Option("--json/--no-json", help="Emit JSON report (default) or compact human-readable summary."),
     ] = True,
 ) -> None:
-    """Run deterministic cross-step audit (Original <-> Candidate) with entity conservation, locked terms, 12 drift alert classes, fidelity_passed, mentor lint, and claim checklist."""
+    """Run deterministic cross-step audit (Original <-> Candidate) with entity conservation, locked terms, 13 drift alert classes, density comparison, fidelity_passed, mentor lint, and claim checklist."""
+    if profile.strip().lower() not in VALID_LINT_PROFILES:
+        typer.echo(
+            f"Error: invalid --profile '{profile}'. Expected one of: auto, prl_main, sm_appendix.",
+            err=True,
+        )
+        raise typer.Exit(code=2)
     cfg = _load_cfg(config_path)
-    profile = _resolve_style(cfg, style)
+    style_profile = _resolve_style(cfg, style)
     orig_text = _read_text(original)
     cand_text = _read_text(candidate)
     skel_text = _read_text(skeleton) if skeleton is not None else None
@@ -1784,7 +1956,7 @@ def audit_cmd(
         orig_text,
         cand_text,
         skeleton_text=skel_text,
-        validation_config=profile.validation,
+        validation_config=style_profile.validation,
         physanchor_toml=physanchor,
         known_acronyms=known,
         mask_numbers=mask_numbers,
@@ -1792,6 +1964,7 @@ def audit_cmd(
         context=loaded_ctx,
         locked_terms=locked_terms,
         strict_alerts=strict_alerts,
+        profile=profile,
     )
     has_high_alert = any(a.severity == "high" for a in report.drift_alerts)
     non_strict_hard_errors = [
@@ -1846,6 +2019,15 @@ def audit_cmd(
         ]
         if ent_parts:
             typer.echo(f"entities: {', '.join(ent_parts)}")
+        dc = report.density_comparison
+        if isinstance(dc, dict) and isinstance(dc.get("original"), dict) and isinstance(dc.get("candidate"), dict):
+            o_dc, c_dc = dc["original"], dc["candidate"]
+            typer.echo(
+                f"density: load {o_dc.get('concept_load', 0)}->{c_dc.get('concept_load', 0)}, "
+                f"max_sent {o_dc.get('max_sentence_words', 0)}->{c_dc.get('max_sentence_words', 0)}w, "
+                f"parens {o_dc.get('prose_paren_count', 0)}->{c_dc.get('prose_paren_count', 0)} "
+                f"[{dc.get('verdict', 'neutral')}]"
+            )
         mentor_issues = report.mentor_lint.get("issues", []) if isinstance(report.mentor_lint, dict) else []
         if mentor_issues:
             rule_ids = ", ".join(
@@ -1916,6 +2098,10 @@ def lint_cmd(
         bool,
         typer.Option("--abstract/--no-abstract", help="Evaluate paragraph as a PRL abstract (enforces ABSTRACT_SYMBOL_BUDGET)."),
     ] = False,
+    as_json: Annotated[
+        bool,
+        typer.Option("--json/--no-json", help="Emit JSON report (default) or concise human-readable summary."),
+    ] = True,
 ) -> None:
     """Run purely advisory universal readability lints and optional `.asr-rules.yaml` checks on a LaTeX paragraph."""
     if profile.strip().lower() not in VALID_LINT_PROFILES:
@@ -1936,6 +2122,7 @@ def lint_cmd(
         context=loaded_ctx,
         extra_known_acronyms=known,
     )
+    prior_syms, exempt_syms = _split_lint_symbols(loaded_rules, loaded_ctx)
     eff_is_abstract = is_abstract or ((role or "").strip().lower() == "abstract")
     rep = lint_physics_prose(
         text,
@@ -1945,8 +2132,41 @@ def lint_cmd(
         profile=profile,
         role=role,
         is_abstract=eff_is_abstract,
+        prior_symbols=prior_syms,
+        exempt_symbols=exempt_syms,
     )
-    typer.echo(json.dumps(rep.to_dict(), indent=2, ensure_ascii=False))
+    if as_json:
+        typer.echo(json.dumps(rep.to_dict(), indent=2, ensure_ascii=False))
+        return
+
+    m = rep.metrics
+    typer.echo(
+        f"lint: {rep.issue_count} issue(s) (profile={m.get('profile', profile)}, "
+        f"words={m.get('word_count', 0)}, concept_load={m.get('concept_load', 0)} "
+        f"[{m.get('concept_density_per_100w', 0)}/100w], "
+        f"prose_load={m.get('prose_cognitive_load', 0)} [{m.get('prose_density_per_100w', 0)}/100w], "
+        f"max_sent={m.get('max_sentence_words', 0)}w, parens={m.get('prose_paren_count', 0)})"
+    )
+    for issue in rep.issues:
+        span_part = f" ({issue.span})" if issue.span else ""
+        typer.echo(f"  - [{issue.severity.upper()}] {issue.rule_id}: {issue.message}{span_part}")
+    if rep.remediation:
+        rem = rep.remediation
+        cl = rem.get("culprit_load") or {}
+        sk = rem.get("suggested_split_after_sentence")
+        split_str = (
+            f"after_S{sk} ({rem.get('split_confidence', '')})"
+            if sk is not None
+            else f"none ({rem.get('split_rationale', '')})"
+        )
+        typer.echo(
+            f"remediation: culprit=S{rem.get('culprit_sentence_index', 0)} "
+            f"({cl.get('words', 0)}w, {cl.get('symbols', 0)}sym, {cl.get('parens', 0)}paren, "
+            f"score={cl.get('load_score', 0)}) | split={split_str}"
+        )
+        acts = rem.get("recommended_actions") or []
+        if acts:
+            typer.echo(f"  actions: {', '.join(str(a) for a in acts)}")
 
 
 @app.command(rich_help_panel=PANEL_DRAFT)

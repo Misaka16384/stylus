@@ -87,7 +87,12 @@ In Stylus v5.1.0, Layer A scans **Abstract, Main Text, Appendix, AND Supplementa
   - `HEAVY_SM_DEPENDENCE`: main text cannot be read self-contained without constantly flipping to the SM.
 - **`core_symbol_audit` (`CORE_SYMBOL_ANCHOR_AUDIT` / `BURIED_CORE_SYMBOL`)**: ranks Top-5 main-text domain symbols (`occurrences_main >= 3`) and checks whether their first prose definition has a high-visibility anchor (display equation within same paragraph/±2 lines, `\emph`/`\textbf`/definition/theorem, or same-section figure PDF/caption featuring the symbol or its Greek Unicode glyph via `expand_symbol_aliases`). Flags `BURIED_CORE_SYMBOL` when unanchored inside a `> 120w` paragraph at word offset `>= 25`.
 - **`cohesion_alerts` (`INTER_PARAGRAPH_COHESION_CHECK`)**: catches (1) `defined_then_dropped` (named/local symbols introduced in a paragraph and absent from the rest of the section & main text), (2) `unintroduced_outlook_detail` (concrete numeric sizes e.g. `20- and 27-qubit` or unexpanded acronyms appearing cold in Discussion/Outlook), and (3) `fragmented_concept` (re-defined across multiple non-adjacent main sections without cross-reference).
-- **`paragraph_load_alerts` (`CONCEPT_DENSITY_ALERT`)**: computes `(new_symbols_count + new_terms_count + prose_paren_pairs) / 100w` per paragraph (excluding acronym definitions `(MPS)` from double-counting and collapsing `$H = H_0 + H_1$` to 1 stem); alerts when `> 4.0 / 100w` (`prl_main`, load `>= 4`) or `> 6.0 / 100w` (`sm_appendix`, load `>= 5`).
+- **`paragraph_load_alerts` (`CONCEPT_DENSITY_ALERT` — Three-Track + Actionable H3 `remediation`)**: scans paragraphs in real document order (updating seen symbols across display equations, without pre-warming Main from Abstract, and resetting word offsets at Main→SM with `>= 1200w` SM decay weighted `0.5×`):
+  - **Track 1 (`novel_concept_load`)**: `(novel_symbols + 0.5*reintroduced_symbols + new_terms + prose_parens) / 100w` (`> 4.0/100w` & `>= 4` in `prl_main`; `> 6.0/100w` & `>= 5` in `sm_appendix`).
+  - **Track 2 (`active_symbol_crowding`)**: simultaneous non-exempt symbols (`novel + reintroduced + reused`): `>= 8` & `> 10.0/100w` (`prl_main`) or `>= 10` & `> 14.0/100w` (`sm_appendix`). On single-paragraph `lint --context` / `mentor_lint_draft`, `paper_context.json` `defined_symbols` feed `prior_symbols` (0 in Track 1, visible in Track 2) while `.asr-rules.yaml` `known_symbols` feed `exempt_symbols`.
+  - **Track 3 (`prose_cognitive_load`)**: math-deconfounded pure-English load (`clause_turns + bureaucratic_nominalizations + 1.5 * stack5_unexpanded_content_runs`, exempting routine `where $x$` and sentence-initial `If/When/For $x$,` math definitions); alerts at `>= 7.5/100w` & `>= 4.5` (`prl_main`) or `>= 9.5/100w` & `>= 6.0` (`sm_appendix`).
+  - **Actionable `remediation` (`asr.density_remediation`, attached to triggered `paragraph_load_alerts` & `MentorLintReport.remediation`)**: pinpoints `culprit_sentence_index` & `culprit_load`, selects `suggested_split_after_sentence` via the H3 causality-guarded composite heuristic (abstaining cleanly on tight causal chains or `<20w` orphan fragments), and lists concrete `offload_symbols`, `unpack_parentheticals` (excluding SM cross-refs), `cut_candidates`, and prioritized `recommended_actions`.
+  - **Priority-Preserving MCP Payload Caps**: `scan-paper` records exact pre-cap totals in `structure_summary` (`total_jargon_findings`, `total_paragraph_load_alerts`, `total_sentence_load_alerts`, `total_sm_readability_alerts`) before capping JSON lists (`jargon_findings[:80]`, `paragraph_load_alerts[:60]`, `sentence_load_alerts[:60]`, `sm_readability_alerts[:80]`). `--no-json` prints compact Top-5 `[DENSITY]` / `[SENT_LOAD]` / `[COHESION]` / `[SM_READ]` summaries with `shown/total` counts.
 - **`sentence_load_alerts` (`SENTENCE_LOAD_METRICS`)**: tracks `max_sentence_words` (`> 40w` in `prl_main`, `> 55w` in `sm_appendix` -> `SENTENCE_LOAD_LONG_SENTENCE`) and non-ref/non-subpanel/non-acronym prose parentheticals (`>= 2` in one sentence or `>= 4` in one paragraph -> `SENTENCE_LOAD_PARENS`) across body paragraphs and figure captions.
 - **Dual-Mode Rules (`--profile auto|prl_main|sm_appendix`, stored in `sm_readability_alerts`)**:
   - `UNSPECIFIC_SM_CITE` (`prl_main`): flags `\cite{SM}` in Main Text without a section/equation/figure locator in `[...]` or within ±60 chars.
@@ -196,6 +201,12 @@ Exported by `stylus scan-paper main.tex [--sm supplement.tex] --export-context p
 4. **No duplicate entities**: never repeat the same raw `$...$` / `\cite{}` / `\eqref{}` across `[POINTS]` and `[CONDITIONS]`.
 5. **Apply macro & Phase 1.5 cleanups inside the skeleton**: unpack coined hyphen compounds, remove R12/R13 jargon/shorthand, and apply approved rephrases in the skeleton itself.
 
+### Pre-Draft Skeleton Overload Gate (`stylus check-skeleton` / `check_skeleton_draft`)
+
+Before sending a skeleton to Comet 4.0, `check_skeleton_drift(..., profile="prl_main", strict_density=False)` computes `density_assessment` (bullets, estimated reading words, placeholders, distinct new/active symbols vs `prl_main` / `sm_appendix` / `abstract` caps):
+- **`recommended_action`**: `keep` (within budget) | `prune_cut_candidates` (overload disappears once `[weight: cut_candidate]` bullets are pruned, or `[ROLE] abstract` where paragraph splitting is forbidden: `split_allowed: false`) | `split_paragraph` (outputs bullet-level `suggested_split` partitioning `[POINTS]` into `paragraph_1_bullets` vs `paragraph_2_bullets` and routing `[CONDITIONS]`/`[CAVEATS]` by symbol affinity, with global items in `shared_conditions_or_caveats`).
+- **Advisory by default, opt-in hard gate**: default `strict_density=False` keeps `passed: true` and appends `skeleton_overload:<action>` to `warnings`. Passing `--strict-density` / `strict_density=True` escalates **unprunable** overload (`overload_reasons_after_prune` non-empty) to `hard_errors` (exit code `2`), while still allowing prunable-only skeletons (`overload_reasons_after_prune == []`) to pass with an advisory prune warning.
+
 ### Transparent Term Locking (`[[...]]`, `[LOCKED_TERMS]`, `--locked-term`) & Auto-Premise Locking
 
 - Wrap exact proper nouns, model/class identifiers, and precision physics qualifiers **outside** `$...$` math in `[[...]]` (e.g., `[[Lieb--Schultz--Mattis]]`, `[[linear system size]]`, `[[coherence]]`, `[[C1S2]]`), list them in `[LOCKED_TERMS]`, or pass repeatable `--locked-term "TERM"` / `locked_terms=[...]`.
@@ -206,7 +217,7 @@ Exported by `stylus scan-paper main.tex [--sm supplement.tex] --export-context p
 ### Fidelity-Tiered Style-First Ranking & Native `### PREV_END` Continuity (`stylus draft`)
 
 Under Stylus v5.1.0, candidates are sorted by **`(fidelity_tier, style_penalty, adjacent_4gram_repeats, len(warnings), not is_clean, candidate_index)`**:
-- **Tier 0 (`fidelity_tier == 0`)**: zero missing/extra placeholders, zero missing locked terms, `high_drift_count == 0`, zero forbidden term hits, zero `prev_bleed_overlap` / `inert_prev_token_leak`, zero syntax repairs needed. Within Tier 0, pure PRL/PRB voice (`style_penalty`, which applies a **`1.50×`** penalty per long parenthetical and `+0.35×` per cross-paragraph boundary collision) ALWAYS wins.
+- **Tier 0 (`fidelity_tier == 0`)**: zero missing/extra placeholders, zero missing locked terms, `high_drift_count == 0`, zero forbidden term hits, zero `prev_bleed_overlap` / `inert_prev_token_leak`, zero syntax repairs needed. Within Tier 0, pure PRL/PRB voice (`style_penalty`, which penalizes long parentheticals at `1.50×`, stacked short prose parentheticals `max_sentence_parens >= 2` / `prose_paren_count >= 3`, `>40w` compound sentences, semicolon/paired em-dash cramming, and `+0.35×` per cross-paragraph boundary collision) ALWAYS wins.
 - **Tier 1 (`fidelity_tier == 1`)**: syntax-only repair (`dmath_as_ref`, `bare_ref_parens`) with `high_drift_count == 0` and zero dropped placeholders/locked terms/forbidden hits/prev bleed.
 - **Tier 2 (`fidelity_tier == 2`, `needs_redraft: true`)**: any missing placeholder, missing locked term, high-severity drift alert (`drift:<code>`), forbidden term hit (`forbidden_term:<term>`), verbatim preceding-paragraph bleed (`prev_bleed_overlap:<N>` for ≥4 overlapping non-skeleton 5-grams), or leaked inert continuity tag (`inert_prev_token_leak:<TOK>`). A smoother Tier-2 candidate NEVER outranks a Tier-0 candidate.
 - **Native Comet 4.0 `### PREV_END` Continuity (`--prev-paragraph` / `--prev-file` / `prev_paragraph`):** Extracts the trailing 1–2 sentences (up to 65 words) of the preceding paragraph and replaces its math/citations/refs/macros/numbers with inert unnumbered tokens (`<EXPR>`, `<CITE>`, `<REF>`, `<TERM>`, `<NUM>`) inside a `### PREV_END` header so Comet 4.0 writes natural paragraph-to-paragraph transitions with zero entity-ID pollution.
@@ -266,12 +277,12 @@ Under Stylus v5.1.0, candidates are sorted by **`(fidelity_tier, style_penalty, 
 
 ## 4. Cross-Step Audit (`stylus audit`) & Build Gate (`stylus check-build`)
 
-### All 12 Deterministic `drift_alerts` (9 High-Risk Hard-Blockers)
+### All 13 Deterministic `drift_alerts` (9 High-Risk Hard-Blockers + 4 Medium Advisories)
 
 | Alert | Severity | Trigger / Action |
 |---|---|---|
-| `NEGATION_SHIFT` | **high** *(hard-block)* | Polarity or negation flipped between original and candidate |
-| `QUANTIFIER_SHIFT` | **high** *(hard-block)* | Count-aware quantifier drop or mismatch (`all`, `every`, `some`, `unique`, `only`, `sufficient`, `necessary`) |
+| `NEGATION_SHIFT` | **high** *(hard-block)* | Polarity or negation flipped between original and candidate *(dynamically exempts closed-up `non<stem>` ↔ `non-<stem>` spelling variants)* |
+| `QUANTIFIER_SHIFT` | **high** *(hard-block)* | Count-aware quantifier drop or mismatch (`all`, `every`, `each`, `some`, `unique`, `only`, `sufficient`, `necessary`; `each other` exempted) |
 | `DROPPED_CONDITION` | **high** *(hard-block)* | Regime, limit, divisibility (`divides`/`modulo`), `whenever`/`iff`, variational bound, or spectral qualifier (`multiplicity-free`, `frustration-free`, etc.) omitted |
 | `CERTAINTY_INFLATION` | **high** *(hard-block)* | Unnegated epistemic inflation (negation-aware: `"suggests---but does not prove---that"` produces **zero** false alarms) |
 | `SIGN_OR_BOUND_SHIFT` | **high** *(hard-block)* | Sign, inequality direction, or bound qualifier changed |
@@ -280,6 +291,7 @@ Under Stylus v5.1.0, candidates are sorted by **`(fidelity_tier, style_penalty, 
 | `CONCEPT_SUBSTITUTION` | **high** *(hard-block)* | High-precision physical object swapped for a conflicting concept (variational bound → bulk gap; multiplet → minima; obstruction → existence; sufficiency ↔ necessity) |
 | `ENTITY_BINDING_SHIFT` | **high** *(hard-block)* | Exclusive parameter/value anchors cross-wired across sentences (e.g., `$\chi=128$` paired with `$E_2$` instead of `$E_1$`) |
 | `PAREN_PATCH_REGRESSION` | medium | Candidate adds more long/conditional parentheticals `(...)` than original — use `stylus redraft` instead |
+| `DENSITY_REGRESSION` | medium | Candidate crosses readability caps relative to original (merged `>cap` sentence with `+8w` jump, `>=2` parens/sent, Track 1 `+2` load & `+1.5/100w`, or Track 3 `+2` prose load & `+2/100w`; PRL prose tightening with conserved symbols never false-triggers). Reported alongside `density_comparison` (`original`, `candidate`, `delta`, `verdict: improved \| neutral \| regressed`). |
 | `MISSING_TERMS` | medium | Significant technical term dropped *(automatically exempts `approved_rephrases` in `paper_context.json`)* |
 | `DEPRECATED_TERM_RETAINED` | medium | An `approved_rephrases` source phrase was still retained in the candidate |
 
@@ -327,7 +339,8 @@ stylus unmask [FILE|-]
 stylus from-physanchor path/to/physanchor.toml [--list-nodes] [--eval-json frontier.json] \
   [--nodes C-1,S-2] [--role derivation] [--transition "..."] [--allow-refuted]
 stylus check-skeleton --original draft.tex --skeleton skeleton.txt \
-  [--variant auto|physanchor_ir|plain_bullets] [--context paper_context.json] [--rules .asr-rules.yaml]
+  [--variant auto|physanchor_ir|plain_bullets] [--profile auto|prl_main|sm_appendix] \
+  [--strict-density | --no-strict-density] [--context paper_context.json] [--rules .asr-rules.yaml] [--json | --no-json]
 stylus draft --style <prl|prb_prx> --n 4 --input skeleton.txt [--original draft.tex] \
   [--prev-paragraph "..." | --prev-file prev.tex] [--seed 42] \
   [--selection-mode style_first|clean_first] [--mix prb_prx:2,prl:2] \
@@ -346,11 +359,12 @@ stylus draft-batch --input items.json [--style prb_prx] [--n 4] [--seed 42] \
   [--out batch_results.json] [--context paper_context.json] [--rules .asr-rules.yaml] [--json | --no-json]
 stylus validate --source skeleton_masked.txt --candidate cand_masked.txt --style <prl|prb_prx>
 stylus audit --original draft.tex --candidate cand.tex [--skeleton skeleton.txt] --style <prl|prb_prx> \
-  [--locked-term "TERM"] [--context paper_context.json] [--rules .asr-rules.yaml] \
+  [--profile auto|prl_main|sm_appendix] [--locked-term "TERM"] [--context paper_context.json] [--rules .asr-rules.yaml] \
   [--physanchor path/to/physanchor.toml] [--known-acronyms "MPS,DMRG"] [--strict-alerts] [--json | --no-json]
 stylus check-build main.tex [--log-only | --run-build] [--engine auto|latexmk|pdflatex|xelatex|lualatex] \
   [--overfull-pt 5.0] [--page-limit 4] [--timeout 120] [--json | --no-json]
-stylus lint [FILE] [--masked] [--context paper_context.json] [--rules .asr-rules.yaml] [--known-acronyms "MPS,DMRG"] [--profile auto|prl_main|sm_appendix] [--role abstract|intro|setup|derivation|result|discussion] [--abstract | --no-abstract]
+stylus lint [FILE] [--masked] [--context paper_context.json] [--rules .asr-rules.yaml] [--known-acronyms "MPS,DMRG"] \
+  [--profile auto|prl_main|sm_appendix] [--role abstract|intro|setup|derivation|result|discussion] [--abstract | --no-abstract] [--json | --no-json]
 ```
 
 ---
@@ -363,12 +377,12 @@ stylus lint [FILE] [--masked] [--context paper_context.json] [--rules .asr-rules
 4. `render_pdf_for_visual_review(pdf_path, out_dir, pages=None, dpi=150, max_pages=20, extract_text=True)`
 5. `check_latex_build(tex_path, run_build=False, engine="auto", overfull_threshold_pt=5.0, page_limit=None, timeout_seconds=120)`
 6. `physanchor_to_skeleton(toml_path, node_ids=None, role="derivation", transition="", include_closure=True, eval_json=None, allow_refuted=False)`
-7. `check_skeleton_draft(original, skeleton, variant="auto", context_path=None, rules_path=None)`
+7. `check_skeleton_draft(original, skeleton, variant="auto", context_path=None, rules_path=None, profile="prl_main", strict_density=False)`
 8. `draft_latex_paragraph(skeleton, style="prl", n=4, seed=42, context_path=None, rules_path=None, selection_mode="style_first", mix=None, locked_terms=None, top_k=None, original=None, must_preserve=None, forbidden_terms=None, max_words=None, adaptive_waves=False, auto_redraft=True, auto_lock_premises=True, prev_paragraph=None)`
 9. `redraft_latex_paragraph(skeleton, missing_premises, style="prl", original=None, forbidden_terms=None, locked_terms=None, max_words=None, n=4, seed=1042, mix=None, top_k=None, context_path=None, rules_path=None, prev_paragraph=None)`
 10. `draft_latex_batch(items, style="prb_prx", n=4, seed=42, concurrency=None, adaptive_waves=True, wave_size=2, auto_redraft=True, context_path=None, rules_path=None)`
 11. `validate_latex_draft(skeleton, candidate, style="prl")`
-12. `audit_latex_rewrite(original, candidate, skeleton=None, style="prl", physanchor_toml=None, known_acronyms=None, context_path=None, rules_path=None, locked_terms=None, strict_alerts=True)`
+12. `audit_latex_rewrite(original, candidate, skeleton=None, style="prl", physanchor_toml=None, known_acronyms=None, context_path=None, rules_path=None, locked_terms=None, strict_alerts=True, profile="auto")`
 13. `mentor_lint_draft(text, known_acronyms=None, context_path=None, rules_path=None, profile="prl_main", role=None, is_abstract=False)`
 
 ---

@@ -752,3 +752,423 @@ Missing label should still be flagged.
     assert None in orphan_labels
 
 
+# ---------------------------------------------------------------------------
+# 7. Wave 2B: P0/P1 Precision & Speed Fixes + Three-Track Density & Remediation
+# ---------------------------------------------------------------------------
+
+
+def test_scanner_p0_legend_tax_isolation_prior_cohesion_and_single_letter_anchor(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    fitz = pytest.importorskip("pymupdf")
+
+    def _make_pdf(path: Path, text: str) -> None:
+        doc = fitz.open()
+        page = doc.new_page()
+        page.insert_text((72, 72), text)
+        doc.save(str(path))
+        doc.close()
+
+    _make_pdf(tmp_path / "fig_plot.pdf", "Energy spectrum vs coupling J")
+    _make_pdf(tmp_path / "fig_diag.pdf", "Only panel (a) shows baseline schematic")
+    _make_pdf(tmp_path / "fig_sm.pdf", "Auxiliary SM convergence plot")
+
+    lead_filler = " ".join(["lattice"] * 35)
+    tail_filler = " ".join(["coupling"] * 95)
+    main_tex = tmp_path / "main.tex"
+    main_tex.write_text(
+        rf"""
+\documentclass[aps,prl,twocolumn]{{revtex4-2}}
+\begin{{document}}
+\section{{Setup}}
+In this model we first introduce the potential $V_R$ and establish its basic properties.
+\begin{{equation}}
+K_0 = V_R + 1 .
+\end{{equation}}
+{lead_filler} and we consider the order parameter $O$ here while continuing with {tail_filler}.
+As shown in Fig.~\ref{{fig:plot}}, open symbols denote finite-size numerical energies.
+
+Meanwhile Fig.~\ref{{fig:diag}} illustrates the lattice layout for $O$, $O$, and $O$.
+\begin{{figure}}
+\includegraphics{{fig_plot.pdf}}
+\caption{{Spectrum of the chain.}}
+\label{{fig:plot}}
+\end{{figure}}
+\begin{{figure}}
+\includegraphics{{fig_diag.pdf}}
+\caption{{Schematic diagram of the model.}}
+\label{{fig:diag}}
+\end{{figure}}
+
+\section{{Analysis}}
+This paragraph restates the earlier quantities and yields $V_R$ and $K_0$, while also defining an unused auxiliary weight $M_a$.
+
+The next paragraph in Analysis finishes the discussion without revisiting those symbols.
+\end{{document}}
+""",
+        encoding="utf-8",
+    )
+
+    sm_tex = tmp_path / "supplement.tex"
+    sm_tex.write_text(
+        r"""
+\documentclass[aps,prl,onecolumn]{revtex4-2}
+\renewcommand{\thesection}{S\arabic{section}}
+\begin{document}
+\section{SM Numerical Checks}\label{sm:checks}
+\begin{figure}
+\includegraphics{fig_sm.pdf}
+\caption{Convergence of the numerical solver.}
+\label{fig:sm}
+\end{figure}
+\end{document}
+""",
+        encoding="utf-8",
+    )
+
+    import asr.scanner as scanner_mod
+
+    call_counts = {"pdf_info": 0, "flatten": 0, "renderer": 0}
+    orig_pdf_info = scanner_mod.extract_pdf_text_info
+    orig_flatten = scanner_mod.flatten_latex_for_sync
+    orig_renderer = scanner_mod.detect_pdf_renderer
+
+    def _cnt_pdf_info(*args, **kwargs):
+        call_counts["pdf_info"] += 1
+        return orig_pdf_info(*args, **kwargs)
+
+    def _cnt_flatten(*args, **kwargs):
+        call_counts["flatten"] += 1
+        return orig_flatten(*args, **kwargs)
+
+    def _cnt_renderer(*args, **kwargs):
+        call_counts["renderer"] += 1
+        return orig_renderer(*args, **kwargs)
+
+    monkeypatch.setattr(scanner_mod, "extract_pdf_text_info", _cnt_pdf_info)
+    monkeypatch.setattr(scanner_mod, "flatten_latex_for_sync", _cnt_flatten)
+    monkeypatch.setattr(scanner_mod, "detect_pdf_renderer", _cnt_renderer)
+
+    report, _ = scan_paper(main_tex, sm_tex=sm_tex)
+
+    # P1-6: Single flatten, single renderer check, and at most 1 extract_pdf_text_info per unique PDF
+    assert call_counts["flatten"] == 1
+    assert call_counts["renderer"] == 1
+    assert call_counts["pdf_info"] == 3  # fig_plot, fig_diag, fig_sm (each parsed once)
+
+    # P0-1: Legend-tax phrase "open symbols" isolated ONLY to fig:plot (not leaking to fig:diag or fig:sm)
+    figs_by_lbl = {f.label: f for f in report.figures}
+    assert any("open symbols" in iss.lower() for iss in figs_by_lbl["fig:plot"].pdf_sync_issues)
+    assert not any("open symbols" in iss.lower() for iss in figs_by_lbl["fig:diag"].pdf_sync_issues)
+    assert not any("open symbols" in iss.lower() for iss in figs_by_lbl["fig:sm"].pdf_sync_issues)
+
+    # P0-2: defined_then_dropped skips prior prose ($V_R$) & prior display math ($K_0$), catches genuinely dropped $M_a$
+    dropped_targets = {c.target for c in report.cohesion_alerts if c.kind == "defined_then_dropped"}
+    assert "M_a" in dropped_targets
+    assert "V_R" not in dropped_targets
+    assert "K_0" not in dropped_targets
+
+    # P0-3: Single-letter symbol O is NOT falsely anchored by "Only" in fig_diag.pdf
+    audit_by_sym = {item.symbol: item for item in report.core_symbol_audit}
+    assert "O" in audit_by_sym
+    assert audit_by_sym["O"].has_high_visibility_anchor is False
+    assert audit_by_sym["O"].buried is True
+
+    # P0-3 positive control: standalone `O_j` in PDF DOES anchor single-letter symbol O
+    _make_pdf(tmp_path / "fig_diag.pdf", "Panel (a): O_j spatial profile")
+    report_anchored, _ = scan_paper(main_tex, sm_tex=sm_tex)
+    audit_anchored = {item.symbol: item for item in report_anchored.core_symbol_audit}
+    assert audit_anchored["O"].has_high_visibility_anchor is True
+    assert audit_anchored["O"].anchor_type == "figure_anchor"
+    assert audit_anchored["O"].buried is False
+
+
+def test_scanner_p1_denoising_symbols_once_used_reanchor_and_posix_paths(tmp_path: Path) -> None:
+    sec_dir = tmp_path / "sections"
+    sec_dir.mkdir()
+    (sec_dir / "model.tex").write_text(
+        r"""
+\begin{figure}
+\caption{Schematic illustrating the flux (parameterized by $\Phi$) and an undefined quantity $\Psi$, plus caption-only tag $B_c$.}
+\label{fig:model}
+\end{figure}
+\section{Model}
+We work over the integer ring $\Zring$ and real line $\mathbb{R}$, where $\Phi$ denotes the background gauge flux.
+We analyze an operator family with $O$, $O_j$, $O_k$, and concrete shift $O_{j+1}$ alongside Hamiltonian $H$, $H_0$, $H_1$, and $H_4$.
+The translation map $\tau$ and its inverse $\tau^{-1}$ act on the chain, while $\Psi$ appears again later and a one-off parameter $q_T$ appears once.
+""",
+        encoding="utf-8",
+    )
+
+    main_tex = tmp_path / "main.tex"
+    main_tex.write_text(
+        r"""
+\documentclass[aps,prl,twocolumn]{revtex4-2}
+\newcommand{\Zring}{\mathbb{Z}}
+\begin{document}
+\maketitle
+\input{sections/model}
+\end{document}
+""",
+        encoding="utf-8",
+    )
+
+    spacer_a = " ".join(["derivation"] * 650)
+    spacer_b = " ".join(["computation"] * 650)
+    sm_tex = tmp_path / "supplement.tex"
+    sm_tex.write_text(
+        r"""
+\documentclass[aps,prl,onecolumn]{revtex4-2}
+\renewcommand{\thesection}{S\arabic{section}}
+\begin{document}
+\section{SM Setup}\label{sm:setup}
+Early in the supplement we introduce $\Gamma$, $\Omega$, and $\Xi$.
+
+"""
+        + spacer_a
+        + r"""
+
+\begin{equation}
+\Gamma = 2 \Gamma .
+\end{equation}
+
+"""
+        + spacer_b
+        + r"""
+
+Later we evaluate $\Gamma$ directly in prose.
+
+As established in Eq.~(S1), $\Omega$ satisfies the same bound.
+
+We now turn to the remaining observable in this section.
+
+Finally $\Xi$ reappears without any back-reference or intervening display equation.
+\end{document}
+""",
+        encoding="utf-8",
+    )
+
+    report, _ = scan_paper(main_tex, sm_tex=sm_tex)
+
+    # P2-8: POSIX forward slashes across all scanned relative paths
+    assert "sections/model.tex" in report.files_scanned
+    assert all("\\" not in f for f in report.files_scanned)
+
+    # P1-7(a): Number rings & RevTeX pre-section float symbol defined in adjacent prose are NOT suspects;
+    # truly undefined caption symbol \Psi IS still flagged.
+    suspect_syms = {s.symbol: s for s in report.suspect_undefined_symbols}
+    assert "\\Zring" not in suspect_syms
+    assert "\\mathbb{R}" not in suspect_syms
+    assert "\\Phi" not in suspect_syms
+    assert "\\Psi" in suspect_syms
+    assert suspect_syms["\\Psi"].first_main_in_caption is True
+    fig_model = next(f for f in report.figures if f.label == "fig:model")
+    assert all("\\Phi" not in iss for iss in fig_model.caption_issues)
+    assert any("\\Psi" in iss for iss in fig_model.caption_issues)
+
+    # P1-7(b): Caption-only $B_c$, frequent-family site indices ($O_{j+1}$, $H_4$), and inverse ($\tau^{-1}$) exempted;
+    # genuine once-used $q_T$ still caught.
+    once_syms = {x.term for x in report.once_used_symbols_or_terms if x.kind == "symbol"}
+    assert "q_T" in once_syms
+    assert "B_c" not in once_syms
+    assert "O_{j+1}" not in once_syms
+    assert "H_4" not in once_syms
+    assert "\\tau^{-1}" not in once_syms
+
+    # P1-7(c): Display-math refresh (\Gamma) and same-line back-reference (\Omega) suppress reminder;
+    # unanchored \Xi still triggers SM_SYMBOL_REANCHOR_REMINDER.
+    reanchor_syms = {
+        a["symbol"] for a in report.sm_readability_alerts if a["kind"] == "SM_SYMBOL_REANCHOR_REMINDER"
+    }
+    assert "\\Xi" in reanchor_syms
+    assert "\\Gamma" not in reanchor_syms
+    assert "\\Omega" not in reanchor_syms
+
+
+def test_scanner_p1_coined_dedup_big_doc_scaling_and_report_caps(tmp_path: Path) -> None:
+    # Build >5,000-word manuscript + SM that exceeds all 4 report caps
+    filler_para = " ".join(["standard", "lattice", "spin", "model", "energy", "spectrum", "analysis", "method"] * 12)
+    alpha_tags = [
+        f"mod{chr(97 + (i // 26))}{chr(97 + (i % 26))}" for i in range(95)
+    ]
+    many_compounds = "\n".join(
+        f"We consider a {tag}-twisted coupling in setup {i}."
+        for i, tag in enumerate(alpha_tags, start=1)
+    )
+    main_dense_para = (
+        "In this setup we introduce $\\alpha$, $\\beta$, $\\gamma$, $\\delta$, $\\epsilon$, and $\\zeta$ "
+        "(with an extra aside here) and another aside (covering boundary phases) in a single very long sentence "
+        "that keeps stacking subordinate technical clauses and parameters across more than forty five prose words "
+        "without splitting into shorter causal steps for the reader."
+    )
+
+    main_tex = tmp_path / "main.tex"
+    main_tex.write_text(
+        r"""
+\documentclass[aps,prl,twocolumn]{revtex4-2}
+\begin{document}
+\section{Introduction}
+We analyze a parity-locked phase, another parity-locked sector, and a third parity-locked boundary.
+Here we test rare coupling twice: rare coupling appears again once.
+Here we test frequent twist four times: frequent twist, then frequent twist, and frequent twist, plus frequent twist.
+"""
+        + "\n"
+        + main_dense_para
+        + "\n\n"
+        + many_compounds
+        + "\n\n"
+        + "\n\n".join(f"{filler_para} {k}." for k in range(55))
+        + r"""
+\end{document}
+""",
+        encoding="utf-8",
+    )
+
+    # SM with >65 dense/long paragraphs and >85 paragraph walls to exercise caps + priority sorting
+    sm_paras: list[str] = []
+    for i in range(1, 66):
+        sm_paras.append(
+            f"Paragraph {i} introduces \\emph{{mode term {i}}}, \\emph{{sector index {i}}}, \\emph{{phase factor {i}}}, "
+            f"\\emph{{cutoff rule {i}}} (with auxiliary bound {i}) and (with boundary check {i}) in a compact SM "
+            "derivation paragraph that exceeds the concept density threshold."
+        )
+    for i in range(1, 86):
+        sm_paras.append(
+            f"Wall paragraph {i} contains a very long single SM sentence that intentionally exceeds fifty eight "
+            "prose words by repeating clear technical prose and listing multiple numerical parameters across the "
+            "lattice without inserting any sentence break between distinct derivation steps so both sentence load "
+            "and paragraph wall triggers fire reliably "
+            + " ".join(["auxiliary"] * 120)
+            + "."
+        )
+    sm_tex = tmp_path / "supplement.tex"
+    sm_tex.write_text(
+        r"""
+\documentclass[aps,prl,onecolumn]{revtex4-2}
+\renewcommand{\thesection}{S\arabic{section}}
+\begin{document}
+\section{Long SM Section}\label{sm:long}
+"""
+        + "\n\n".join(sm_paras)
+        + "\n\\end{document}\n",
+        encoding="utf-8",
+    )
+
+    report, _ = scan_paper(main_tex, sm_tex=sm_tex)
+
+    # P1-5: unpackable_compound term NOT duplicated in coined_physics_term
+    parity_cats = {j.category for j in report.jargon_findings if j.term.lower() == "parity-locked"}
+    assert "unpackable_compound" in parity_cats
+    assert "coined_physics_term" not in parity_cats
+
+    # P1-5: Large manuscript (>=5000w) suppresses 2x repeated_bigram while retaining >=4x repeated_bigram
+    # (check via direct _scan_jargon_and_rules helper before 80-cap or via total count)
+    import asr.scanner as scanner_mod
+
+    visited: set[Path] = set()
+    fs: list[str] = []
+    mi: list[str] = []
+    st = {"region": "preamble", "paragraph_id": 1, "para_has_content": False}
+    lines = scanner_mod._expand_tex_file(
+        main_tex, root_dir=tmp_path, default_region="main", visited=visited, files_scanned=fs, missing_includes=mi, state=st
+    )
+    all_jargon = scanner_mod._scan_jargon_and_rules(lines, None)
+    coined_terms = {j.term.lower() for j in all_jargon if j.category == "coined_physics_term"}
+    assert "frequent twist" in coined_terms
+    assert "rare coupling" not in coined_terms
+    freq_item = next(j for j in all_jargon if j.category == "coined_physics_term" and j.term.lower() == "frequent twist")
+    assert freq_item.locations and freq_item.locations[0].startswith("main.tex:")
+
+    # P1-5: Report caps enforced while full totals preserved in structure_summary; Main alerts prioritized first
+    assert len(report.jargon_findings) == 80
+    assert report.structure_summary["total_jargon_findings"] > 80
+    assert len(report.paragraph_load_alerts) == 60
+    assert report.structure_summary["total_paragraph_load_alerts"] > 60
+    assert report.paragraph_load_alerts[0]["region"] == "main"
+    assert len(report.sentence_load_alerts) == 60
+    assert report.structure_summary["total_sentence_load_alerts"] > 60
+    assert report.sentence_load_alerts[0]["region"] == "main"
+    assert len(report.sm_readability_alerts) == 80
+    assert report.structure_summary["total_sm_readability_alerts"] > 80
+
+
+def test_scanner_three_track_cumulative_density_sm_forgetting_and_remediation(tmp_path: Path) -> None:
+    main_tex = tmp_path / "main.tex"
+    main_tex.write_text(
+        r"""
+\documentclass[aps,prl,twocolumn]{revtex4-2}
+\begin{document}
+\begin{abstract}
+We study a spin chain with parameters $\alpha$, $\beta$, $\gamma$, $\delta$, and $\epsilon$.
+\end{abstract}
+\maketitle
+\section{Introduction}
+We first establish the lattice coupling parameters $\alpha$, $\beta$, $\gamma$, $\delta$, and $\epsilon$ together with a one-off auxiliary constant $q_T$ (which fixes the open boundary condition). In this opening paragraph we summarize how these couplings control the low-energy spectrum across the finite chain.
+
+\begin{equation}
+\zeta = \alpha + \beta .
+\end{equation}
+
+In the second paragraph we reuse $\alpha$, $\beta$, $\gamma$, $\delta$, and $\zeta$ to compare numerical eigenvalues across several system sizes and verify stable convergence without introducing any new notation or crowded parentheticals.
+
+Although the renormalization of the effective coupling remains perturbative, whereas the boundary stabilization of the excitation spectrum fails whenever non-local fluctuations dominate, the classification of the symmetry reduction of the ground state subspace depends on microscopic lattice disorder; however, because finite-size crossover scaling alters the asymptotic decay rate, the determination of the critical exponent requires careful extrapolation, leading to systematic uncertainty.
+\end{document}
+""",
+        encoding="utf-8",
+    )
+
+    sm_spacer = " ".join(["derivation"] * 1250)
+    sm_tex = tmp_path / "supplement.tex"
+    sm_tex.write_text(
+        r"""
+\documentclass[aps,prl,onecolumn]{revtex4-2}
+\renewcommand{\thesection}{S\arabic{section}}
+\begin{document}
+\section{SM Analysis}\label{sm:ana}
+Early in the supplement we reuse $\alpha$, $\beta$, $\gamma$, $\delta$, $\epsilon$, and $\zeta$ in plain prose with clear explanations across two straightforward sentences so the reader can follow every step effortlessly.
+
+"""
+        + sm_spacer
+        + r"""
+
+After a long derivation gap we simultaneously bring back $\alpha$, $\beta$, $\gamma$, $\delta$, $\epsilon$, and $\zeta$ together with \emph{sector folding} (holding fixed boundary flux) and (tracking odd-length chains) to evaluate the asymptotic limit in compact form.
+\end{document}
+""",
+        encoding="utf-8",
+    )
+
+    report, _ = scan_paper(main_tex, sm_tex=sm_tex)
+
+    main_para_alerts = [a for a in report.paragraph_load_alerts if a["region"] == "main"]
+    # Main para 1 (Abstract must NOT pre-warm Main -> fires novel_concept_load) and para 3 (Track 3 pure-English) fire;
+    # Main para 2 (benign reuse of prior prose + display-math \zeta) must NOT fire!
+    assert len(main_para_alerts) == 2
+
+    p1_alert = next(a for a in main_para_alerts if "novel_concept_load" in a["trigger_reasons"])
+    assert p1_alert["novel_symbols_count"] >= 5
+    assert "remediation" in p1_alert
+    assert "culprit_sentence_index" in p1_alert["remediation"]
+    assert "q_T" in p1_alert["remediation"].get("offload_symbols", [])
+
+    p3_alert = next(a for a in main_para_alerts if "prose_cognitive_load" in a["trigger_reasons"])
+    assert p3_alert["prose_cognitive_load"] >= 4.5
+    assert "remediation" in p3_alert
+    assert "simplify_dense_prose_clauses" in p3_alert["remediation"].get("recommended_actions", [])
+
+    # SM: early reuse para (offset 0) does NOT fire; post-1250w para fires with reintroduced_symbols_count >= 5
+    sm_para_alerts = [a for a in report.paragraph_load_alerts if a["region"] == "supplement"]
+    assert len(sm_para_alerts) == 1
+    assert sm_para_alerts[0]["reintroduced_symbols_count"] >= 5
+    assert "novel_concept_load" in sm_para_alerts[0]["trigger_reasons"]
+    assert "remediation" in sm_para_alerts[0]
+
+    # Sentence load alerts carry lightweight culprit_sentence_index & culprit_sentence_snippet without full remediation
+    assert len(report.sentence_load_alerts) >= 1
+    for sa in report.sentence_load_alerts:
+        assert isinstance(sa["culprit_sentence_index"], int)
+        assert isinstance(sa["culprit_sentence_snippet"], str) and sa["culprit_sentence_snippet"]
+        assert "remediation" not in sa
+
+
+

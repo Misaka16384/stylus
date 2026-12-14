@@ -403,3 +403,298 @@ def test_mentor_lint_phase15_advisory_checks_and_auto_profile() -> None:
     assert resolve_lint_profile("auto", text="\\appendix\n\\section{Details}") == "sm_appendix"
 
 
+def test_concept_density_three_tracks_reintroduced_and_prior_vs_exempt() -> None:
+    from asr.mentor_lint import compute_concept_density
+
+    # 1. Benign reuse of 4 already-defined symbols passes cleanly (Track 1 = 0 novel, Track 2 < 8)
+    benign_reuse = (
+        r"In the ordered regime, the Hamiltonian $H$ on a chain of length $L$ with coupling $J$ "
+        r"exhibits a finite gap controlled by $\Delta$ across all system sizes we simulate. "
+        r"The numerical eigenvalues converge rapidly with bond dimension and match the analytical "
+        r"strong-coupling expansion within statistical uncertainty throughout the scanned phase boundary."
+    )
+    prior_basic = {"H", "L", "J", r"\Delta"}
+    d_benign = compute_concept_density(
+        benign_reuse, is_raw_latex=True, profile="prl_main", prior_symbols=prior_basic
+    )
+    assert d_benign["triggered"] is False
+    assert d_benign["novel_symbols_count"] == 0
+    assert d_benign["reused_symbols_count"] == 4
+    assert d_benign["active_symbols_count"] == 4
+    assert d_benign["trigger_reasons"] == []
+
+    # 2. Track 2 (`active_symbol_crowding`): 9 ALREADY-DEFINED symbols crammed into ~58w fires
+    #    even though novel_symbols_count == 0!
+    crowded_reuse = (
+        r"Comparing $H$, $L$, $J$, $\Delta$, $\xi$, $\Omega$, $T$, $S$, and $\chi$ simultaneously, "
+        r"we find that increasing $J$ suppresses $\Delta$ while $\xi$ diverges and $\Omega$ changes sign "
+        r"as $T$ approaches the transition, leaving $S$ and $\chi$ sensitive to $L$ across the finite-size "
+        r"window of our numerical calculations."
+    )
+    prior_nine = {"H", "L", "J", r"\Delta", r"\xi", r"\Omega", "T", "S", r"\chi"}
+    d_crowd = compute_concept_density(
+        crowded_reuse, is_raw_latex=True, profile="prl_main", prior_symbols=prior_nine
+    )
+    assert d_crowd["novel_symbols_count"] == 0
+    assert d_crowd["reused_symbols_count"] == 9
+    assert d_crowd["active_symbols_count"] == 9
+    assert d_crowd["active_symbol_crowding_triggered"] is True
+    assert d_crowd["triggered"] is True
+    assert "active_symbol_crowding" in d_crowd["trigger_reasons"]
+    assert "novel_concept_load" not in d_crowd["trigger_reasons"]
+
+    # 3. `exempt_symbols` (static .asr-rules.yaml whitelist) excludes stems from BOTH novel & active,
+    #    whereas `prior_symbols` keeps them visible in active_symbols_count (and overrides merged rules.known_symbols).
+    merged_rules = ProjectRules(known_symbols=sorted(prior_nine | {"Z"}))
+    d_ctx_prior = compute_concept_density(
+        crowded_reuse,
+        is_raw_latex=True,
+        rules=merged_rules,
+        profile="prl_main",
+        prior_symbols=prior_nine,
+    )
+    assert d_ctx_prior["novel_symbols_count"] == 0
+    assert d_ctx_prior["active_symbols_count"] == 9
+    assert d_ctx_prior["active_symbol_crowding_triggered"] is True
+
+    d_exempt = compute_concept_density(
+        crowded_reuse,
+        is_raw_latex=True,
+        profile="prl_main",
+        prior_symbols=set(),
+        exempt_symbols=prior_nine,
+    )
+    assert d_exempt["novel_symbols_count"] == 0
+    assert d_exempt["active_symbols_count"] == 0
+    assert d_exempt["active_symbol_crowding_triggered"] is False
+
+    # 4. SM 1200w long-gap reintroduction weight = 0.5
+    sm_reintro_para = (
+        r"Returning to the effective operator $H$ parameterized by $\alpha$, $\beta$, $\gamma$, "
+        r"$\delta$, $\epsilon$, $\zeta$, $\eta$, $\theta$, and $\kappa$, we evaluate "
+        r"the matrix elements in the projected subspace and verify that the subleading terms vanish "
+        r"identically at leading order in the inverse system size while preserving all lattice symmetries."
+    )
+    reintro_set = {"H", r"\alpha", r"\beta", r"\gamma", r"\delta", r"\epsilon", r"\zeta", r"\eta", r"\theta"}
+    d_sm_re = compute_concept_density(
+        sm_reintro_para,
+        is_raw_latex=True,
+        profile="sm_appendix",
+        prior_symbols=reintro_set,
+        reintroduced_symbols=reintro_set,
+    )
+    # 1 novel (\kappa) + 0.5 * 9 reintroduced + 0 terms + 0 parens = 5.5 load (>= 5 and > 6.0/100w in ~58w)
+    assert d_sm_re["novel_symbols_count"] == 1
+    assert d_sm_re["reintroduced_symbols_count"] == 9
+    assert d_sm_re["reused_symbols_count"] == 0
+    assert d_sm_re["active_symbols_count"] == 10
+    assert d_sm_re["new_terms_count"] == 0
+    assert d_sm_re["concept_load"] == 5.5
+    assert "novel_concept_load" in d_sm_re["trigger_reasons"]
+
+
+def test_prose_cognitive_load_blind_spot_and_technical_deconfounding() -> None:
+    from asr.mentor_lint import analyze_prose_cognitive_load, compute_concept_density
+
+    # 1. Hard technical physics negatives (standard polysyllabic vocab, 3-4 word terms, math-def clauses) -> 0 FP
+    tech_clean = (
+        "Density matrix renormalization group simulations reveal a continuous transition between the "
+        "disordered and ordered phases in the transverse field Ising model. Although finite bond "
+        "dimensions round the susceptibility peak slightly, scaling the correlation length with system "
+        "size yields accurate critical exponents. These results agree closely with exact field-theory "
+        "predictions for the universality class."
+    )
+    math_def_clean = (
+        r"We study the one-dimensional transverse-field Ising chain governed by $H = -J \sum_j Z_j Z_{j+1} - h \sum_j X_j$, "
+        r"where $J > 0$ sets the ferromagnetic exchange and $h$ denotes the transverse field. "
+        r"If $h < J$, the ground state breaks spin-flip symmetry spontaneously. "
+        r"When $h > J$, the system enters a gapped paramagnetic phase."
+    )
+    rep_tech = lint_physics_prose(tech_clean, is_raw_latex=True, profile="prl_main")
+    assert not any(it.rule_id == "CONCEPT_DENSITY_ALERT" for it in rep_tech.issues)
+    assert rep_tech.metrics["prose_load_triggered"] is False
+
+    # Math-definition clauses ("where $J > 0$...", "If $h < J$,") must NOT trigger Track 3 prose load
+    rep_math = lint_physics_prose(
+        math_def_clean,
+        is_raw_latex=True,
+        profile="prl_main",
+        prior_symbols={"H", "J", "Z", "X"},
+    )
+    assert not any(it.rule_id == "CONCEPT_DENSITY_ALERT" for it in rep_math.issues)
+    assert rep_math.metrics["prose_load_triggered"] is False
+    assert float(rep_math.metrics["prose_clause_turns"]) == 0.0
+
+    # 2. Pure-English 0-math / 0-paren / 0-hyphen clause-overload blind spot -> Track 3 fires!
+    clause_overload = (
+        "Although local symmetries constrain bulk spectra, whereas nonlocal dualities permute boundary sectors, "
+        "the ground state remains gapped unless competing couplings soften the mode; moreover, whenever disorder "
+        "breaks translation invariance, this protection fails."
+    )
+    rep_clause = lint_physics_prose(clause_overload, is_raw_latex=True, profile="prl_main")
+    assert rep_clause.metrics["new_symbols_count"] == 0
+    assert rep_clause.metrics["new_terms_count"] == 0
+    assert rep_clause.metrics["prose_paren_pairs"] == 0
+    assert rep_clause.metrics["prose_load_triggered"] is True
+    assert "prose_cognitive_load" in rep_clause.metrics["concept_density_trigger_reasons"]
+    assert any(it.rule_id == "CONCEPT_DENSITY_ALERT" for it in rep_clause.issues)
+    assert rep_clause.remediation is not None
+    assert "simplify_dense_prose_clauses" in (rep_clause.remediation.get("recommended_actions") or [])
+
+    # 3. Pure-English 0-math / 0-paren / 0-hyphen bureaucratic nominalization & 5+ noun stack -> Track 3 fires!
+    nominal_overload = (
+        "The realization of nonperturbative boundary topological defect condensation requires the stabilization "
+        "of finite temperature collective quasiparticle scattering channels. Consequently, the suppression of "
+        "short wavelength longitudinal magnetization fluctuation amplitudes enables the emergence of anisotropic "
+        "interlayer spin exchange frustration mechanisms across the phase diagram."
+    )
+    d_nom = compute_concept_density(nominal_overload, is_raw_latex=True, profile="prl_main")
+    assert d_nom["prose_load_triggered"] is True
+    assert d_nom["prose_nominal_stacks"] >= 4
+    assert "prose_cognitive_load" in d_nom["trigger_reasons"]
+
+    # 4. Dual profile: moderate dense prose fires in prl_main (7.5/4.5) but passes sm_appendix (9.5/6.0)
+    borderline_prose = (
+        "Although mean-field theory predicts an ordered state, whereas fluctuations shift the boundary "
+        "unless coupling increases, the numerical phase diagram remains smooth across the scanned window. "
+        "We compare finite chains against infinite extrapolations and observe steady convergence in every "
+        "observable measured throughout the entire parameter range of this calculation."
+    )
+    p_prl = analyze_prose_cognitive_load(borderline_prose, profile="prl_main")
+    p_sm = analyze_prose_cognitive_load(borderline_prose, profile="sm_appendix")
+    assert p_prl["prose_density_cap"] == 7.5
+    assert p_sm["prose_density_cap"] == 9.5
+    assert p_sm["triggered"] is False
+
+
+def test_lint_physics_prose_single_mask_call_and_rules_strip_latex_commands(monkeypatch) -> None:
+    import asr.masker as masker_mod
+    import asr.mentor_lint as ml_mod
+    import asr.rules as rules_mod
+    from asr.masker import mask_text as real_mask_text
+    from asr.rules import detect_coined_physics_terms
+
+    # 1. `rules.detect_coined_physics_terms` strips residual LaTeX commands (\item, \begin, \end, \label)
+    env_text = (
+        r"\begin{enumerate}"
+        r"\item \label{it:one} The ground state preserves parity."
+        r"\item \label{it:two} The excited state preserves parity."
+        r"\end{enumerate}"
+    )
+    coined_hits = detect_coined_physics_terms(env_text, is_raw_latex=True, min_repeats=2)
+    coined_norms = {h["normalized"] for h in coined_hits}
+    assert not any(
+        tok in norm.split()
+        for norm in coined_norms
+        for tok in ("item", "label", "begin", "end", "enumerate")
+    )
+
+    # 2. `lint_physics_prose` invokes `mask_text` at most ONCE (even with is_abstract=True & remediation!)
+    calls = {"n": 0}
+
+    def counting_mask_text(*args, **kwargs):
+        calls["n"] += 1
+        return real_mask_text(*args, **kwargs)
+
+    monkeypatch.setattr(masker_mod, "mask_text", counting_mask_text)
+    monkeypatch.setattr(ml_mod, "mask_text", counting_mask_text)
+    monkeypatch.setattr(rules_mod, "mask_text", counting_mask_text)
+
+    sample = (
+        r"We introduce the local operator $\rho_*$, the shallow circuit $\tilde{\alpha}_R$, "
+        r"the charge $q_T$, the boundary potential $V_R$, and the invariant $\mathcal{Q}$ "
+        r"(which acts on the cut subspace) to characterize the \emph{edge twist} across the lattice."
+    )
+    rep = lint_physics_prose(sample, is_raw_latex=True, profile="prl_main", is_abstract=True)
+    assert calls["n"] == 1
+    assert rep.remediation is not None
+
+    # Passing a pre-computed `mask_res` invokes `mask_text` ZERO additional times
+    pre_masked = real_mask_text(sample, mask_numbers=True, preserve_comments=True)
+    calls["n"] = 0
+    rep2 = lint_physics_prose(
+        sample, is_raw_latex=True, profile="prl_main", is_abstract=True, mask_res=pre_masked
+    )
+    assert calls["n"] == 0
+    assert rep2.metrics["concept_load"] == rep.metrics["concept_load"]
+    assert rep2.metrics["prose_cognitive_load"] == rep.metrics["prose_cognitive_load"]
+
+
+def test_prose_en_dash_exemptions_and_masked_remediation_zero_remask(monkeypatch) -> None:
+    import asr.density_remediation as dr_mod
+    import asr.masker as masker_mod
+    import asr.mentor_lint as ml_mod
+    import asr.rules as rules_mod
+    from asr.masker import mask_text as real_mask_text
+    from asr.mentor_lint import analyze_prose_cognitive_load
+
+    # 1. Blocker 3: LaTeX en-dash `--` in eponyms and reference ranges must NOT count as clause pivots
+    en_dash_clean = (
+        r"The Lieb--Schultz--Mattis theorem and Kramers--Wannier duality constrain Eqs.~(1)--(3), "
+        r"Eqs.~\eqref{eq:a}--\eqref{eq:c}, and Figs.~1--3 across the entire one-dimensional spin chain."
+    )
+    rep_en = lint_physics_prose(en_dash_clean, is_raw_latex=True, profile="prl_main")
+    assert rep_en.metrics["prose_load_triggered"] is False
+    assert float(rep_en.metrics["prose_clause_turns"]) == 0.0
+    assert not any(it.rule_id == "CONCEPT_DENSITY_ALERT" for it in rep_en.issues)
+
+    # Spaced ` -- `, LaTeX em-dash `---`, semicolon `;`, and Unicode em-dash `—` still count
+    heavy_punct_probe = (
+        "The gap closes -- signaling criticality; meanwhile the spectrum splits---removing degeneracy "
+        "and altering edge transport\u2014which confirms the transition."
+    )
+    p_heavy = analyze_prose_cognitive_load(heavy_punct_probe, profile="prl_main")
+    assert p_heavy["prose_logic_pivots"] >= 4
+
+    # 2. Blocker 2: `is_raw_latex=False` (already masked) must NEVER call `mask_text` inside
+    #    remediation and must NOT truncate literal `%` characters
+    calls = {"n": 0}
+
+    def counting_mask_text(*args, **kwargs):
+        calls["n"] += 1
+        return real_mask_text(*args, **kwargs)
+
+    monkeypatch.setattr(masker_mod, "mask_text", counting_mask_text)
+    monkeypatch.setattr(ml_mod, "mask_text", counting_mask_text)
+    monkeypatch.setattr(rules_mod, "mask_text", counting_mask_text)
+    monkeypatch.setattr(dr_mod, "mask_text", counting_mask_text)
+
+    masked_with_percent = (
+        "The measured error stays below 10% (evaluated across every finite lattice size we simulate) "
+        "and agrees within 5% (matching the perturbative expansion at weak coupling) across the full sweep."
+    )
+    rep_masked = lint_physics_prose(masked_with_percent, is_raw_latex=False, profile="prl_main")
+    assert calls["n"] == 0
+    assert rep_masked.remediation is not None
+    assert int(rep_masked.remediation["culprit_load"]["words"]) >= 20
+    assert int(rep_masked.remediation["culprit_load"]["parens"]) == 2
+
+    # 3. Blocker 1: `lint_physics_prose` forwards `exempt_symbols` to `build_density_remediation` so
+    #    Track 2 crowding under `--context` (merged `rules.known_symbols` + `prior_symbols` + `exempt_symbols=set()`)
+    #    retains all active symbols in `remediation["culprit_load"]["symbols"]`.
+    crowded_reuse = (
+        r"Comparing $H$, $L$, $J$, $\Delta$, $\xi$, $\Omega$, $T$, $S$, and $\chi$ simultaneously, "
+        r"we find that increasing $J$ suppresses $\Delta$ while $\xi$ diverges and $\Omega$ changes sign "
+        r"as $T$ approaches the transition, leaving $S$ and $\chi$ sensitive to $L$ across the finite-size "
+        r"window of our numerical calculations."
+    )
+    prior_nine = {"H", "L", "J", r"\Delta", r"\xi", r"\Omega", "T", "S", r"\chi"}
+    merged_rules = ProjectRules(known_symbols=sorted(prior_nine))
+    calls["n"] = 0
+    rep_crowd = lint_physics_prose(
+        crowded_reuse,
+        is_raw_latex=True,
+        rules=merged_rules,
+        profile="prl_main",
+        prior_symbols=prior_nine,
+        exempt_symbols=set(),
+    )
+    assert calls["n"] == 1
+    assert rep_crowd.metrics["active_symbol_crowding_triggered"] is True
+    assert rep_crowd.remediation is not None
+    assert int(rep_crowd.remediation["culprit_load"]["symbols"]) == 9
+
+
+
+
+

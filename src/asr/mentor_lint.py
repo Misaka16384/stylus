@@ -21,11 +21,12 @@ import re
 from dataclasses import asdict, dataclass, field
 from typing import Any
 
-from asr.masker import PLACEHOLDER_RE, mask_text
+from asr.masker import PLACEHOLDER_RE, MaskResult, mask_text
 from asr.rules import (
     STANDARD_HYPHEN_TERMS,
     STANDARD_PHYSICS_PHRASES,
     ProjectRules,
+    _symbol_base_stem,
     check_abstract_symbol_budget,
     detect_coined_physics_terms,
     extract_prose_symbol_stems,
@@ -268,6 +269,7 @@ class MentorLintReport:
     issue_count: int
     issues: list[MentorLintIssue] = field(default_factory=list)
     metrics: dict[str, object] = field(default_factory=dict)
+    remediation: dict[str, Any] | None = None
 
     def to_dict(self) -> dict:
         return asdict(self)
@@ -551,11 +553,14 @@ def analyze_sentence_load(
     *,
     is_raw_latex: bool = True,
     profile: str = "prl_main",
+    mask_res: MaskResult | None = None,
 ) -> dict[str, Any]:
     """Compute per-sentence word counts and non-ref prose parenthetical density (`SENTENCE_LOAD_METRICS`)."""
     resolved = resolve_lint_profile(profile, text=text)
     raw = text.replace("\r\n", "\n").replace("\r", "\n").strip()
-    if is_raw_latex:
+    if mask_res is not None:
+        masked = re.sub(r"<COMMENT_[1-9]\d*>", "", mask_res.masked).strip()
+    elif is_raw_latex:
         mres = mask_text(raw, mask_numbers=True, preserve_comments=False)
         masked = mres.masked
     else:
@@ -608,6 +613,256 @@ def analyze_sentence_load(
     }
 
 
+# ---------------------------------------------------------------------------
+# Track 3: Pure-English Cognitive Load (`analyze_prose_cognitive_load`)
+# ---------------------------------------------------------------------------
+
+# Closed-class function words + common finite academic verbs so noun-phrase stacks
+# (`len >= 5` unexpanded content tokens) never bridge across verbs or clause connectors.
+_PROSE_FUNCTION_WORDS: frozenset[str] = frozenset(
+    {
+        # Determiners & pronouns
+        "a", "an", "the", "this", "that", "these", "those", "my", "our", "your", "his", "her", "its", "their",
+        "i", "we", "you", "he", "she", "it", "they", "me", "us", "him", "them", "myself", "ourselves", "itself", "themselves",
+        "each", "every", "either", "neither", "some", "any", "no", "none", "all", "both", "many", "much", "few", "several",
+        "other", "another", "such", "own", "same", "one", "two", "three", "four", "five",
+        # Prepositions
+        "in", "on", "at", "to", "for", "of", "with", "by", "from", "into", "onto", "upon", "over", "under", "above", "below",
+        "between", "among", "through", "throughout", "across", "along", "around", "near", "beyond", "within", "without",
+        "against", "toward", "towards", "during", "before", "after", "since", "until", "till", "via", "per", "about", "as",
+        "like", "unlike", "despite", "except", "besides", "off", "out", "up", "down",
+        # Conjunctions & subordinators
+        "and", "or", "nor", "but", "yet", "so", "if", "unless", "whether", "while", "whereas", "although", "though",
+        "because", "when", "whenever", "where", "wherever", "wherein", "whereby", "than", "then",
+        "which", "who", "whom", "whose", "what", "whatever", "how", "however",
+        # Auxiliaries & modals
+        "be", "is", "am", "are", "was", "were", "been", "being",
+        "have", "has", "had", "having", "do", "does", "did", "doing", "done",
+        "can", "could", "may", "might", "must", "shall", "should", "will", "would",
+        # Common adverbs & discourse markers
+        "not", "never", "only", "just", "also", "even", "still", "already", "always", "often", "here", "there", "now", "thus",
+        "hence", "therefore", "moreover", "furthermore", "nevertheless", "nonetheless", "instead", "otherwise",
+        "consequently", "accordingly", "thereby", "meanwhile", "simultaneously", "similarly", "likewise", "conversely",
+        "additionally", "specifically", "finally", "first", "second", "third", "next", "well", "very", "too", "quite", "rather",
+        "almost", "nearly", "merely", "purely", "simply", "directly", "exactly", "precisely", "closely", "strongly", "weakly",
+        "slowly", "rapidly", "quickly", "smoothly", "sharply", "cleanly", "naturally", "readily", "easily", "partially",
+        "fully", "completely", "entirely", "strictly", "approximately", "roughly", "typically", "generally", "usually",
+        "frequently", "repeatedly", "systematically", "concurrently", "jointly", "together", "alone",
+        "away", "back", "forth", "outside", "inside", "elsewhere",
+        # High-frequency academic main verbs
+        "show", "shows", "showed", "shown", "find", "finds", "found", "give", "gives", "gave", "given",
+        "make", "makes", "made", "take", "takes", "took", "taken", "use", "uses", "used", "using",
+        "keep", "keeps", "kept", "hold", "holds", "held", "leave", "leaves", "left", "let", "lets",
+        "get", "gets", "got", "become", "becomes", "became", "remain", "remains", "remained", "stay", "stays", "stayed",
+        "seem", "seems", "appear", "appears", "occur", "occurs", "arise", "arises", "follow", "follows",
+        "lead", "leads", "led", "yield", "yields", "produce", "produces", "induce", "induces", "cause", "causes",
+        "drive", "drives", "drove", "force", "forces", "require", "requires", "need", "needs", "allow", "allows",
+        "enable", "enables", "permit", "permits", "prevent", "prevents", "forbid", "forbids", "suppress", "suppresses",
+        "enhance", "enhances", "increase", "increases", "decrease", "decreases", "reduce", "reduces", "grow", "grows",
+        "decay", "decays", "vanish", "vanishes", "diverge", "diverges", "converge", "converges", "scale", "scales",
+        "depend", "depends", "rely", "relies", "govern", "governs", "control", "controls", "determine", "determines",
+        "define", "defines", "describe", "describes", "capture", "captures", "predict", "predicts", "confirm", "confirms",
+        "reveal", "reveals", "indicate", "indicates", "suggest", "suggests", "imply", "implies", "reflect", "reflects",
+        "demonstrate", "demonstrates", "establish", "establishes", "verify", "verifies", "prove", "proves",
+        "clarify", "clarifies", "explain", "explains", "highlight", "highlights", "illustrate", "illustrates",
+        "distinguish", "distinguishes", "separate", "separates", "combine", "combines", "couple", "couples",
+        "connect", "connects", "map", "maps", "exchange", "exchanges", "transform", "transforms", "modify", "modifies",
+        "alter", "alters", "change", "changes", "shift", "shifts", "break", "breaks", "preserve", "preserves",
+        "maintain", "maintains", "restore", "restores", "destroy", "destroys", "create", "creates", "generate", "generates",
+        "form", "forms", "build", "builds", "develop", "develops", "obtain", "obtains", "extract", "extracts",
+        "compute", "computes", "evaluate", "evaluates", "measure", "measures", "observe", "observes", "detect", "detects",
+        "compare", "compares", "match", "matches", "agree", "agrees", "differ", "differs", "compete", "competes",
+        "dominate", "dominates", "exceed", "exceeds", "reach", "reaches", "approach", "approaches", "enter", "enters",
+        "persist", "persists", "survive", "survives", "fail", "fails", "resist", "resists", "act", "acts",
+        "host", "hosts", "carry", "carries", "bear", "bears", "contain", "contains", "include", "includes",
+        "involve", "involves", "incorporate", "incorporates", "provide", "provides", "offer", "offers",
+        "represent", "represents", "characterize", "characterizes", "classify", "classifies", "identify", "identifies",
+        "resolve", "resolves", "constrain", "constrains", "restrict", "restricts", "limit", "limits",
+        "obey", "obeys", "satisfy", "satisfies", "violate", "violates", "commute", "commutes",
+        "facilitate", "facilitates", "necessitate", "necessitates", "complicate", "complicates", "contaminate", "contaminates",
+        "disentangle", "disentangles", "guarantee", "guarantees", "infer", "infers", "conclude", "concludes",
+        "assume", "assumes", "treat", "treats", "consider", "considers", "study", "studies", "examine", "examines",
+        "test", "tests", "check", "checks", "prepare", "prepares", "track", "tracks", "probe", "probes",
+        "tune", "tunes", "adjust", "adjusts", "apply", "applies", "add", "adds", "remove", "removes", "lift", "lifts",
+        "open", "opens", "close", "closes", "split", "splits", "mix", "mixes", "hybridize", "hybridizes",
+        "condense", "condenses", "oscillate", "oscillates", "propagate", "propagates", "scatter", "scatters",
+        "relax", "relaxes", "thermalize", "thermalizes", "localize", "localizes", "dephase", "dephases",
+        "flatten", "flattens", "broaden", "broadens", "soften", "softens", "pin", "pins", "collapse", "collapses",
+        "absorb", "absorbs", "emit", "emits", "conduct", "conducts", "interact", "interacts", "behave", "behaves",
+        "equal", "equals", "cancel", "cancels", "balance", "balances", "vary", "varies", "shrink", "shrinks",
+        "melt", "melts", "halt", "halts", "arrest", "arrests", "trigger", "triggers", "lock", "locks",
+        "mimic", "mimics", "suffer", "suffers", "contact", "contacts", "align", "aligns", "lack", "lacks",
+        "exist", "exists", "extend", "extends", "span", "spans", "mediate", "mediates", "accelerate", "accelerates",
+        "misidentify", "misidentifies", "degrade", "degrades", "exclude", "excludes", "rule", "rules",
+        "signal", "signals", "reverse", "reverses", "mask", "masks", "obscure", "obscures", "intervene", "intervenes",
+        "transfer", "transfers", "stabilize", "stabilizes", "destabilize", "destabilizes",
+    }
+)
+
+# Math-definition clause exemptions (applied BEFORE stripping placeholders so routine
+# `"where $x$ is ..."` or sentence-initial `"If $g > g_c$,"` never inflate clause load).
+_PROSE_MATH_DEF_WHERE_RE = re.compile(
+    r"\bwhere\s+(?:the\s+(?:[A-Za-z\-]+\s+){0,3})?<MATH_\d+>",
+    re.IGNORECASE,
+)
+_PROSE_MATH_SIMPLE_COND_RE = re.compile(
+    r"^\s*(?:If|When|For)\s+(?:the\s+(?:[A-Za-z\-]+\s+){0,2})?<MATH_\d+>(?:[^,]{0,25}),",
+    re.IGNORECASE,
+)
+_PROSE_CAUSAL_RE = re.compile(
+    r"\b(?:because|since|therefore|thus|hence|consequently|thereby|whereby|so\s+that|"
+    r"inasmuch\s+as|owing\s+to|due\s+to|accordingly)\b",
+    re.IGNORECASE,
+)
+_PROSE_CONCESSIVE_RE = re.compile(
+    r"\b(?:although|though|even\s+though|whereas|while|however|nevertheless|nonetheless|"
+    r"yet|instead|rather\s+than|despite|in\s+spite\s+of|conversely|in\s+contrast|"
+    r"alternatively|unlike|on\s+the\s+other\s+hand)\b",
+    re.IGNORECASE,
+)
+_PROSE_CONDITIONAL_RE = re.compile(
+    r"\b(?:unless|provided(?:\s+that)?|assuming(?:\s+that)?|whenever|if|only\s+when|only\s+if|"
+    r"as\s+long\s+as|subject\s+to|except\s+when|otherwise|barring)\b",
+    re.IGNORECASE,
+)
+_PROSE_REL_PART_RE = re.compile(
+    r"\b(?:which|wherein|whereby|whose|whom|whether)\b|"
+    r"(?:,\s*(?:leading|resulting|yielding|giving|inducing|producing|implying|ensuring|"
+    r"preventing|allowing|enabling|forcing|requiring|reflecting|indicating|revealing|"
+    r"leaving|rendering|causing|driving|breaking|preserving|violating|maintaining|"
+    r"generating|suppressing|enhancing|altering|shifting|confirming|combining|balancing)\b)",
+    re.IGNORECASE,
+)
+_PROSE_WHERE_RE = re.compile(r"\bwhere\b", re.IGNORECASE)
+_PROSE_HEAVY_PUNCT_RE = re.compile(r";|---|(?<=\s)--(?=\s)|\u2014")
+_PROSE_PH_RANGE_DASH_RE = re.compile(r"(?<=>)--(?=<)")
+_PROSE_MULTIWORD_ENUM_RE = re.compile(
+    r"(?:[A-Za-z][A-Za-z\-']+\s+[A-Za-z][A-Za-z\-']+(?:\s+[A-Za-z][A-Za-z\-']+){0,3},\s+){2,}"
+    r"(?:and|or)\s+[A-Za-z][A-Za-z\-']+\s+[A-Za-z][A-Za-z\-']+",
+    re.IGNORECASE,
+)
+_PROSE_BUREAU_NOM_RE = re.compile(
+    r"\bthe\s+[a-z]{4,}(?:tion|sion|ment|ance|ence|ity|ness)\s+of\b",
+    re.IGNORECASE,
+)
+_PROSE_OF_CHAIN_RE = re.compile(
+    r"\bof\s+(?:the\s+|a\s+|an\s+)?(?:[A-Za-z][A-Za-z\-']+\s+){1,6}of\b",
+    re.IGNORECASE,
+)
+
+
+def analyze_prose_cognitive_load(
+    masked_prose: str,
+    *,
+    profile: str = "prl_main",
+) -> dict[str, Any]:
+    """Compute math-deconfounded pure-English cognitive load (`prose_cognitive_load`).
+
+    Zero-GPU, pure-stdlib, accepts already-masked text (zero extra `mask_text` calls).
+    Combines two orthogonal readability axes:
+      - Axis 1 (propositional / clause turns): causal/concessive/conditional pivots + `;`/`—`
+        + non-math-defining subordinators/participial tack-ons + 1.5 * multi-word 3+ enumerations.
+      - Axis 2 (nominalization & jammed noun stacks): bureaucratic `"the ...tion of"` / `"of...of"`
+        chains + 1.5 * consecutive unexpanded content-word runs of length >= 5 (sparing standard
+        3-4 word physics terms like `"density matrix renormalization group"`).
+    """
+    resolved = resolve_lint_profile(profile, text=masked_prose)
+    cleaned = re.sub(r"<COMMENT_[1-9]\d*>", "", masked_prose.replace("\r\n", "\n").replace("\r", "\n"))
+    cleaned = _HEADING_CMD_STRIP_RE.sub(" ", cleaned).strip()
+    sents_masked = split_prose_sentences_for_lint(cleaned)
+
+    prose_word_count = 0
+    sent_clauses: list[float] = []
+    total_pivots = 0
+    total_subords = 0
+    total_enums = 0
+    total_bureau = 0
+    stack5_count = 0
+
+    for sm in sents_masked:
+        s_deconf = _PROSE_MATH_DEF_WHERE_RE.sub(" ", sm)
+        s_deconf = _PROSE_MATH_SIMPLE_COND_RE.sub(" ", s_deconf)
+        # Collapse placeholder-to-placeholder range en-dashes (`<REF_1>--<REF_2>`) before spacing placeholders
+        s_deconf = _PROSE_PH_RANGE_DASH_RE.sub(" ", s_deconf)
+
+        # Keep `_PH_` as an explicit chunk boundary so math spans never bridge adjacent words into fake noun stacks
+        s_ph = PLACEHOLDER_RE.sub(" _PH_ ", s_deconf)
+        s_ph = re.sub(r"\\(?:emph|textbf|textit|textrm|textsl|textsc)\{([^{}]*)\}", r"\1", s_ph)
+        s_ph = re.sub(r"\\[A-Za-z]+\*?", " ", s_ph)
+        s_clean = re.sub(r"\s+", " ", s_ph.replace("_PH_", " ")).strip()
+        if not s_clean:
+            continue
+
+        words = re.findall(r"[A-Za-z]+(?:-[A-Za-z]+)*", s_clean)
+        prose_word_count += len(words)
+
+        c_piv = (
+            len(_PROSE_CAUSAL_RE.findall(s_clean))
+            + len(_PROSE_CONCESSIVE_RE.findall(s_clean))
+            + len(_PROSE_CONDITIONAL_RE.findall(s_clean))
+            + len(_PROSE_HEAVY_PUNCT_RE.findall(s_clean))
+        )
+        c_sub = len(_PROSE_REL_PART_RE.findall(s_clean)) + len(_PROSE_WHERE_RE.findall(s_clean))
+        c_en = len(_PROSE_MULTIWORD_ENUM_RE.findall(s_clean))
+
+        sent_clauses.append(1.0 + c_piv + c_sub + c_en)
+        total_pivots += c_piv
+        total_subords += c_sub
+        total_enums += c_en
+
+        total_bureau += len(_PROSE_BUREAU_NOM_RE.findall(s_clean)) + len(_PROSE_OF_CHAIN_RE.findall(s_clean))
+
+        chunks = re.split(r"(?:[,;:()\[\]\u2014]+|--+|_PH_)", s_ph)
+        for ch in chunks:
+            toks = re.findall(r"[A-Za-z]+(?:-[A-Za-z]+)*", ch)
+            run_len = 0
+            for tok in toks:
+                tl = tok.lower()
+                if tl in _PROSE_FUNCTION_WORDS or len(tl) <= 1:
+                    if run_len >= 5:
+                        stack5_count += 1
+                    run_len = 0
+                else:
+                    run_len += 1
+            if run_len >= 5:
+                stack5_count += 1
+
+    clause_turns = round(total_pivots + total_subords + 1.5 * total_enums, 2)
+    nominal_stacks = total_bureau + stack5_count
+    prose_load = round(clause_turns + total_bureau + 1.5 * stack5_count, 2)
+    prose_dens = round(100.0 * prose_load / max(prose_word_count, 1), 2)
+    max_sent_clauses = round(max(sent_clauses, default=1.0), 2)
+
+    if resolved == "sm_appendix":
+        prose_density_cap, prose_load_cap = 9.5, 6.0
+    else:
+        prose_density_cap, prose_load_cap = 7.5, 4.5
+
+    triggered = (
+        prose_word_count >= 25
+        and prose_dens >= prose_density_cap
+        and prose_load >= prose_load_cap
+    )
+
+    return {
+        "profile": resolved,
+        "prose_word_count": prose_word_count,
+        "prose_clause_turns": clause_turns,
+        "prose_logic_pivots": total_pivots,
+        "prose_subords": total_subords,
+        "prose_enums": total_enums,
+        "prose_bureau_noms": total_bureau,
+        "prose_noun_stacks": stack5_count,
+        "prose_nominal_stacks": nominal_stacks,
+        "prose_cognitive_load": prose_load,
+        "prose_density_per_100w": prose_dens,
+        "prose_density_cap": prose_density_cap,
+        "prose_load_cap": prose_load_cap,
+        "max_sentence_clauses": max_sent_clauses,
+        "triggered": triggered,
+    }
+
+
 def compute_concept_density(
     text: str,
     *,
@@ -615,20 +870,39 @@ def compute_concept_density(
     rules: ProjectRules | None = None,
     known_acronyms: set[str] | None = None,
     profile: str = "prl_main",
+    prior_symbols: set[str] | None = None,
+    reintroduced_symbols: set[str] | None = None,
+    exempt_symbols: set[str] | None = None,
+    mask_res: MaskResult | None = None,
 ) -> dict[str, Any]:
-    """Compute paragraph cognitive load metrics (`CONCEPT_DENSITY_ALERT`)."""
+    """Compute unified three-track paragraph cognitive load metrics (`CONCEPT_DENSITY_ALERT`).
+
+    Track 1 (`novel_concept_load`): newly introduced symbol stems (+ 0.5 * SM long-gap
+    reintroduced symbols) + explicit/coined terms + prose parenthetical pairs.
+    Track 2 (`active_symbol_crowding`): total simultaneous non-exempt symbols in one paragraph
+    (catches paragraphs juggling >=8 / >=10 already-defined symbols in tight prose).
+    Track 3 (`prose_cognitive_load`): pure-English logical-turn, bureaucratic nominalization,
+    and 5+ content-word stack load (closes the 0-formula / 0-parenthetical blind spot).
+    """
     resolved = resolve_lint_profile(profile, text=text)
     raw = text.replace("\r\n", "\n").replace("\r", "\n").strip()
-    raw_no_head = _HEADING_CMD_STRIP_RE.sub(" ", raw)
 
-    if is_raw_latex:
+    if mask_res is not None:
+        masked_no_cmt = re.sub(r"<COMMENT_[1-9]\d*>", "", mask_res.masked)
+        prose = _HEADING_CMD_STRIP_RE.sub(" ", masked_no_cmt)
+        present_math_phs = set(re.findall(r"<(?:MATH|DMATH)_[1-9]\d*>", prose))
+        raw_math_items = [
+            v for k, v in mask_res.mapping.items() if k in present_math_phs
+        ]
+    elif is_raw_latex:
+        raw_no_head = _HEADING_CMD_STRIP_RE.sub(" ", raw)
         mres = mask_text(raw_no_head, mask_numbers=True, preserve_comments=False)
         prose = mres.masked
         raw_math_items = [
             v for k, v in mres.mapping.items() if k.startswith(("<MATH_", "<DMATH_"))
         ]
     else:
-        prose = raw_no_head
+        prose = _HEADING_CMD_STRIP_RE.sub(" ", raw)
         raw_math_items = []
 
     prose_no_ph = PLACEHOLDER_RE.sub(" PH ", prose)
@@ -636,9 +910,40 @@ def compute_concept_density(
     raw_word_count = len(words)
     n_words = max(raw_word_count, 1)
 
-    known_sym_set = set(rules.known_symbols) if rules else set()
-    new_symbols = extract_prose_symbol_stems(raw_math_items, known_symbols=known_sym_set)
-    new_symbols_count = len(new_symbols)
+    # Separate static exempt whitelist (`rules.known_symbols` / `exempt_symbols`) from
+    # manuscript-prior symbols (`prior_symbols`, which stay visible in Track 2 crowding).
+    prior_raw = {s.strip() for s in (prior_symbols or set()) if s and s.strip()}
+    reintro_raw = {s.strip() for s in (reintroduced_symbols or set()) if s and s.strip()}
+    if exempt_symbols is not None:
+        eff_exempt = {s.strip() for s in exempt_symbols if s and s.strip()}
+    else:
+        eff_exempt = {s.strip() for s in (rules.known_symbols if rules else []) if s and s.strip()}
+        if prior_raw:
+            prior_stem_check = {_symbol_base_stem(s) for s in prior_raw} | prior_raw
+            eff_exempt = {
+                s for s in eff_exempt if s not in prior_stem_check and _symbol_base_stem(s) not in prior_stem_check
+            }
+
+    prior_stems = {_symbol_base_stem(s) for s in prior_raw} | prior_raw
+    reintro_stems = {_symbol_base_stem(s) for s in reintro_raw} | reintro_raw
+
+    active_symbols = extract_prose_symbol_stems(raw_math_items, known_symbols=eff_exempt)
+    novel_symbols: list[str] = []
+    reintroduced_list: list[str] = []
+    reused_symbols: list[str] = []
+    for stem in active_symbols:
+        if stem in reintro_stems:
+            reintroduced_list.append(stem)
+        elif stem in prior_stems:
+            reused_symbols.append(stem)
+        else:
+            novel_symbols.append(stem)
+
+    novel_symbols_count = len(novel_symbols)
+    reintroduced_symbols_count = len(reintroduced_list)
+    reused_symbols_count = len(reused_symbols)
+    active_symbols_count = len(active_symbols)
+    active_symbols_per_100w = round(100.0 * active_symbols_count / n_words, 2)
 
     # New terms: explicit \emph{...} / ``...'' / coined hyphen compounds / newly defined acronyms
     allowed_compounds = set(rules.allowed_compounds) if rules else set()
@@ -658,29 +963,76 @@ def compute_concept_density(
 
     new_terms_count = len(unique_terms)
     prose_paren_pairs = count_prose_parentheticals(prose)
-    concept_load = new_symbols_count + new_terms_count + prose_paren_pairs
-    density_per_100w = round(100.0 * concept_load / n_words, 2)
+
+    # Track 1: Novel concept introduction budget
+    raw_concept_load = novel_symbols_count + 0.5 * reintroduced_symbols_count + new_terms_count + prose_paren_pairs
+    concept_load: int | float = (
+        int(raw_concept_load) if raw_concept_load == int(raw_concept_load) else round(raw_concept_load, 2)
+    )
+    density_per_100w = round(100.0 * raw_concept_load / n_words, 2)
 
     if resolved == "sm_appendix":
-        triggered = raw_word_count >= 25 and density_per_100w > 6.0 and concept_load >= 5
         density_cap, load_cap = 6.0, 5
+        active_cap_count, active_cap_dens = 10, 14.0
     else:
-        triggered = raw_word_count >= 25 and density_per_100w > 4.0 and concept_load >= 4
         density_cap, load_cap = 4.0, 4
+        active_cap_count, active_cap_dens = 8, 10.0
+
+    novel_triggered = raw_word_count >= 25 and density_per_100w > density_cap and raw_concept_load >= load_cap
+
+    # Track 2: Active symbol crowding budget
+    active_crowding_triggered = (
+        raw_word_count >= 25
+        and active_symbols_count >= active_cap_count
+        and active_symbols_per_100w > active_cap_dens
+    )
+
+    # Track 3: Pure-English prose cognitive load
+    prose_info = analyze_prose_cognitive_load(prose, profile=resolved)
+    prose_load_triggered = bool(prose_info["triggered"])
+
+    trigger_reasons: list[str] = []
+    if novel_triggered:
+        trigger_reasons.append("novel_concept_load")
+    if active_crowding_triggered:
+        trigger_reasons.append("active_symbol_crowding")
+    if prose_load_triggered:
+        trigger_reasons.append("prose_cognitive_load")
 
     return {
         "profile": resolved,
         "word_count": raw_word_count,
-        "new_symbols_count": new_symbols_count,
-        "new_symbols": new_symbols,
+        "new_symbols_count": novel_symbols_count,
+        "new_symbols": novel_symbols,
+        "novel_symbols_count": novel_symbols_count,
+        "reintroduced_symbols_count": reintroduced_symbols_count,
+        "reused_symbols_count": reused_symbols_count,
+        "active_symbols_count": active_symbols_count,
+        "active_symbols_per_100w": active_symbols_per_100w,
+        "active_symbol_crowding_triggered": active_crowding_triggered,
         "new_terms_count": new_terms_count,
         "prose_paren_pairs": prose_paren_pairs,
         "concept_load": concept_load,
         "concept_density_per_100w": density_per_100w,
         "density_cap": density_cap,
         "load_cap": load_cap,
-        "triggered": triggered,
+        "prose_word_count": prose_info["prose_word_count"],
+        "prose_clause_turns": prose_info["prose_clause_turns"],
+        "prose_nominal_stacks": prose_info["prose_nominal_stacks"],
+        "prose_cognitive_load": prose_info["prose_cognitive_load"],
+        "prose_density_per_100w": prose_info["prose_density_per_100w"],
+        "prose_load_triggered": prose_load_triggered,
+        "max_sentence_clauses": prose_info["max_sentence_clauses"],
+        "trigger_reasons": trigger_reasons,
+        "triggered": bool(trigger_reasons),
     }
+
+
+def build_density_remediation(*args: Any, **kwargs: Any) -> dict[str, Any]:
+    """Compatibility forwarding wrapper for `asr.density_remediation.build_density_remediation`."""
+    from asr.density_remediation import build_density_remediation as _impl
+
+    return _impl(*args, **kwargs)
 
 
 # ---------------------------------------------------------------------------
@@ -826,12 +1178,15 @@ def check_scope_misreading_stress_test(
     role: str | None = None,
     is_abstract: bool = False,
     is_raw_latex: bool = True,
+    mask_res: MaskResult | None = None,
 ) -> list[dict[str, str]]:
     """Emit advisory `SCOPE_MISREADING_STRESS_TEST` when setup/result/theorem or symmetry/duality claims lack a concrete example cue."""
     role_norm = (role or "").strip().lower()
     if is_abstract and role_norm not in _SCOPE_ROLES:
         return []
-    if is_raw_latex:
+    if mask_res is not None:
+        prose_no_ph = PLACEHOLDER_RE.sub(" PH ", re.sub(r"<COMMENT_[1-9]\d*>", "", mask_res.masked))
+    elif is_raw_latex:
         mres = mask_text(text.replace("\r\n", "\n"), mask_numbers=True, preserve_comments=False)
         prose_no_ph = PLACEHOLDER_RE.sub(" PH ", mres.masked)
     else:
@@ -869,12 +1224,15 @@ def detect_phase15_advisory_flags(
     allowed_compounds: set[str] | None = None,
     allowed_jargon: set[str] | None = None,
     include_coined_terms: bool = True,
+    mask_res: MaskResult | None = None,
 ) -> list[dict[str, str]]:
     """Run all deterministic Phase 1.5 advisory checks (reused by `mentor_lint`, `audit`, and `scanner`)."""
     raw = text.replace("\r\n", "\n").replace("\r", "\n").strip()
-    if is_raw_latex:
-        mres = mask_text(raw, mask_numbers=True, preserve_comments=False)
-        masked = mres.masked
+    active_mres: MaskResult | None = mask_res
+    if active_mres is None and is_raw_latex:
+        active_mres = mask_text(raw, mask_numbers=True, preserve_comments=False)
+    if active_mres is not None:
+        masked = re.sub(r"<COMMENT_[1-9]\d*>", "", active_mres.masked)
     else:
         masked = raw
     prose_no_ph = PLACEHOLDER_RE.sub(" PH ", masked)
@@ -889,7 +1247,11 @@ def detect_phase15_advisory_flags(
     flags.extend(check_analogy_object(prose_no_ph))
     flags.extend(
         check_scope_misreading_stress_test(
-            raw, role=role, is_abstract=is_abstract, is_raw_latex=is_raw_latex
+            raw,
+            role=role,
+            is_abstract=is_abstract,
+            is_raw_latex=is_raw_latex,
+            mask_res=active_mres,
         )
     )
     if include_coined_terms:
@@ -898,6 +1260,7 @@ def detect_phase15_advisory_flags(
             is_raw_latex=is_raw_latex,
             allowed_compounds=allowed_compounds,
             allowed_jargon=allowed_jargon,
+            mask_res=active_mres,
         ):
             flags.append(
                 {
@@ -923,20 +1286,27 @@ def lint_physics_prose(
     profile: str = "prl_main",
     role: str | None = None,
     is_abstract: bool = False,
+    prior_symbols: set[str] | None = None,
+    exempt_symbols: set[str] | None = None,
+    mask_res: MaskResult | None = None,
 ) -> MentorLintReport:
     """Run advisory universal readability lints + optional `.asr-rules.yaml` checks on a paragraph.
 
-    Works on either raw LaTeX (masked internally for prose analysis while checking optional
-    notation rules on raw math) or already-masked placeholder text (`is_raw_latex=False`).
+    Works on either raw LaTeX (masked once internally and shared across all sub-checks)
+    or already-masked placeholder text (`is_raw_latex=False`), or a caller-provided `mask_res`.
     """
     issues: list[MentorLintIssue] = []
 
     raw_text = text.replace("\r\n", "\n").replace("\r", "\n").strip()
     resolved_profile = resolve_lint_profile(profile, text=raw_text, is_abstract=is_abstract)
-    if is_raw_latex:
-        mask_res = mask_text(raw_text, mask_numbers=True, preserve_comments=True)
-        prose = mask_res.masked
-        raw_math_items = [v for k, v in mask_res.mapping.items() if k.startswith(("<MATH_", "<DMATH_"))]
+    active_mask_res: MaskResult | None = mask_res
+    if is_raw_latex and active_mask_res is None:
+        active_mask_res = mask_text(raw_text, mask_numbers=True, preserve_comments=True)
+    if active_mask_res is not None:
+        prose = active_mask_res.masked
+        raw_math_items = [
+            v for k, v in active_mask_res.mapping.items() if k.startswith(("<MATH_", "<DMATH_"))
+        ]
     else:
         prose = raw_text
         raw_math_items = []
@@ -1149,26 +1519,62 @@ def lint_physics_prose(
                     )
                     break
 
-    # 8. P0 Concept Density Budget (`CONCEPT_DENSITY_ALERT`)
+    # 8. P0 Concept Density Budget (`CONCEPT_DENSITY_ALERT` — Three-Track)
     density_info = compute_concept_density(
         raw_text,
         is_raw_latex=is_raw_latex,
         rules=rules,
         known_acronyms=known_acronyms,
         profile=resolved_profile,
+        prior_symbols=prior_symbols,
+        exempt_symbols=exempt_symbols,
+        mask_res=active_mask_res,
     )
     if density_info["triggered"]:
+        reasons: list[str] = list(density_info.get("trigger_reasons") or [])
+        reason_parts: list[str] = []
+        if "novel_concept_load" in reasons:
+            reintro_txt = (
+                f" + 0.5x{density_info['reintroduced_symbols_count']} reintroduced"
+                if density_info.get("reintroduced_symbols_count", 0)
+                else ""
+            )
+            reason_parts.append(
+                f"novel load {density_info['concept_density_per_100w']}/100w > "
+                f"{density_info['density_cap']}/100w (load={density_info['concept_load']} = "
+                f"{density_info['novel_symbols_count']} novel symbols{reintro_txt} + "
+                f"{density_info['new_terms_count']} terms + {density_info['prose_paren_pairs']} prose parens)"
+            )
+        if "active_symbol_crowding" in reasons:
+            reason_parts.append(
+                f"active symbol crowding ({density_info['active_symbols_count']} distinct symbols, "
+                f"{density_info['active_symbols_per_100w']}/100w; {density_info['reused_symbols_count']} reused)"
+            )
+        if "prose_cognitive_load" in reasons:
+            reason_parts.append(
+                f"dense prose clauses/noun stacks ({density_info['prose_density_per_100w']}/100w, "
+                f"prose_load={density_info['prose_cognitive_load']} = "
+                f"{density_info['prose_clause_turns']} clause turns + "
+                f"{density_info['prose_nominal_stacks']} nominal/stack units)"
+            )
+        span_text = (
+            f"load={density_info['concept_load']} ({density_info['concept_density_per_100w']}/100w)"
+            if "novel_concept_load" in reasons
+            else (
+                f"active_syms={density_info['active_symbols_count']} ({density_info['active_symbols_per_100w']}/100w)"
+                if "active_symbol_crowding" in reasons
+                else f"prose_load={density_info['prose_cognitive_load']} ({density_info['prose_density_per_100w']}/100w)"
+            )
+        )
         issues.append(
             MentorLintIssue(
                 rule_id="CONCEPT_DENSITY_ALERT",
                 severity="warn",
                 message=(
-                    f"High paragraph concept density ({density_info['concept_density_per_100w']}/100w > "
-                    f"{density_info['density_cap']}/100w; load={density_info['concept_load']} = "
-                    f"{density_info['new_symbols_count']} symbols + {density_info['new_terms_count']} terms + "
-                    f"{density_info['prose_paren_pairs']} prose parens) — split or move technical scaffolding to SM."
+                    f"High paragraph concept density [{', '.join(reasons)}]: "
+                    f"{'; '.join(reason_parts)} — split, simplify nested clauses, or move technical scaffolding to SM."
                 ),
-                span=f"load={density_info['concept_load']} ({density_info['concept_density_per_100w']}/100w)",
+                span=span_text,
                 category="readability",
             )
         )
@@ -1176,7 +1582,11 @@ def lint_physics_prose(
     # 9. P0 Abstract Symbol Budget (`ABSTRACT_SYMBOL_BUDGET`)
     abstract_disallowed: list[str] = []
     if is_abstract and resolved_profile == "prl_main":
-        abstract_disallowed = check_abstract_symbol_budget(raw_text, is_raw_latex=is_raw_latex)
+        abstract_disallowed = check_abstract_symbol_budget(
+            raw_text,
+            is_raw_latex=is_raw_latex,
+            mask_res=active_mask_res,
+        )
         if abstract_disallowed:
             issues.append(
                 MentorLintIssue(
@@ -1198,6 +1608,7 @@ def lint_physics_prose(
         is_raw_latex=is_raw_latex,
         allowed_compounds=allowed_compounds,
         allowed_jargon=allowed_jargon,
+        mask_res=active_mask_res,
     )
     for citem in coined_term_hits:
         issues.append(
@@ -1218,6 +1629,7 @@ def lint_physics_prose(
         raw_text,
         is_raw_latex=is_raw_latex,
         profile=resolved_profile,
+        mask_res=active_mask_res,
     )
     if sent_info["long_sentence_count"] > 0:
         issues.append(
@@ -1256,6 +1668,7 @@ def lint_physics_prose(
         allowed_compounds=allowed_compounds,
         allowed_jargon=allowed_jargon,
         include_coined_terms=False,
+        mask_res=active_mask_res,
     )
     for pf in phase15_flags:
         issues.append(
@@ -1267,6 +1680,35 @@ def lint_physics_prose(
                 category=pf["category"],
             )
         )
+
+    # 13. Actionable Density Remediation (attached lazily when density or sentence load triggers)
+    remediation: dict[str, Any] | None = None
+    if (
+        density_info["triggered"]
+        or sent_info["long_sentence_count"] > 0
+        or sent_info["max_sentence_parens"] >= 2
+        or sent_info["prose_paren_count"] >= 4
+    ):
+        try:
+            from asr.density_remediation import build_density_remediation as _build_remediation
+        except ImportError:
+            _build_remediation = None  # type: ignore[assignment]
+        if _build_remediation is not None:
+            remediation = (
+                _build_remediation(
+                    raw_text,
+                    is_raw_latex=is_raw_latex,
+                    mask_res=active_mask_res,
+                    rules=rules,
+                    profile=resolved_profile,
+                    role=role,
+                    seen_symbols=prior_symbols,
+                    exempt_symbols=exempt_symbols,
+                    density_info=density_info,
+                    sent_info=sent_info,
+                )
+                or None
+            )
 
     metrics: dict[str, object] = {
         "profile": resolved_profile,
@@ -1282,9 +1724,23 @@ def lint_physics_prose(
         "comma_which_count": len(comma_which),
         "concept_load": density_info["concept_load"],
         "new_symbols_count": density_info["new_symbols_count"],
+        "novel_symbols_count": density_info["novel_symbols_count"],
+        "reintroduced_symbols_count": density_info["reintroduced_symbols_count"],
+        "reused_symbols_count": density_info["reused_symbols_count"],
+        "active_symbols_count": density_info["active_symbols_count"],
+        "active_symbols_per_100w": density_info["active_symbols_per_100w"],
+        "active_symbol_crowding_triggered": density_info["active_symbol_crowding_triggered"],
         "new_terms_count": density_info["new_terms_count"],
         "prose_paren_pairs": density_info["prose_paren_pairs"],
         "concept_density_per_100w": density_info["concept_density_per_100w"],
+        "prose_word_count": density_info["prose_word_count"],
+        "prose_clause_turns": density_info["prose_clause_turns"],
+        "prose_nominal_stacks": density_info["prose_nominal_stacks"],
+        "prose_cognitive_load": density_info["prose_cognitive_load"],
+        "prose_density_per_100w": density_info["prose_density_per_100w"],
+        "prose_load_triggered": density_info["prose_load_triggered"],
+        "max_sentence_clauses": density_info["max_sentence_clauses"],
+        "concept_density_trigger_reasons": density_info["trigger_reasons"],
         "max_sentence_words": sent_info["max_sentence_words"],
         "long_sentence_count": sent_info["long_sentence_count"],
         "prose_paren_count": sent_info["prose_paren_count"],
@@ -1293,4 +1749,9 @@ def lint_physics_prose(
         "coined_physics_terms": [c["term"] for c in coined_term_hits][:12],
         "abstract_disallowed_symbols": abstract_disallowed[:12],
     }
-    return MentorLintReport(issue_count=len(issues), issues=issues, metrics=metrics)
+    return MentorLintReport(
+        issue_count=len(issues),
+        issues=issues,
+        metrics=metrics,
+        remediation=remediation,
+    )

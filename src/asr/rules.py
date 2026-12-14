@@ -24,7 +24,7 @@ from typing import Any
 
 import yaml
 
-from asr.masker import PLACEHOLDER_RE, _scan_balanced, mask_text
+from asr.masker import PLACEHOLDER_RE, MaskResult, _scan_balanced, mask_text
 
 RULES_FILENAME = ".asr-rules.yaml"
 
@@ -846,6 +846,7 @@ def detect_coined_physics_terms(
     allowed_compounds: set[str] | None = None,
     allowed_jargon: set[str] | None = None,
     min_repeats: int = 2,
+    mask_res: MaskResult | None = None,
 ) -> list[dict[str, Any]]:
     """Detect candidate non-standard coined physics terms (`COINED_PHYSICS_TERM`).
 
@@ -860,13 +861,17 @@ def detect_coined_physics_terms(
     Exempts `STANDARD_PHYSICS_PHRASES`, `STANDARD_HYPHEN_TERMS`, `_EXTRA_STANDARD_MATH_HYPHENS`,
     `allowed_compounds`, and `allowed_jargon`.
     """
-    cleaned = text.replace("\r\n", "\n").replace("\r", "\n")
-    cleaned = _HEADING_STRIP_RE.sub(" ", cleaned)
-    if is_raw_latex:
-        mres = mask_text(cleaned, mask_numbers=True, preserve_comments=False)
-        masked = mres.masked
+    if mask_res is not None:
+        masked_no_cmt = re.sub(r"<COMMENT_[1-9]\d*>", "", mask_res.masked)
+        masked = _HEADING_STRIP_RE.sub(" ", masked_no_cmt)
     else:
-        masked = cleaned
+        cleaned = text.replace("\r\n", "\n").replace("\r", "\n")
+        cleaned = _HEADING_STRIP_RE.sub(" ", cleaned)
+        if is_raw_latex:
+            mres = mask_text(cleaned, mask_numbers=True, preserve_comments=False)
+            masked = mres.masked
+        else:
+            masked = cleaned
 
     findings_by_norm: dict[str, dict[str, Any]] = {}
 
@@ -905,8 +910,10 @@ def detect_coined_physics_terms(
         else:
             rec["count"] += 1
 
-    # Strip remaining formatting macros for plain prose scan
+    # Strip remaining formatting macros and residual LaTeX control sequences for plain prose scan
     prose_plain = re.sub(r"\\(?:emph|textbf|textit|textrm|textsl|textsc)\{([^{}]*)\}", r"\1", masked)
+    prose_plain = re.sub(r"\\(?:begin|end)\{[^{}]*\}(?:\[[^\]]*\])?", " ", prose_plain)
+    prose_plain = re.sub(r"\\[A-Za-z]+\*?", " ", prose_plain)
     prose_plain = prose_plain.replace("``", " ").replace("''", " ")
     prose_no_ph = PLACEHOLDER_RE.sub(" PH ", prose_plain)
 
@@ -1069,6 +1076,9 @@ def _symbol_base_stem(tok: str) -> str:
     return s.strip()
 
 
+symbol_base_stem = _symbol_base_stem
+
+
 def extract_local_symbol_tokens(
     raw_math_items: list[str],
     *,
@@ -1174,15 +1184,20 @@ def check_abstract_symbol_budget(
     text: str,
     *,
     is_raw_latex: bool = True,
+    mask_res: MaskResult | None = None,
 ) -> list[str]:
     """Return disallowed math spans in a PRL Abstract (`ABSTRACT_SYMBOL_BUDGET`).
 
     Exempts only a minimal domain-conventional allowlist: `Pauli-$[XYZ]$`,
     `$\\mathbb{Z}_2$`, `$\\mathbb{Z}_N$`, `$\\mathrm{U}(1)$`, and `$1\\mathrm{D}$`/`$2\\mathrm{D}$`/`$3\\mathrm{D}$`.
     """
-    if not is_raw_latex:
+    if not is_raw_latex and mask_res is None:
         return []
-    mres = mask_text(text.replace("\r\n", "\n"), mask_numbers=False, preserve_comments=False)
+    mres = (
+        mask_res
+        if mask_res is not None
+        else mask_text(text.replace("\r\n", "\n"), mask_numbers=False, preserve_comments=False)
+    )
     disallowed: list[str] = []
     for tok, raw_math in mres.mapping.items():
         if not tok.startswith(("<MATH_", "<DMATH_")):

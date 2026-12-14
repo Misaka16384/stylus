@@ -156,6 +156,8 @@ SUBORDINATOR_RE = re.compile(
     r"\b(?:which|that|when|while|whereas|although|though|because|where|whereby)\b",
     re.IGNORECASE,
 )
+SEMICOLON_RE = re.compile(r";")
+EMDASH_RE = re.compile(r"---|—")
 CLUMSY_PROSE_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("done_by", re.compile(r"\b(?:is|are|was|were|be)\s+done\s+by\b", re.IGNORECASE)),
     ("in_a_manner", re.compile(r"\bin\s+a\s+[a-z-]+\s+manner\b", re.IGNORECASE)),
@@ -246,12 +248,26 @@ def score_prose_quality(
                 stem_reps += cnt - 1
 
     soft_sent_cap = 26 if is_abstract else 32
-    long_pen = sum(max(0, w - soft_sent_cap) * 0.25 for w in sent_lens)
+    long_pen = sum(
+        max(0, w - soft_sent_cap) * 0.25 + max(0, w - 40) * 0.25
+        for w in sent_lens
+    )
+    # Penalize multi-clause cramming via semicolons or paired em-dashes in long sentences
+    # (while leaving short idiomatic em-dash caveats like "suggests---but does not prove---that" at 0 penalty).
+    cram_pen = 0.0
+    for s, w in zip(sents, sent_lens):
+        semi_cnt = len(SEMICOLON_RE.findall(s))
+        dash_groups = (len(EMDASH_RE.findall(s)) + 1) // 2
+        cram_breaks = semi_cnt + dash_groups
+        if cram_breaks >= 2:
+            cram_pen += 0.75 * (cram_breaks - 1)
+        elif cram_breaks == 1 and w > 32:
+            cram_pen += 0.50
     subord_pen = heavy_subord * 1.5
     clumsy_pen = len(clumsy) * 2.0
     rep_pen = stem_reps * 1.2
     bloat_pen = max(0.0, word_ratio - 1.18) * 4.0
-    total_penalty = round(long_pen + subord_pen + clumsy_pen + rep_pen + bloat_pen, 3)
+    total_penalty = round(long_pen + cram_pen + subord_pen + clumsy_pen + rep_pen + bloat_pen, 3)
     return max_sent_words, heavy_subord, clumsy, stem_reps, total_penalty
 
 

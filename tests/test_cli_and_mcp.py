@@ -2582,3 +2582,409 @@ async def test_mcp_m5_extended_params_and_weight_stripping(
     val_data = json.loads(await server.tools["validate_latex_draft"](skeleton=skel_w, candidate=cand, style="prl"))
     assert val_data["passed"] is True, val_data
 
+
+# ---------------------------------------------------------------------------
+# Wave 2C: CLI / MCP Wiring (3-Track Context Symbols, Strict Skeleton Gate,
+# Audit Density Line, Scan-Paper Top-5 Summaries, MCP YAML ToolError)
+# ---------------------------------------------------------------------------
+
+
+def test_cli_lint_context_prior_vs_exempt_symbols_and_no_json(tmp_path: Path) -> None:
+    crowded_para = (
+        "Using the previously established notation, we relate the Hamiltonian $H$ with couplings "
+        "$J$ and $\\alpha$ and field $\\beta$ on a ring of $L$ sites to the bulk gap $\\Delta$, "
+        "correlation length $\\xi$, flux $\\Phi$, and curvature $\\Omega$ across the low-energy sector."
+    )
+    para_file = tmp_path / "crowded.tex"
+    para_file.write_text(crowded_para, encoding="utf-8")
+
+    ctx_file = tmp_path / "paper_context.json"
+    ctx_file.write_text(
+        json.dumps(
+            {
+                "defined_symbols": ["H", "J", "\\alpha", "\\beta", "L", "\\Delta", "\\xi", "\\Phi", "\\Omega"],
+                "known_acronyms": [],
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    # 1) `--context` alone routes `defined_symbols` to `prior_symbols` (0 in Track 1, still visible in Track 2)
+    res_ctx = runner.invoke(app, ["lint", str(para_file), "--context", str(ctx_file), "--profile", "prl_main"])
+    assert res_ctx.exit_code == 0, res_ctx.output
+    data_ctx = json.loads(res_ctx.output)
+    assert data_ctx["metrics"]["novel_symbols_count"] == 0
+    assert data_ctx["metrics"]["reused_symbols_count"] == 9
+    assert data_ctx["metrics"]["active_symbols_count"] == 9
+    assert data_ctx["metrics"]["active_symbol_crowding_triggered"] is True
+    assert any(i["rule_id"] == "CONCEPT_DENSITY_ALERT" for i in data_ctx["issues"])
+    assert data_ctx["remediation"] is not None
+    assert data_ctx["remediation"]["culprit_load"]["symbols"] == 9
+
+    # 2) `--rules` `known_symbols` routes to `exempt_symbols` (excluded from Track 2 too)
+    rules_file = tmp_path / "rules.yaml"
+    rules_file.write_text(
+        'known_symbols: ["H", "J", "\\\\alpha", "\\\\beta", "L", "\\\\Delta"]\n',
+        encoding="utf-8",
+    )
+    res_both = runner.invoke(
+        app,
+        [
+            "lint",
+            str(para_file),
+            "--context",
+            str(ctx_file),
+            "--rules",
+            str(rules_file),
+            "--profile",
+            "prl_main",
+        ],
+    )
+    assert res_both.exit_code == 0, res_both.output
+    data_both = json.loads(res_both.output)
+    assert data_both["metrics"]["active_symbols_count"] == 3
+    assert data_both["metrics"]["active_symbol_crowding_triggered"] is False
+
+    # 3) `stylus lint --no-json` prints concise human-readable summary + remediation
+    res_human = runner.invoke(
+        app,
+        ["lint", str(para_file), "--context", str(ctx_file), "--profile", "prl_main", "--no-json"],
+    )
+    assert res_human.exit_code == 0, res_human.output
+    assert "lint:" in res_human.output
+    assert "concept_load=" in res_human.output
+    assert "prose_load=" in res_human.output
+    assert "remediation:" in res_human.output
+
+
+def test_cli_check_skeleton_density_profile_strict_and_no_json(tmp_path: Path) -> None:
+    heavy_orig = (
+        "We construct a modulated spin chain $H_N$ with period $N$ on $L$ sites with $N \\mid L$. "
+        "Its symmetry generator $G_N$ satisfies a projective algebra with phase factor $\\omega_N$. "
+        "The invariant $\\mathcal{I}_N$ distinguishes the symmetry-protected sectors cleanly. "
+        "Physically, we benchmark the entanglement spectrum $S_E$ using tensor-network states "
+        "with bond dimension $\\chi \\ge 128$. "
+        "The correlation length $\\xi_\\chi$ converges rapidly as truncation error $\\epsilon_T$ vanishes. "
+        "Boundary fidelity $F_b$ matches the analytical prediction within numerical precision. "
+        "All results assume zero temperature and short-range interactions."
+    )
+    heavy_skel = (
+        "[ROLE] result\n"
+        "[POINTS]\n"
+        "- [weight: core] Construct modulated spin chain $H_N$ with period $N$ on $L$ sites.\n"
+        "- [weight: core] Symmetry generator $G_N$ obeys projective algebra with phase $\\omega_N$.\n"
+        "- [weight: core] Invariant $\\mathcal{I}_N$ distinguishes symmetry-protected sectors.\n"
+        "- [weight: core] Physically, benchmark entanglement spectrum $S_E$ with tensor-network states.\n"
+        "- [weight: core] Correlation length $\\xi_\\chi$ converges as truncation error $\\epsilon_T$ vanishes.\n"
+        "- [weight: core] Boundary fidelity $F_b$ matches analytical prediction within numerical precision.\n"
+        "[CONDITIONS]\n"
+        "- System length satisfies $N \\mid L$.\n"
+        "- Tensor-network bond dimension satisfies $\\chi \\ge 128$.\n"
+        "[CAVEATS]\n"
+        "- All results assume zero temperature and short-range interactions.\n"
+    )
+    orig_f = tmp_path / "heavy_orig.tex"
+    skel_f = tmp_path / "heavy_skel.txt"
+    orig_f.write_text(heavy_orig, encoding="utf-8")
+    skel_f.write_text(heavy_skel, encoding="utf-8")
+
+    # Advisory default passes with exit 0 + `density_assessment`
+    res_adv = runner.invoke(
+        app,
+        ["check-skeleton", "-o", str(orig_f), "-s", str(skel_f), "--profile", "prl_main"],
+    )
+    assert res_adv.exit_code == 0, res_adv.output
+    data_adv = json.loads(res_adv.output)
+    assert data_adv["passed"] is True
+    assert data_adv["density_assessment"]["recommended_action"] == "split_paragraph"
+    assert "skeleton_overload:split_paragraph" in data_adv["warnings"]
+
+    # Human-readable `--no-json` renders `recommended_action`, `overload_reasons`, and `P1 vs P2`
+    res_human = runner.invoke(
+        app,
+        ["check-skeleton", "-o", str(orig_f), "-s", str(skel_f), "--profile", "prl_main", "--no-json"],
+    )
+    assert res_human.exit_code == 0, res_human.output
+    assert "check-skeleton: PASS" in res_human.output
+    assert "recommended_action=split_paragraph" in res_human.output
+    assert "overload_reasons=" in res_human.output
+    assert "suggested_split: P1" in res_human.output
+    assert "vs P2" in res_human.output
+    assert "shared_conditions_or_caveats:" in res_human.output
+
+    # `--strict-density` escalates unprunable overload to exit 2
+    res_strict = runner.invoke(
+        app,
+        ["check-skeleton", "-o", str(orig_f), "-s", str(skel_f), "--profile", "prl_main", "--strict-density"],
+    )
+    assert res_strict.exit_code == 2, res_strict.output
+    data_strict = json.loads(res_strict.output)
+    assert data_strict["passed"] is False
+    assert any(e.startswith("skeleton_overload:") for e in data_strict["hard_errors"])
+
+    # Invalid profile exits cleanly with code 2
+    assert runner.invoke(
+        app,
+        ["check-skeleton", "-o", str(orig_f), "-s", str(skel_f), "--profile", "bogus"],
+    ).exit_code == 2
+
+
+def test_cli_audit_profile_density_line_and_draft_max_sw_inline(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from asr.backend import InferenceBackend, RawCandidate
+
+    orig_f = tmp_path / "orig.tex"
+    cand_f = tmp_path / "cand.tex"
+    orig_f.write_text(
+        "We analyze a one-dimensional spin chain $H_0$ under periodic boundary conditions. "
+        "The nearest-neighbor coupling $J$ opens a bulk excitation gap $\\Delta$ across the phase. "
+        "Numerical diagonalization confirms that the finite-size splitting decays exponentially "
+        "with the chain length $L$ throughout the gapped regime.",
+        encoding="utf-8",
+    )
+    cand_f.write_text(
+        "We analyze a one-dimensional spin chain $H_0$ under periodic boundary conditions in which "
+        "the nearest-neighbor coupling $J$ opens a bulk excitation gap $\\Delta$ across the phase "
+        "while numerical diagonalization confirms that the finite-size splitting decays exponentially "
+        "with the chain length $L$ throughout the gapped regime.",
+        encoding="utf-8",
+    )
+
+    # 1) `audit --no-json --profile prl_main --strict-alerts`: medium DENSITY_REGRESSION does NOT block strict pass
+    res_aud = runner.invoke(
+        app,
+        [
+            "audit",
+            "-o",
+            str(orig_f),
+            "-t",
+            str(cand_f),
+            "--profile",
+            "prl_main",
+            "--strict-alerts",
+            "--no-json",
+        ],
+    )
+    assert res_aud.exit_code == 0, res_aud.output
+    assert "audit verdict: PASS" in res_aud.output
+    assert "density: load " in res_aud.output
+    assert "max_sent " in res_aud.output
+    assert "[regressed]" in res_aud.output
+    assert "DENSITY_REGRESSION" in res_aud.output
+
+    assert runner.invoke(
+        app,
+        ["audit", "-o", str(orig_f), "-t", str(cand_f), "--profile", "bogus"],
+    ).exit_code == 2
+
+    # 2) `draft --no-json` appends `max_sw=Nw` inline on candidate header line
+    skel_f = tmp_path / "skel.txt"
+    skel_f.write_text(
+        "[ROLE] setup\n[POINTS]\n- [rigor: definition] The lattice Hamiltonian $H_0$ is gapped.\n",
+        encoding="utf-8",
+    )
+
+    class _SimpleBackend(InferenceBackend):
+        async def generate_candidates(self, prompt, style, *, n, base_seed=42, max_tokens_override=None):
+            txt = "The lattice Hamiltonian <MATH_1> remains gapped in the thermodynamic limit."
+            return [
+                RawCandidate(
+                    index=i,
+                    seed=base_seed + i,
+                    raw_text=txt,
+                    cleaned_text=txt,
+                    adapter_label=style.display_name,
+                )
+                for i in range(n)
+            ]
+
+    monkeypatch.setattr("asr.pipeline.create_backend", lambda _s: _SimpleBackend())
+    res_dr = runner.invoke(app, ["draft", "-i", str(skel_f), "--n", "1", "--no-auto-redraft", "--no-json"])
+    assert res_dr.exit_code == 0, res_dr.output
+    header_lines = [ln for ln in res_dr.output.splitlines() if ln.startswith("[0] ")]
+    assert len(header_lines) == 1
+    assert "| max_sw=" in header_lines[0]
+
+
+def test_cli_scan_paper_no_json_top5_density_sent_cohesion_sm_summaries(tmp_path: Path) -> None:
+    # Build 6 dense main paragraphs (to verify Top-5 cap + `5/6 shown`) + long sentence + cohesion + SM wall/orphan
+    dense_blocks: list[str] = []
+    for k in range(1, 7):
+        dense_blocks.append(
+            f"We introduce coupling $J_{k}$, auxiliary field $\\alpha_{k}$, order parameter $\\beta_{k}$, "
+            f"flux $\\gamma_{k}$, and phase $\\delta_{k}$ (with finite-size boundary cutoff $\\Lambda_{k}$ "
+            f"below the spectral gap $\\Delta_{k}$ across all periodic lattice rings of even length "
+            f"whenever the local interactions stay strictly bounded in the thermodynamic regime). "
+            f"Physically, the effective sector $K_{k}$ controls the local gap $\\mu_{k}$ across regimes."
+        )
+    main_tex = tmp_path / "main.tex"
+    main_tex.write_text(
+        "\\documentclass[aps,prl]{revtex4-2}\n\\begin{document}\n"
+        "\\section{Introduction}\n"
+        "We define a local auxiliary operator $\\mathcal{Z}_9$ on the chain.\n\n"
+        + "\n\n".join(dense_blocks)
+        + "\n\\end{document}\n",
+        encoding="utf-8",
+    )
+    sm_wall = " ".join(f"word{i}" for i in range(165)) + "."
+    sm_tex = tmp_path / "sm.tex"
+    sm_tex.write_text(
+        "\\documentclass[aps,prl]{revtex4-2}\n\\begin{document}\n"
+        "\\section{Extra Derivations}\n"
+        f"{sm_wall}\n"
+        "\\end{document}\n",
+        encoding="utf-8",
+    )
+
+    res = runner.invoke(app, ["scan-paper", str(main_tex), "--sm", str(sm_tex), "--no-json"])
+    assert res.exit_code == 0, res.output
+    assert "paragraph_load_alerts (5/" in res.output
+    assert "shown):" in res.output
+    density_lines = [ln for ln in res.output.splitlines() if "[DENSITY]" in ln]
+    assert len(density_lines) == 5
+    assert any("culprit=S" in ln and "split=" in ln and "actions=" in ln for ln in density_lines)
+    assert "[SENT_LOAD]" in res.output
+    assert "[COHESION]" in res.output
+    assert "[SM_READ]" in res.output
+    assert "SM_PARAGRAPH_WALL" in res.output
+
+
+@pytest.mark.asyncio
+async def test_mcp_wave2c_yaml_tool_error_context_symbols_and_13_tool_signatures(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from asr.mcp_server import _resolve_tool_error_cls
+
+    _install_fake_mcp_modules(monkeypatch, variant="v2")
+    tool_error_cls = _resolve_tool_error_cls()
+    server = build_mcp_server()
+
+    # 1) Exact 13-tool invariant + new optional parameters on check_skeleton_draft & audit_latex_rewrite
+    assert len(server.tools) == 13
+    assert set(server.tools.keys()) == EXPECTED_MCP_TOOLS
+    skel_params = inspect.signature(server.tools["check_skeleton_draft"]).parameters
+    assert skel_params["profile"].default == "prl_main"
+    assert skel_params["strict_density"].default is False
+    audit_params = inspect.signature(server.tools["audit_latex_rewrite"]).parameters
+    assert audit_params["profile"].default == "auto"
+
+    # 2) Malformed `.asr-rules.yaml` converts cleanly into `ToolError` (not raw yaml.YAMLError)
+    bad_rules = tmp_path / "bad_rules.yaml"
+    bad_rules.write_text("banned_phrases:\n  - [unclosed\n", encoding="utf-8")
+    main_tex = tmp_path / "m.tex"
+    main_tex.write_text(
+        "\\documentclass{revtex4-2}\\begin{document}\\section{Intro}Hello $H$.\\end{document}\n",
+        encoding="utf-8",
+    )
+    with pytest.raises(tool_error_cls, match="Invalid project rules file"):
+        await server.tools["mentor_lint_draft"](text="Hello $H$.", rules_path=str(bad_rules))
+    with pytest.raises(tool_error_cls, match="Failed to scan LaTeX paper"):
+        await server.tools["scan_latex_paper"](main_tex=str(main_tex), rules_path=str(bad_rules))
+
+    # 3) `mentor_lint_draft` routes context `defined_symbols` -> `prior_symbols` and rules `known_symbols` -> `exempt_symbols`
+    ctx_file = tmp_path / "ctx.json"
+    ctx_file.write_text(
+        json.dumps({"defined_symbols": ["H", "J", "\\alpha", "\\beta", "L", "\\Delta", "\\xi", "\\Phi", "\\Omega"]}),
+        encoding="utf-8",
+    )
+    crowded_para = (
+        "Using the previously established notation, we relate the Hamiltonian $H$ with couplings "
+        "$J$ and $\\alpha$ and field $\\beta$ on a ring of $L$ sites to the bulk gap $\\Delta$, "
+        "correlation length $\\xi$, flux $\\Phi$, and curvature $\\Omega$ across the low-energy sector."
+    )
+    lint_ctx = json.loads(
+        await server.tools["mentor_lint_draft"](
+            text=crowded_para, context_path=str(ctx_file), profile="prl_main"
+        )
+    )
+    assert lint_ctx["metrics"]["novel_symbols_count"] == 0
+    assert lint_ctx["metrics"]["active_symbols_count"] == 9
+    assert lint_ctx["metrics"]["active_symbol_crowding_triggered"] is True
+    assert lint_ctx["remediation"] is not None
+    assert lint_ctx["remediation"]["culprit_load"]["symbols"] == 9
+
+    good_rules = tmp_path / "good_rules.yaml"
+    good_rules.write_text(
+        'known_symbols: ["H", "J", "\\\\alpha", "\\\\beta", "L", "\\\\Delta"]\n',
+        encoding="utf-8",
+    )
+    lint_both = json.loads(
+        await server.tools["mentor_lint_draft"](
+            text=crowded_para,
+            context_path=str(ctx_file),
+            rules_path=str(good_rules),
+            profile="prl_main",
+        )
+    )
+    assert lint_both["metrics"]["active_symbols_count"] == 3
+    assert lint_both["metrics"]["active_symbol_crowding_triggered"] is False
+
+    # 4) `check_skeleton_draft(..., strict_density=True)` & invalid profile error
+    heavy_orig = (
+        "We construct a modulated spin chain $H_N$ with period $N$ on $L$ sites with $N \\mid L$. "
+        "Its symmetry generator $G_N$ satisfies a projective algebra with phase factor $\\omega_N$. "
+        "The invariant $\\mathcal{I}_N$ distinguishes the symmetry-protected sectors cleanly. "
+        "Physically, we benchmark the entanglement spectrum $S_E$ using tensor-network states "
+        "with bond dimension $\\chi \\ge 128$. "
+        "The correlation length $\\xi_\\chi$ converges rapidly as truncation error $\\epsilon_T$ vanishes. "
+        "Boundary fidelity $F_b$ matches the analytical prediction within numerical precision."
+    )
+    heavy_skel = (
+        "[ROLE] result\n[POINTS]\n"
+        "- Construct modulated spin chain $H_N$ with period $N$ on $L$ sites.\n"
+        "- Symmetry generator $G_N$ obeys projective algebra with phase $\\omega_N$.\n"
+        "- Invariant $\\mathcal{I}_N$ distinguishes symmetry-protected sectors.\n"
+        "- Physically, benchmark entanglement spectrum $S_E$ with tensor-network states.\n"
+        "- Correlation length $\\xi_\\chi$ converges as truncation error $\\epsilon_T$ vanishes.\n"
+        "- Boundary fidelity $F_b$ matches analytical prediction within numerical precision.\n"
+        "[CONDITIONS]\n"
+        "- System length satisfies $N \\mid L$.\n"
+        "- Tensor-network bond dimension satisfies $\\chi \\ge 128$.\n"
+    )
+    sk_strict = json.loads(
+        await server.tools["check_skeleton_draft"](
+            original=heavy_orig,
+            skeleton=heavy_skel,
+            profile="prl_main",
+            strict_density=True,
+        )
+    )
+    assert sk_strict["passed"] is False
+    assert sk_strict["density_assessment"]["recommended_action"] == "split_paragraph"
+    with pytest.raises(tool_error_cls, match="Invalid profile"):
+        await server.tools["check_skeleton_draft"](
+            original=heavy_orig, skeleton=heavy_skel, profile="bogus"
+        )
+
+    # 5) `audit_latex_rewrite(..., profile="prl_main")` returns `density_comparison` and does not hard-block medium DENSITY_REGRESSION
+    orig_split = (
+        "We analyze a one-dimensional spin chain $H_0$ under periodic boundary conditions. "
+        "The nearest-neighbor coupling $J$ opens a bulk excitation gap $\\Delta$ across the phase. "
+        "Numerical diagonalization confirms that the finite-size splitting decays exponentially "
+        "with the chain length $L$ throughout the gapped regime."
+    )
+    cand_merged = (
+        "We analyze a one-dimensional spin chain $H_0$ under periodic boundary conditions in which "
+        "the nearest-neighbor coupling $J$ opens a bulk excitation gap $\\Delta$ across the phase "
+        "while numerical diagonalization confirms that the finite-size splitting decays exponentially "
+        "with the chain length $L$ throughout the gapped regime."
+    )
+    aud_res = json.loads(
+        await server.tools["audit_latex_rewrite"](
+            original=orig_split,
+            candidate=cand_merged,
+            style="prl",
+            profile="prl_main",
+        )
+    )
+    assert aud_res["hard_passed"] is True
+    assert aud_res["fidelity_passed"] is True
+    assert aud_res["density_comparison"]["verdict"] == "regressed"
+    assert any(a["code"] == "DENSITY_REGRESSION" and a["severity"] == "medium" for a in aud_res["drift_alerts"])
+    with pytest.raises(tool_error_cls, match="Invalid profile"):
+        await server.tools["audit_latex_rewrite"](
+            original=orig_split, candidate=cand_merged, profile="bogus"
+        )
+
+

@@ -108,7 +108,7 @@ def _parse_dynamic_eval(eval_json: Path | dict[str, Any] | None) -> dict[str, An
     if eval_json is None:
         return None
     if isinstance(eval_json, Path):
-        data = json.loads(eval_json.read_text(encoding="utf-8"))
+        data = json.loads(eval_json.read_text(encoding="utf-8-sig"))
     else:
         data = dict(eval_json)
 
@@ -217,7 +217,7 @@ def _infer_claim_rigor(
 
 def list_physanchor_nodes(toml_path: Path) -> list[dict[str, str]]:
     """Return a summary list of exportable nodes in a `physanchor.toml` ledger."""
-    data = tomllib.loads(toml_path.read_text(encoding="utf-8"))
+    data = tomllib.loads(toml_path.read_text(encoding="utf-8-sig"))
     out: list[dict[str, str]] = []
     for section, kind_label, text_key in (
         ("claims", "claim", "statement"),
@@ -264,7 +264,7 @@ def export_physanchor_skeleton(
     if role not in VALID_ROLES:
         raise ValueError(f"Unknown role '{role}'. Expected one of: {', '.join(VALID_ROLES)}")
 
-    data = tomllib.loads(toml_path.read_text(encoding="utf-8"))
+    data = tomllib.loads(toml_path.read_text(encoding="utf-8-sig"))
     project = str(data.get("project", toml_path.stem))
     dyn = _parse_dynamic_eval(eval_json)
 

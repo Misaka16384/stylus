@@ -14,9 +14,11 @@ from asr.pdf_render import (
     UNICODE_TO_LATEX_GREEK,
     VISUAL_REVIEW_PROTOCOL,
     RenderResult,
+    _flatten_latex_for_sync,
     check_pdf_caption_sync,
     expand_symbol_aliases,
     extract_pdf_text_info,
+    flatten_latex_for_sync,
     render_pdf_pages,
 )
 
@@ -242,3 +244,83 @@ def test_check_pdf_caption_sync_clean_case_passes(tmp_path: Path) -> None:
     sync_list = check_pdf_caption_sync(pdf_path, caption_list)
     assert sync_list["synced"] is True
     assert sync_list["omitted_size_tags"] == []
+
+
+def test_check_pdf_caption_sync_legend_tax_isolation_and_precomputed_reuse(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    pdf_path = _create_test_pdf(
+        tmp_path / "fig_schematic.pdf",
+        ["Step 1\neSPT\nMPS\n"],
+    )
+    caption = r"Step~1 schematic of the MPS phase diagram."
+    unrelated_body = (
+        r"Section~II introduces $e_{\mathrm{SPT}}$ in the main text. "
+        r"In Fig.~5 (unrelated plot), open symbols and dashed arcs denote numerical curves."
+    )
+
+    # 1. Backward-compatible default (`legend_tax_text=None`) scans caption + body_text
+    sync_default = check_pdf_caption_sync(pdf_path, caption, body_text=unrelated_body)
+    assert sync_default["stale_pdf_terms"] == []
+    assert set(sync_default["legend_tax_terms"]) == {"open symbols", "dashed arcs"}
+    assert sync_default["synced"] is False
+
+    # 2. Scoped `legend_tax_text=caption` prevents cross-figure contamination while still using
+    #    `body_text` + `body_flat` to resolve `$e_{\mathrm{SPT}}$` token presence cleanly
+    assert _flatten_latex_for_sync is flatten_latex_for_sync
+    body_flat = flatten_latex_for_sync(unrelated_body)
+    precomputed_info = extract_pdf_text_info(pdf_path)
+
+    flatten_calls: list[str] = []
+    orig_flatten = flatten_latex_for_sync
+
+    def _spy_flatten(text: str) -> str:
+        flatten_calls.append(text)
+        return orig_flatten(text)
+
+    def _fail_extract(_path: Path | str):
+        raise AssertionError("extract_pdf_text_info should not be called when pdf_info is supplied")
+
+    monkeypatch.setattr("asr.pdf_render.flatten_latex_for_sync", _spy_flatten)
+    monkeypatch.setattr("asr.pdf_render.extract_pdf_text_info", _fail_extract)
+
+    sync_scoped = check_pdf_caption_sync(
+        pdf_path,
+        caption,
+        body_text=unrelated_body,
+        legend_tax_text=caption,
+        body_flat=body_flat,
+        pdf_info=precomputed_info,
+    )
+    assert sync_scoped["pdf_readable"] is True
+    assert sync_scoped["synced"] is True
+    assert sync_scoped["stale_pdf_terms"] == []
+    assert sync_scoped["legend_tax_terms"] == []
+    assert sync_scoped["issues"] == []
+    # Full manuscript `unrelated_body` must NOT have been re-flattened
+    assert all(unrelated_body not in arg for arg in flatten_calls)
+
+    # 3. Scoped `legend_tax_text` still catches legend-tax phrases present in the target figure's citing prose
+    citing_prose = f"{caption}\nAs shown in Fig.~1, hollow markers trace the boundary."
+    sync_citing = check_pdf_caption_sync(
+        pdf_path,
+        caption,
+        body_text=unrelated_body,
+        legend_tax_text=citing_prose,
+        body_flat=body_flat,
+        pdf_info=precomputed_info,
+    )
+    assert sync_citing["legend_tax_terms"] == ["hollow"]
+    assert sync_citing["synced"] is False
+
+    # 4. Explicit empty `legend_tax_text=""` suppresses legend-tax checks cleanly
+    sync_empty = check_pdf_caption_sync(
+        pdf_path,
+        caption + " Uses ringed bead markers.",
+        body_text=unrelated_body,
+        legend_tax_text="",
+        body_flat=body_flat,
+        pdf_info=precomputed_info,
+    )
+    assert sync_empty["legend_tax_terms"] == []
+    assert sync_empty["synced"] is True

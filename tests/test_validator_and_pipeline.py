@@ -1220,6 +1220,98 @@ async def test_pipeline_strips_weight_tags_in_draft_redraft_and_batch() -> None:
     assert "[weight:" not in captured_prompts[0]
 
 
+@pytest.mark.asyncio
+async def test_prose_reranker_penalizes_superlong_semicolon_cramming_and_preserves_tier0_order() -> None:
+    from asr.validator import score_prose_quality
+
+    # 1. Short idiomatic APS em-dash caveat must receive 0.0 cramming penalty
+    short_emdash = (
+        "Our finite-size DMRG scaling suggests---but does not prove---that "
+        "the bulk gap stays nonzero for <MATH_1>."
+    )
+    _, _, _, _, pen_emdash = score_prose_quality(short_emdash, source_masked=short_emdash, word_ratio=1.0)
+    assert pen_emdash == 0.0
+
+    # 2. >40w steep slope & multi-semicolon clause cramming receive clear penalty vs crisp split prose
+    crisp_3sent = (
+        "We study the lattice model <MATH_1> on periodic rings of length <MATH_2>. "
+        "The symmetry algebra fixes a projective phase between translation and duality. "
+        "Consequently, any unique gapped symmetric ground state is forbidden in the thermodynamic limit."
+    )
+    crammed_mega = (
+        "We study the lattice model <MATH_1> on periodic rings of length <MATH_2>; "
+        "the symmetry algebra fixes a projective phase between translation and duality; "
+        "consequently, any unique gapped symmetric ground state is strictly forbidden in the "
+        "thermodynamic limit across all local perturbations."
+    )
+    _, _, _, _, pen_crisp = score_prose_quality(crisp_3sent, source_masked=crisp_3sent, word_ratio=1.0)
+    max_sw_mega, _, _, _, pen_mega = score_prose_quality(crammed_mega, source_masked=crisp_3sent, word_ratio=1.0)
+    assert pen_crisp == 0.0
+    assert max_sw_mega == 41
+    # 41 words with 2 semicolons: (41-32)*0.25 + (41-40)*0.25 + 0.75*(2-1) = 2.25 + 0.25 + 0.75 = 3.25
+    assert pen_mega == pytest.approx(3.25)
+
+    # Single semicolon in a >32w sentence triggers +0.50 cramming penalty
+    long_one_semi = (
+        "We study the lattice model <MATH_1> on periodic rings of length <MATH_2> under weak "
+        "disorder; the symmetry algebra fixes a projective phase between translation and duality "
+        "across every finite chain size in the thermodynamic limit."
+    )
+    max_sw_semi, _, _, _, pen_semi = score_prose_quality(
+        long_one_semi, source_masked=long_one_semi, word_ratio=1.0
+    )
+    assert max_sw_semi == 35
+    # (35-32)*0.25 + 0.50 = 1.25
+    assert pen_semi == pytest.approx(1.25)
+
+    # 3. GOOD_DRAFT_MASKED stays at 0.0 (no regression on adaptive_waves early-stop)
+    m_skel = mask_text(SAMPLE_SKELETON).masked
+    _, _, _, _, pen_good = score_prose_quality(GOOD_DRAFT_MASKED, source_masked=m_skel, word_ratio=1.05)
+    assert pen_good == 0.0
+
+    # 4. End-to-end Best-of-N ranking: crisp Tier-0 > crammed 2-short-paren Tier-0 > smoother drifting Tier-2
+    cfg = load_config()
+    skel = (
+        "[ROLE] result\n"
+        "[POINTS]\n"
+        "- [rigor: derivation] For even system size $L$, the multiplicity-free Hamiltonian $H$ "
+        "preserves translation symmetry up to a boundary phase at fixed coupling $g$.\n"
+    )
+    orig = (
+        "For even system size $L$, the multiplicity-free Hamiltonian $H$ preserves translation "
+        "symmetry up to a boundary phase at fixed coupling $g$."
+    )
+    cand_t0_crisp = (
+        "For even system size <MATH_1>, the multiplicity-free Hamiltonian <MATH_2> preserves "
+        "translation symmetry up to a boundary phase at fixed coupling <MATH_3>."
+    )
+    cand_t0_two_parens = (
+        "The multiplicity-free Hamiltonian <MATH_2> (for even <MATH_1>) preserves translation "
+        "symmetry (up to a boundary phase) at fixed coupling <MATH_3>."
+    )
+    # Tier-2 smoother candidate drops `multiplicity-free`
+    cand_t2_drifting = (
+        "For even system size <MATH_1>, the Hamiltonian <MATH_2> preserves translation "
+        "symmetry up to a boundary phase at fixed coupling <MATH_3>."
+    )
+
+    resp = await draft_paragraph(
+        skel,
+        "prl",
+        cfg,
+        backend=MockBackend([cand_t2_drifting, cand_t0_two_parens, cand_t0_crisp]),
+        n=3,
+        original=orig,
+        auto_redraft=False,
+    )
+    assert [c.fidelity_tier for c in resp.candidates] == [0, 0, 2]
+    assert resp.candidates[0].style_penalty < resp.candidates[1].style_penalty
+    assert resp.candidates[1].style_penalty >= 1.60  # blocks premature adaptive_waves early-stop
+    assert "(" not in resp.candidates[0].unmasked_text
+    assert resp.candidates[2].needs_redraft is True
+
+
+
 
 
 

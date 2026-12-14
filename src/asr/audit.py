@@ -30,17 +30,32 @@ from asr.masker import (
     mask_text,
     unmask_text,
 )
+from asr.density_remediation import (
+    HARD_CAUSAL_OPEN_RE,
+    SOFT_ANAPHORIC_OPEN_RE,
+    TOPIC_SHIFT_OPEN_RE,
+    _call_with_supported_kwargs,
+    jaccard_similarity,
+)
 from asr.mentor_lint import (
     _phrase_pattern,
+    analyze_sentence_load,
+    compute_concept_density,
     detect_phase15_advisory_flags,
     lint_physics_prose,
+    resolve_lint_profile,
 )
 from asr.postprocess import (
     check_and_restore_locked_terms,
     extract_locked_terms,
     extract_skeleton_weights,
 )
-from asr.rules import PaperContext, ProjectRules, merge_rules_and_context
+from asr.rules import (
+    PaperContext,
+    ProjectRules,
+    extract_prose_symbol_stems,
+    merge_rules_and_context,
+)
 from asr.validator import (
     ABBR_DOT_RE,
     CHAT_PREAMBLE_RE,
@@ -99,7 +114,7 @@ AGENT_AUDIT_PROTOCOL = (
 
 @dataclass
 class DriftAlert:
-    code: str  # NEGATION_SHIFT | QUANTIFIER_SHIFT | DROPPED_CONDITION | CERTAINTY_INFLATION | MISSING_TERMS | MISSING_LOCKED_TERM | SIGN_OR_BOUND_SHIFT | DEPRECATED_TERM_RETAINED | MISSING_MATH_QUALIFIER | CONCEPT_SUBSTITUTION | ENTITY_BINDING_SHIFT | PAREN_PATCH_REGRESSION
+    code: str  # NEGATION_SHIFT | QUANTIFIER_SHIFT | DROPPED_CONDITION | CERTAINTY_INFLATION | MISSING_TERMS | MISSING_LOCKED_TERM | SIGN_OR_BOUND_SHIFT | DEPRECATED_TERM_RETAINED | MISSING_MATH_QUALIFIER | CONCEPT_SUBSTITUTION | ENTITY_BINDING_SHIFT | PAREN_PATCH_REGRESSION | DENSITY_REGRESSION
     severity: str  # "high" | "medium"
     detail: str
     original_matches: list[str] = field(default_factory=list)
@@ -130,6 +145,7 @@ class SkeletonCheckReport:
     weight_summary: dict[str, list[str]] = field(default_factory=dict)
     cut_candidates: list[str] = field(default_factory=list)
     phase15_flags: list[dict[str, str]] = field(default_factory=list)
+    density_assessment: dict[str, Any] = field(default_factory=dict)
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -151,6 +167,7 @@ class AuditReport:
     high_alert_count: int = 0
     fidelity_passed: bool = True
     missing_premises: list[str] = field(default_factory=list)
+    density_comparison: dict[str, Any] = field(default_factory=dict)
 
     @property
     def passed(self) -> bool:
@@ -641,8 +658,21 @@ def _check_negation_shift(orig_prose: str, cand_prose: str) -> DriftAlert | None
 
     o_pref_set = set(o_pref.keys())
     c_pref_set = set(c_pref.keys())
-    dropped_pref = sorted(o_pref_set - c_pref_set)
-    added_pref = sorted(c_pref_set - o_pref_set)
+
+    def _has_closed_non_form(pref: str, prose: str) -> bool:
+        if not pref.startswith("non-"):
+            return False
+        stem = pref[4:]
+        if len(stem) < 3:
+            return False
+        return bool(re.search(rf"\bnon{re.escape(stem)}\b", prose, re.IGNORECASE))
+
+    dropped_pref = sorted(
+        p for p in (o_pref_set - c_pref_set) if not _has_closed_non_form(p, cand_prose)
+    )
+    added_pref = sorted(
+        p for p in (c_pref_set - o_pref_set) if not _has_closed_non_form(p, orig_prose)
+    )
     if dropped_pref:
         diffs.append(f"dropped_prefix:{','.join(dropped_pref)}")
     if added_pref:
@@ -671,7 +701,7 @@ _QUANTIFIER_GROUPS: tuple[tuple[str, re.Pattern[str]], ...] = (
     (
         "universal",
         re.compile(
-            r"\b(?:for\s+all|(?<!\bat\s)all|every|any|always|arbitrary)\b",
+            r"\b(?:for\s+all|(?<!\bat\s)all|every|each(?!\s+other\b)|any|always|arbitrary)\b",
             re.IGNORECASE,
         ),
     ),
@@ -2210,6 +2240,266 @@ def _collect_phase15_flags(
     return flags
 
 
+_SKEL_DENSITY_HEADER_RE = re.compile(
+    r"^\s*\[(ROLE|TRANSITION|POINTS|CONDITIONS|CAVEATS|LOCKED_TERMS)\](.*)$",
+    re.IGNORECASE,
+)
+_SKEL_DENSITY_BULLET_RE = re.compile(r"^\s*[-*•]\s+(.+)$")
+_SKEL_DENSITY_WEIGHT_RE = re.compile(r"\[weight\s*:\s*([a-z_]+)\]", re.IGNORECASE)
+
+
+def assess_skeleton_density(
+    raw_skeleton: str,
+    *,
+    profile: str = "prl_main",
+    rules: ProjectRules | None = None,
+    entity_mapping: dict[str, str] | None = None,
+) -> dict[str, Any]:
+    """Assess pre-draft Skeleton IR cognitive & entity load before handing off to Comet 4.0.
+
+    Returns a structured `density_assessment` with `recommended_action` in
+    ``{"keep", "prune_cut_candidates", "split_paragraph"}`` and, when splitting is
+    recommended, a bullet-level `suggested_split` that routes `[CONDITIONS]`/`[CAVEATS]`
+    bullets by symbol affinity. Never recommends splitting `[ROLE] abstract`.
+    """
+    norm = _normalize_newlines(raw_skeleton)
+    role_match = re.search(
+        r"^\s*\[ROLE\]\s*([A-Za-z_]+)\b",
+        norm,
+        re.IGNORECASE | re.MULTILINE,
+    )
+    detected_role = role_match.group(1).lower() if role_match else None
+    is_abstract = detected_role == "abstract"
+
+    resolved_profile = resolve_lint_profile(profile, text=norm, is_abstract=is_abstract)
+    known_syms = set(rules.known_symbols) if rules else set()
+
+    cur_sec = "POINTS"
+    bullets: list[dict[str, Any]] = []
+    for ln in norm.splitlines():
+        hm = _SKEL_DENSITY_HEADER_RE.match(ln)
+        if hm:
+            cur_sec = hm.group(1).upper()
+            continue
+        if cur_sec == "LOCKED_TERMS":
+            continue
+        bm = _SKEL_DENSITY_BULLET_RE.match(ln)
+        if not bm:
+            continue
+        raw_bullet = bm.group(1).strip()
+        weights = [w.lower() for w in _SKEL_DENSITY_WEIGHT_RE.findall(raw_bullet)]
+        is_cut = "cut_candidate" in weights
+        clean_bullet = _SKEL_DENSITY_WEIGHT_RE.sub("", raw_bullet)
+        clean_bullet, _ = extract_locked_terms(clean_bullet)
+        clean_no_rigor = IR_TAG_RE.sub("", clean_bullet).strip()
+
+        mres = mask_text(clean_no_rigor, mask_numbers=True, preserve_comments=False)
+        phs = extract_placeholders(mres.masked)
+        math_raws: list[str] = []
+        for p in phs:
+            if not p.startswith(("<MATH_", "<DMATH_")):
+                continue
+            if p in mres.mapping:
+                math_raws.append(mres.mapping[p])
+            elif entity_mapping and p in entity_mapping:
+                math_raws.append(entity_mapping[p])
+
+        new_stems = extract_prose_symbol_stems(math_raws, known_symbols=known_syms)
+        active_stems = extract_prose_symbol_stems(math_raws, known_symbols=None)
+        wc = prose_word_count(mres.masked)
+        rwc = wc + len(phs)
+        bullets.append(
+            {
+                "bullet_index": len(bullets),
+                "section": cur_sec,
+                "is_cut_candidate": is_cut,
+                "text": clean_no_rigor,
+                "word_count": wc,
+                "reading_words": rwc,
+                "placeholder_count": len(phs),
+                "new_stems": new_stems,
+                "active_stems": active_stems,
+            }
+        )
+
+    def _compute_metrics(blist: list[dict[str, Any]]) -> dict[str, Any]:
+        pts = sum(1 for b in blist if b["section"] == "POINTS")
+        conds = sum(1 for b in blist if b["section"] == "CONDITIONS")
+        cavs = sum(1 for b in blist if b["section"] == "CAVEATS")
+        total_b = len(blist)
+        skel_rw = sum(int(b["reading_words"]) for b in blist)
+        est_w = round(skel_rw * 1.15)
+        ph_cnt = sum(int(b["placeholder_count"]) for b in blist)
+        new_syms = sorted(set().union(*(set(b["new_stems"]) for b in blist))) if blist else []
+        act_syms = sorted(set().union(*(set(b["active_stems"]) for b in blist))) if blist else []
+        return {
+            "points_count": pts,
+            "conditions_count": conds,
+            "caveats_count": cavs,
+            "total_bullets": total_b,
+            "skeleton_words": skel_rw,
+            "estimated_prose_words": est_w,
+            "placeholder_count": ph_cnt,
+            "distinct_new_symbols": len(new_syms),
+            "distinct_active_symbols": len(act_syms),
+        }
+
+    if is_abstract:
+        caps = {"bullets": 5, "words": 150, "placeholders": 8, "new_syms": 5, "active_syms": 6}
+    elif resolved_profile == "sm_appendix":
+        caps = {"bullets": 8, "words": 195, "placeholders": 14, "new_syms": 8, "active_syms": 10}
+    else:
+        caps = {"bullets": 6, "words": 165, "placeholders": 10, "new_syms": 6, "active_syms": 8}
+
+    def _check_overload(m: dict[str, Any]) -> list[str]:
+        reasons: list[str] = []
+        if m["total_bullets"] > caps["bullets"]:
+            reasons.append(f"bullets:{m['total_bullets']}>{caps['bullets']}")
+        if m["estimated_prose_words"] > caps["words"]:
+            reasons.append(f"est_words:{m['estimated_prose_words']}>{caps['words']}")
+        if m["placeholder_count"] > caps["placeholders"]:
+            reasons.append(f"placeholders:{m['placeholder_count']}>{caps['placeholders']}")
+        if m["distinct_new_symbols"] > caps["new_syms"]:
+            reasons.append(f"new_symbols:{m['distinct_new_symbols']}>{caps['new_syms']}")
+        elif m["distinct_active_symbols"] > caps["active_syms"]:
+            reasons.append(f"active_symbols:{m['distinct_active_symbols']}>{caps['active_syms']}")
+        return reasons
+
+    all_m = _compute_metrics(bullets)
+    kept_bullets = [b for b in bullets if not b["is_cut_candidate"]]
+    cut_bullets = [b for b in bullets if b["is_cut_candidate"]]
+    pruned_m = _compute_metrics(kept_bullets)
+
+    reasons_all = _check_overload(all_m)
+    reasons_pruned = _check_overload(pruned_m)
+    overloaded = bool(reasons_all)
+    split_allowed = not is_abstract
+    points_kept = [b for b in kept_bullets if b["section"] == "POINTS"]
+    suggested_split: dict[str, Any] | None = None
+
+    if not overloaded:
+        rec_action = "prune_cut_candidates" if cut_bullets else "keep"
+    elif cut_bullets and not reasons_pruned:
+        rec_action = "prune_cut_candidates"
+    elif split_allowed and len(points_kept) >= 3:
+        rec_action = "split_paragraph"
+        total_w = max(sum(int(b["reading_words"]) for b in points_kept), 1)
+        total_l = max(
+            sum(
+                int(b["reading_words"]) + 4 * len(b["active_stems"]) + 2 * int(b["placeholder_count"])
+                for b in points_kept
+            ),
+            1,
+        )
+        best_k = 0
+        best_sc = -1e9
+        cw = 0
+        cl = 0
+        for k in range(len(points_kept) - 1):
+            b_cur = points_kept[k]
+            b_nxt = points_kept[k + 1]
+            cw += int(b_cur["reading_words"])
+            cl += (
+                int(b_cur["reading_words"])
+                + 4 * len(b_cur["active_stems"])
+                + 2 * int(b_cur["placeholder_count"])
+            )
+            wf = cw / total_w
+            lf = cl / total_l
+            sc = 0.8 * (1.0 - abs(lf - 0.5) * 2.0) + 0.6 * (1.0 - abs(wf - 0.5) * 2.0)
+            nxt_txt = str(b_nxt["text"])
+            if HARD_CAUSAL_OPEN_RE.match(nxt_txt):
+                sc -= 2.5
+            elif SOFT_ANAPHORIC_OPEN_RE.match(nxt_txt):
+                sc -= 1.5
+            if TOPIC_SHIFT_OPEN_RE.match(nxt_txt):
+                sc += 1.2
+            left_s: set[str] = set().union(*(set(x["active_stems"]) for x in points_kept[: k + 1]))
+            right_s: set[str] = set().union(*(set(x["active_stems"]) for x in points_kept[k + 1 :]))
+            if left_s or right_s:
+                sc += 0.8 * (1.0 - jaccard_similarity(left_s, right_s))
+            if sc > best_sc:
+                best_sc = sc
+                best_k = k
+
+        p1_pts = points_kept[: best_k + 1]
+        p2_pts = points_kept[best_k + 1 :]
+        p1_syms: set[str] = set().union(*(set(x["active_stems"]) for x in p1_pts)) if p1_pts else set()
+        p2_syms: set[str] = set().union(*(set(x["active_stems"]) for x in p2_pts)) if p2_pts else set()
+
+        p1_conds: list[dict[str, Any]] = []
+        p2_conds: list[dict[str, Any]] = []
+        shared_conds: list[dict[str, Any]] = []
+        for b in kept_bullets:
+            if b["section"] == "POINTS":
+                continue
+            bs = set(b["active_stems"])
+            ov1 = len(bs & p1_syms)
+            ov2 = len(bs & p2_syms)
+            if ov1 > ov2:
+                p1_conds.append(b)
+            elif ov2 > ov1:
+                p2_conds.append(b)
+            else:
+                shared_conds.append(b)
+
+        p1_all = p1_pts + p1_conds
+        p2_all = p2_pts + p2_conds
+        suggested_split = {
+            "split_after_point_index": best_k,
+            "paragraph_1_bullets": [
+                {
+                    "bullet_index": b["bullet_index"],
+                    "section": b["section"],
+                    "snippet": str(b["text"])[:75],
+                }
+                for b in p1_all
+            ],
+            "paragraph_2_bullets": [
+                {
+                    "bullet_index": b["bullet_index"],
+                    "section": b["section"],
+                    "snippet": str(b["text"])[:75],
+                }
+                for b in p2_all
+            ],
+            "shared_conditions_or_caveats": [
+                {
+                    "bullet_index": b["bullet_index"],
+                    "section": b["section"],
+                    "snippet": str(b["text"])[:75],
+                }
+                for b in shared_conds
+            ],
+            "dropped_cut_candidates": [
+                {
+                    "bullet_index": b["bullet_index"],
+                    "section": b["section"],
+                    "snippet": str(b["text"])[:75],
+                }
+                for b in cut_bullets
+            ],
+            "estimated_words_p1": round(sum(int(b["reading_words"]) for b in p1_all) * 1.15),
+            "estimated_words_p2": round(sum(int(b["reading_words"]) for b in p2_all) * 1.15),
+        }
+    else:
+        rec_action = "prune_cut_candidates"
+
+    return {
+        "profile": resolved_profile,
+        "role": detected_role,
+        "overloaded": overloaded,
+        "split_allowed": split_allowed,
+        "recommended_action": rec_action,
+        "overload_reasons": reasons_all,
+        "overload_reasons_after_prune": reasons_pruned,
+        "metrics": all_m,
+        "metrics_after_prune": pruned_m if cut_bullets else None,
+        "cut_candidate_count": len(cut_bullets),
+        "suggested_split": suggested_split,
+    }
+
+
 def check_skeleton_drift(
     original_text: str,
     skeleton_text: str,
@@ -2219,6 +2509,8 @@ def check_skeleton_drift(
     rules: ProjectRules | None = None,
     context: PaperContext | None = None,
     approved_rephrases: dict[str, str] | None = None,
+    profile: str = "prl_main",
+    strict_density: bool = False,
 ) -> SkeletonCheckReport:
     """Validate Step-1 fidelity (Original Draft -> Paragraph Skeleton IR).
 
@@ -2323,11 +2615,30 @@ def check_skeleton_drift(
     hard_errors: list[str] = []
     warnings: list[str] = list(weight_warnings)
 
+    def _apply_skeleton_density(entity_map: dict[str, str] | None = None) -> dict[str, Any]:
+        assessment = assess_skeleton_density(
+            skeleton_text,
+            profile=profile,
+            rules=effective_rules,
+            entity_mapping=entity_map,
+        )
+        if assessment.get("overloaded"):
+            warn_tag = f"skeleton_overload:{assessment['recommended_action']}"
+            if warn_tag not in warnings:
+                warnings.append(warn_tag)
+            unprunable_reasons = assessment.get("overload_reasons_after_prune") or []
+            if strict_density and unprunable_reasons:
+                err_tag = f"skeleton_overload:{','.join(unprunable_reasons[:3])}"
+                if err_tag not in hard_errors:
+                    hard_errors.append(err_tag)
+        return assessment
+
     # Case A: Both already masked (no raw LaTeX detected)
     if orig_pre_ph and skel_pre_ph and orig_m.total_placeholders == 0 and skel_m.total_placeholders == 0:
         vrep = validate_skeleton(orig_strip, skel_strip, prompt_variant=detected_variant)
         hard_errors.extend(vrep.hard_errors)
         warnings.extend(vrep.warnings)
+        density_assessment = _apply_skeleton_density()
         orig_prose = _clean_prose_for_drift(orig_strip, strip_ir_tags=False)
         skel_prose = _clean_prose_for_drift(skel_strip, strip_ir_tags=True)
         drift_alerts = _run_drift_alerts(
@@ -2354,6 +2665,7 @@ def check_skeleton_drift(
             weight_summary=weight_summary,
             cut_candidates=cut_candidates,
             phase15_flags=phase15_flags,
+            density_assessment=density_assessment,
         )
 
     # Case B: Raw original + already-masked skeleton (e.g., user ran `asr mask` then wrote masked skeleton)
@@ -2361,6 +2673,7 @@ def check_skeleton_drift(
         vrep = validate_skeleton(orig_m.masked, skel_strip, prompt_variant=detected_variant)
         hard_errors.extend(vrep.hard_errors)
         warnings.extend(vrep.warnings)
+        density_assessment = _apply_skeleton_density(entity_map=orig_m.mapping)
         # Unmask skeleton with original mapping (non-strict) so math/sign drift alerts can inspect interiors
         skel_unmasked = unmask_text(skel_strip, orig_m.mapping, strict=False)
         skel_unmasked_m = mask_text(skel_unmasked, mask_numbers=mask_numbers, preserve_comments=has_comment_ph)
@@ -2390,6 +2703,7 @@ def check_skeleton_drift(
             weight_summary=weight_summary,
             cut_candidates=cut_candidates,
             phase15_flags=phase15_flags,
+            density_assessment=density_assessment,
         )
 
     # Case C: Raw original + Raw skeleton (or plain prose with zero LaTeX entities)
@@ -2420,6 +2734,7 @@ def check_skeleton_drift(
             continue
         hard_errors.append(err)
     warnings.extend(vrep.warnings)
+    density_assessment = _apply_skeleton_density()
 
     orig_prose = _clean_prose_for_drift(orig_m.masked, strip_ir_tags=False)
     skel_prose = _clean_prose_for_drift(skel_m.masked, strip_ir_tags=True)
@@ -2448,6 +2763,7 @@ def check_skeleton_drift(
         weight_summary=weight_summary,
         cut_candidates=cut_candidates,
         phase15_flags=phase15_flags,
+        density_assessment=density_assessment,
     )
 
 
@@ -2787,6 +3103,175 @@ def _collect_missing_premises(
     return missing
 
 
+def compute_audit_density_comparison(
+    orig_text: str,
+    cand_text: str,
+    *,
+    is_raw_latex: bool = True,
+    orig_mask_res: MaskResult | None = None,
+    cand_mask_res: MaskResult | None = None,
+    rules: ProjectRules | None = None,
+    prior_symbols: set[str] | None = None,
+    exempt_symbols: set[str] | None = None,
+    profile: str = "auto",
+) -> tuple[dict[str, Any], DriftAlert | None]:
+    """Compare original vs candidate concept density & sentence load and emit medium `DENSITY_REGRESSION`.
+
+    Reuses pre-computed `orig_mask_res` / `cand_mask_res` when supported by `mentor_lint`
+    helpers, reads optional `prose_cognitive_load` safely, and guards against false positives
+    when prose is tightened while preserving identical math symbols.
+    """
+    probe_text = f"{orig_text}\n{cand_text}" if (profile or "auto").strip().lower() == "auto" else cand_text
+    resolved = resolve_lint_profile(profile, text=probe_text)
+
+    o_dens = _call_with_supported_kwargs(
+        compute_concept_density,
+        orig_text,
+        is_raw_latex=is_raw_latex,
+        rules=rules,
+        profile=resolved,
+        prior_symbols=prior_symbols,
+        exempt_symbols=exempt_symbols,
+        mask_res=orig_mask_res,
+    )
+    c_dens = _call_with_supported_kwargs(
+        compute_concept_density,
+        cand_text,
+        is_raw_latex=is_raw_latex,
+        rules=rules,
+        profile=resolved,
+        prior_symbols=prior_symbols,
+        exempt_symbols=exempt_symbols,
+        mask_res=cand_mask_res,
+    )
+    o_sent = _call_with_supported_kwargs(
+        analyze_sentence_load,
+        orig_text,
+        is_raw_latex=is_raw_latex,
+        profile=resolved,
+        mask_res=orig_mask_res,
+    )
+    c_sent = _call_with_supported_kwargs(
+        analyze_sentence_load,
+        cand_text,
+        is_raw_latex=is_raw_latex,
+        profile=resolved,
+        mask_res=cand_mask_res,
+    )
+
+    long_cap = int(c_sent["long_sentence_cap"])
+    o_load = float(o_dens["concept_load"])
+    c_load = float(c_dens["concept_load"])
+    d_load = round(c_load - o_load, 2)
+    d_dens = round(
+        float(c_dens["concept_density_per_100w"]) - float(o_dens["concept_density_per_100w"]),
+        2,
+    )
+    d_max_sw = int(c_sent["max_sentence_words"]) - int(o_sent["max_sentence_words"])
+    d_parens = int(c_sent["prose_paren_count"]) - int(o_sent["prose_paren_count"])
+    d_max_sp = int(c_sent["max_sentence_parens"]) - int(o_sent["max_sentence_parens"])
+
+    o_prose_load = float(o_dens.get("prose_cognitive_load", 0.0) or 0.0)
+    c_prose_load = float(c_dens.get("prose_cognitive_load", 0.0) or 0.0)
+    o_prose_dens = float(o_dens.get("prose_density_per_100w", 0.0) or 0.0)
+    c_prose_dens = float(c_dens.get("prose_density_per_100w", 0.0) or 0.0)
+    d_prose_load = round(c_prose_load - o_prose_load, 2)
+    d_prose_dens = round(c_prose_dens - o_prose_dens, 2)
+
+    reg_reasons: list[str] = []
+    if int(c_sent["max_sentence_words"]) > long_cap and d_max_sw >= 8:
+        reg_reasons.append(
+            f"max_sentence_words:{o_sent['max_sentence_words']}->{c_sent['max_sentence_words']}(cap={long_cap})"
+        )
+    if (int(c_sent["max_sentence_parens"]) >= 2 and d_max_sp >= 1) or (
+        int(c_sent["prose_paren_count"]) >= 3 and d_parens >= 2
+    ):
+        reg_reasons.append(
+            f"prose_parens:{o_sent['prose_paren_count']}(max {o_sent['max_sentence_parens']}/sent)->"
+            f"{c_sent['prose_paren_count']}(max {c_sent['max_sentence_parens']}/sent)"
+        )
+    if bool(c_dens["triggered"]) and d_load >= 2.0 and d_dens >= 1.5:
+        reg_reasons.append(
+            f"concept_load:{o_dens['concept_load']}->{c_dens['concept_load']} "
+            f"({o_dens['concept_density_per_100w']}->{c_dens['concept_density_per_100w']}/100w)"
+        )
+    if bool(c_dens.get("prose_load_triggered")) and d_prose_load >= 2.0 and d_prose_dens >= 2.0:
+        reg_reasons.append(
+            f"prose_cognitive_load:{o_prose_load:.1f}->{c_prose_load:.1f} "
+            f"({o_prose_dens:.1f}->{c_prose_dens:.1f}/100w)"
+        )
+
+    improved = not reg_reasons and (
+        (int(o_sent["max_sentence_words"]) > long_cap and d_max_sw <= -6)
+        or (int(o_sent["prose_paren_count"]) >= 2 and d_parens <= -1)
+        or (bool(o_dens["triggered"]) and d_load <= -2.0)
+        or (bool(o_dens.get("prose_load_triggered")) and d_prose_load <= -2.0)
+    )
+    verdict = "regressed" if reg_reasons else ("improved" if improved else "neutral")
+
+    comp: dict[str, Any] = {
+        "profile": resolved,
+        "original": {
+            "word_count": int(o_dens["word_count"]),
+            "concept_load": o_dens["concept_load"],
+            "concept_density_per_100w": float(o_dens["concept_density_per_100w"]),
+            "prose_cognitive_load": o_prose_load,
+            "prose_density_per_100w": o_prose_dens,
+            "max_sentence_words": int(o_sent["max_sentence_words"]),
+            "long_sentence_count": int(o_sent["long_sentence_count"]),
+            "prose_paren_count": int(o_sent["prose_paren_count"]),
+            "max_sentence_parens": int(o_sent["max_sentence_parens"]),
+            "sentence_load_level": str(o_sent["sentence_load_level"]),
+        },
+        "candidate": {
+            "word_count": int(c_dens["word_count"]),
+            "concept_load": c_dens["concept_load"],
+            "concept_density_per_100w": float(c_dens["concept_density_per_100w"]),
+            "prose_cognitive_load": c_prose_load,
+            "prose_density_per_100w": c_prose_dens,
+            "max_sentence_words": int(c_sent["max_sentence_words"]),
+            "long_sentence_count": int(c_sent["long_sentence_count"]),
+            "prose_paren_count": int(c_sent["prose_paren_count"]),
+            "max_sentence_parens": int(c_sent["max_sentence_parens"]),
+            "sentence_load_level": str(c_sent["sentence_load_level"]),
+        },
+        "delta": {
+            "word_count": int(c_dens["word_count"]) - int(o_dens["word_count"]),
+            "concept_load": d_load,
+            "concept_density_per_100w": d_dens,
+            "prose_cognitive_load": d_prose_load,
+            "prose_density_per_100w": d_prose_dens,
+            "max_sentence_words": d_max_sw,
+            "prose_paren_count": d_parens,
+            "max_sentence_parens": d_max_sp,
+        },
+        "verdict": verdict,
+        "regression_reasons": reg_reasons,
+    }
+
+    alert: DriftAlert | None = None
+    if reg_reasons:
+        alert = DriftAlert(
+            code="DENSITY_REGRESSION",
+            severity="medium",
+            detail=(
+                f"Candidate is denser or harder to parse than original ({'; '.join(reg_reasons)}) — "
+                "split long compound sentences or weave parentheticals into prose."
+            ),
+            original_matches=[
+                f"max_sent={o_sent['max_sentence_words']}w",
+                f"parens={o_sent['prose_paren_count']}",
+                f"load={o_dens['concept_load']}",
+            ],
+            candidate_matches=[
+                f"max_sent={c_sent['max_sentence_words']}w",
+                f"parens={c_sent['prose_paren_count']}",
+                f"load={c_dens['concept_load']}",
+            ],
+        )
+    return comp, alert
+
+
 # ---------------------------------------------------------------------------
 # Public API 2: audit_draft (Cross-Step Original <-> Candidate Audit)
 # ---------------------------------------------------------------------------
@@ -2806,6 +3291,7 @@ def audit_draft(
     approved_rephrases: dict[str, str] | None = None,
     locked_terms: list[str] | None = None,
     strict_alerts: bool = False,
+    profile: str = "auto",
 ) -> AuditReport:
     """Run deterministic cross-step fidelity audit between original draft and candidate prose."""
     cfg = validation_config or ValidationConfig()
@@ -2816,6 +3302,17 @@ def audit_draft(
         context=context,
         extra_known_acronyms=known_acronyms,
     )
+    prior_syms = (
+        {s.strip() for s in context.defined_symbols if s and s.strip()}
+        if context is not None and context.defined_symbols
+        else None
+    )
+    if rules is not None:
+        exempt_syms: set[str] | None = {s.strip() for s in rules.known_symbols if s and s.strip()}
+    elif context is not None:
+        exempt_syms = set()
+    else:
+        exempt_syms = None
     if approved_rephrases:
         merged_rephrases.update(approved_rephrases)
 
@@ -2878,11 +3375,14 @@ def audit_draft(
             empty_alerts,
             missing_locked_empty,
         )
-        mentor = lint_physics_prose(
+        mentor = _call_with_supported_kwargs(
+            lint_physics_prose,
             "",
             is_raw_latex=True,
             known_acronyms=effective_acronyms or None,
             rules=effective_rules,
+            prior_symbols=prior_syms,
+            exempt_symbols=exempt_syms,
         ).to_dict()
         pa_lint = _run_optional_physanchor_lint(physanchor_toml)
         checklist = _build_claim_checklist(orig_strip, skel_norm, empty_alerts, mask_numbers=mask_numbers)
@@ -2991,6 +3491,24 @@ def audit_draft(
                 )
             )
 
+    # Original <-> Candidate readability / density comparison (medium advisory `DENSITY_REGRESSION`)
+    pair_is_premasked = bool(
+        orig_pre_ph and orig_m.total_placeholders == 0 and cand_m.total_placeholders == 0
+    )
+    density_comparison, density_alert = compute_audit_density_comparison(
+        orig_strip,
+        cand_strip,
+        is_raw_latex=not pair_is_premasked,
+        orig_mask_res=orig_m if not pair_is_premasked else None,
+        cand_mask_res=cand_m if not pair_is_premasked else None,
+        rules=effective_rules,
+        prior_symbols=prior_syms,
+        exempt_symbols=exempt_syms,
+        profile=profile,
+    )
+    if density_alert is not None:
+        drift_alerts.append(density_alert)
+
     high_alerts = [a for a in drift_alerts if a.severity == "high"]
     high_alert_count = len(high_alerts)
     if strict_alerts and high_alerts:
@@ -3008,12 +3526,18 @@ def audit_draft(
         missing_locked_terms,
     )
 
-    # Advisory mentor lint (universal readability + optional `.asr-rules.yaml`)
-    mentor = lint_physics_prose(
+    # Advisory mentor lint (universal readability + optional `.asr-rules.yaml`, reusing `cand_m` when lossless)
+    mentor_profile = density_comparison.get("profile", "prl_main")
+    mentor = _call_with_supported_kwargs(
+        lint_physics_prose,
         cand_strip,
-        is_raw_latex=True,
+        is_raw_latex=not pair_is_premasked,
         known_acronyms=effective_acronyms or None,
         rules=effective_rules,
+        profile=mentor_profile,
+        prior_symbols=prior_syms,
+        exempt_symbols=exempt_syms,
+        mask_res=cand_m if (not pair_is_premasked and "%" not in cand_strip) else None,
     ).to_dict()
 
     # Optional PhysAnchor dynamic lint
@@ -3045,4 +3569,5 @@ def audit_draft(
         high_alert_count=high_alert_count,
         fidelity_passed=fidelity_passed,
         missing_premises=missing_premises,
+        density_comparison=density_comparison,
     )

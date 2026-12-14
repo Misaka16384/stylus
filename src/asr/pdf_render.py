@@ -732,7 +732,14 @@ def extract_pdf_text_info(pdf_path: Path | str) -> dict[str, Any]:
     }
 
 
-def _flatten_latex_for_sync(text: str) -> str:
+_LATEX_WRAPPER_RE = re.compile(
+    r"\\(?:mathrm|text|textrm|textbf|mathbf|mathsf|mathcal|mathit|operatorname)\{([^{}]*)\}"
+)
+_SUB_BRACE_RE = re.compile(r"([A-Za-z])_\{([A-Za-z0-9]+)\}")
+_SUB_SIMPLE_RE = re.compile(r"([A-Za-z])_([A-Za-z0-9]+)")
+
+
+def flatten_latex_for_sync(text: str) -> str:
     """Flatten common LaTeX wrappers (`\\mathrm{...}`, `e_{\\mathrm{SPT}}`, Greek) for token sync."""
     if not text:
         return ""
@@ -747,14 +754,14 @@ def _flatten_latex_for_sync(text: str) -> str:
     )
     flat = _GREEK_MACRO_RE.sub(lambda m: LATEX_GREEK_TO_UNICODE[m.group(1)], flat)
     for _ in range(3):
-        flat = re.sub(
-            r"\\(?:mathrm|text|textrm|textbf|mathbf|mathsf|mathcal|mathit|operatorname)\{([^{}]*)\}",
-            r"\1",
-            flat,
-        )
-    flat = re.sub(r"([A-Za-z])_\{([A-Za-z0-9]+)\}", r"\1\2", flat)
-    flat = re.sub(r"([A-Za-z])_([A-Za-z0-9]+)", r"\1\2", flat)
+        flat = _LATEX_WRAPPER_RE.sub(r"\1", flat)
+    flat = _SUB_BRACE_RE.sub(r"\1\2", flat)
+    flat = _SUB_SIMPLE_RE.sub(r"\1\2", flat)
     return flat
+
+
+# Backward-compatible private alias
+_flatten_latex_for_sync = flatten_latex_for_sync
 
 
 def _term_present_in_text(term: str, raw_text: str, flat_text: str) -> bool:
@@ -775,7 +782,7 @@ def _term_present_in_text(term: str, raw_text: str, flat_text: str) -> bool:
 
 def _caption_mentioned_size_tags(caption_text: str) -> set[str]:
     """Extract explicitly mentioned `L=\\d+` / `N=\\d+` tags (including lists like `L=14, 21`)."""
-    flat = _flatten_latex_for_sync(caption_text)
+    flat = flatten_latex_for_sync(caption_text)
     flat = flat.replace("{", " ").replace("}", " ")
     mentioned = set(_extract_size_tags(flat))
 
@@ -799,6 +806,9 @@ def check_pdf_caption_sync(
     body_text: str = "",
     known_acronyms: set[str] | None = None,
     deprecated_terms: set[str] | None = None,
+    legend_tax_text: str | None = None,
+    body_flat: str | None = None,
+    pdf_info: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Compare embedded PDF figure text against caption and body prose for sync & legend-tax issues.
 
@@ -808,12 +818,22 @@ def check_pdf_caption_sync(
     2. Caption `Step \\d+` / `Steps \\d+--\\d+` claims absent from PDF text (e.g., `Step 0`).
     3. Multiple system-size parameters (`L=\\d+`, `N=\\d+`) in PDF omitted from `caption_text`.
     4. Visual legend-tax jargon (`ringed bead`, `dashed even-d`, `open symbols`, `hollow`,
-       `solid arcs`, `dashed arcs`) in `caption_text` or citing `body_text`.
+       `solid arcs`, `dashed arcs`) in `legend_tax_text` (defaults to `caption_text + body_text`
+       when `legend_tax_text is None`; pass `caption_text` or figure-specific citing prose to
+       avoid cross-figure contamination from unrelated manuscript paragraphs).
+
+    Optional `body_flat` (precomputed via `flatten_latex_for_sync(body_text)`) and `pdf_info`
+    (precomputed via `extract_pdf_text_info(pdf_path)`) avoid redundant regex and PDF I/O work
+    when scanning multiple figures in one manuscript.
     """
-    info = extract_pdf_text_info(pdf_path)
+    info = pdf_info if pdf_info is not None else extract_pdf_text_info(pdf_path)
     pdf_readable = bool(info["available"])
     combined_raw = f"{caption_text}\n{body_text}".strip()
-    combined_flat = _flatten_latex_for_sync(combined_raw)
+    if body_flat is not None:
+        caption_flat = flatten_latex_for_sync(caption_text)
+        combined_flat = f"{caption_flat}\n{body_flat}".strip()
+    else:
+        combined_flat = flatten_latex_for_sync(combined_raw)
 
     issues: list[str] = []
     stale_pdf_terms: list[str] = []
@@ -823,7 +843,7 @@ def check_pdf_caption_sync(
 
     if pdf_readable:
         exempt = set(COMMON_PHYSICS_ACRONYMS) | _CHART_AND_UNIT_EXEMPTIONS | set(known_acronyms or ())
-        pdf_flat = _flatten_latex_for_sync(info["full_text"])
+        pdf_flat = flatten_latex_for_sync(info["full_text"])
 
         # 1a. Stale / unsynced mixed-case & uppercase PDF tokens
         for tok in info["tokens"]:
@@ -874,8 +894,9 @@ def check_pdf_caption_sync(
                     f"PDF displays multiple {var} sizes ({', '.join(tags)}) but caption omits: {', '.join(var_omitted)}."
                 )
 
-    # 4. Visual legend-tax jargon in caption / citing prose
-    prose_norm = re.sub(r"\s+", " ", combined_raw.replace("$", ""))
+    # 4. Visual legend-tax jargon in figure caption / scoped citing prose
+    tax_source = combined_raw if legend_tax_text is None else legend_tax_text
+    prose_norm = re.sub(r"\s+", " ", tax_source.replace("$", ""))
     for phrase, pat in _LEGEND_TAX_REGEXES:
         if pat.search(prose_norm):
             legend_tax_terms.append(phrase)

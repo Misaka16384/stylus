@@ -181,7 +181,7 @@ def load_config(
     apply_user_config: bool = True,
 ) -> AppConfig:
     path = Path(config_path) if config_path else resolve_default_config_path()
-    with path.open("r", encoding="utf-8") as fh:
+    with path.open("r", encoding="utf-8-sig") as fh:
         raw = yaml.safe_load(fh) or {}
     cfg = AppConfig.model_validate(raw)
     if not config_path and apply_user_config:

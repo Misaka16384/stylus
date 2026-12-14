@@ -72,7 +72,7 @@ Review all three layers (details in [references/cli_mcp_reference.md](references
    - Fix `suspect_undefined_symbols`, `acronym_issues`, `ONCE_USED_SYMBOL_OR_TERM` (1x main-prose symbols/modifiers), `ABSTRACT_SYMBOL_BUDGET` (PRL abstract allowlist), and `.asr-rules.yaml` hits.
    - **`jargon_findings` (5 categories):** `unpackable_compound`, `vague_metaphor` *(record concrete rephrases in `paper_context.json` `"approved_rephrases"`)*, `non_academic_jargon` *(R12: `benchmark`, `pipeline`, `protocol`, `certif*`, `harness`, `ablation`, `ledger`)*, `internal_shorthand` *(R13: `Ew`, `E3`, `top4`, `run1`)*, and **`coined_physics_term` (`COINED_PHYSICS_TERM`)** *(verify `\emph{...}`/`` ``...'' ``/repeated two-word labels against standard literature)*.
    - **`sm_notation_divergences`:** subscripted symbols occurring ≥3 times in SM with 0 in Main.
-2. **Layer B (Narrative, Cognitive Load & Dual-Mode `prl_main` / `sm_appendix`):** check `structure_alerts`, `CONCEPT_DENSITY_ALERT` *(>4/100w PRL; >6/100w SM)*, `SENTENCE_LOAD_METRICS` *(>40w PRL / >55w SM; ≥2 parens/sent or ≥4/para)*, `CORE_SYMBOL_ANCHOR_AUDIT` / `BURIED_CORE_SYMBOL`, `INTER_PARAGRAPH_COHESION_CHECK` *(`defined_then_dropped`, `unintroduced_outlook_detail`, `fragmented_concept`)*, `UNSPECIFIC_SM_CITE`, and SM alerts (`SM_PARAGRAPH_WALL`, `SM_SYMBOL_REANCHOR_REMINDER`, `SM_ORPHAN_SECTION`).
+2. **Layer B (Narrative, 3-Track Load & Dual-Mode `prl_main`/`sm_appendix`):** check `structure_alerts`, `CONCEPT_DENSITY_ALERT` *(3-track: cumulative novel + active crowding + pure-English `prose_cognitive_load`, with actionable H3 `remediation`)*, `SENTENCE_LOAD_METRICS` *(>40w PRL / >55w SM; ≥2 parens/sent)*, `CORE_SYMBOL_ANCHOR_AUDIT` / `BURIED_CORE_SYMBOL`, `INTER_PARAGRAPH_COHESION_CHECK` *(`defined_then_dropped`, `unintroduced_outlook_detail`, `fragmented_concept`)*, `UNSPECIFIC_SM_CITE`, and SM alerts (`SM_PARAGRAPH_WALL`, `SM_SYMBOL_REANCHOR_REMINDER`, `SM_ORPHAN_SECTION`).
 3. **Layer C (Figures & `PDF_TEXT_VS_CAPTION_SYNC`):** check missing `\includegraphics`, non-self-contained captions, inconsistent sublabels, and PyMuPDF **`PDF_TEXT_VS_CAPTION_SYNC`** (stale PDF terms e.g. `OLD`, caption `Step N` / `L=` mismatches, legend-tax terms).
 
 ### 1B. Multimodal Visual Review (`stylus render-pages`, Layer V1+V2) & 1C. Macro Plan
@@ -124,8 +124,8 @@ Draft **one paragraph at a time** (~100–250 words), or batch multi-paragraph s
    - **Transparent `[[...]]` & Auto-Premise Locking:** Wrap proper nouns/precision qualifiers **outside** `$...$` in `[[...]]` or `[LOCKED_TERMS]`. Stylus strips `[[...]]` before the Brush, canonically restores spelling/dashes, and hard-enforces them (`MISSING_LOCKED_TERM`). With `--auto-lock-premises` (default `True`), mandatory premises present in the skeleton (`multiplicity-free`, `variational`, `upper bound`, `single-quasiparticle`, `whenever`, etc.) auto-lock.
    - **Skeleton Rules:** Honest `[rigor: ...]` tags; keep primary symbols & load-bearing conditions inside `[POINTS]` on math-dense paragraphs; never duplicate raw `$...$`/`\cite{}`/`\eqref{}` across `[POINTS]` and `[CONDITIONS]`.
    - *(Optional PhysAnchor)* `stylus from-physanchor path/to/physanchor.toml [--eval-json frontier.json] --nodes <IDS> --role <role>` (exit `4` blocks `REFUTED` nodes).
-3. **MANDATORY Step-1 Gate (exit `2` on fail):**
-   - **CLI / MCP:** `stylus check-skeleton -o draft.tex -s skeleton.txt [--context ...]` / `check_skeleton_draft(original, skeleton, variant="auto", context_path=..., rules_path=...)`.
+3. **MANDATORY Step-1 Gate (exit `2` on fail; returns `density_assessment` `keep|prune_cut_candidates|split_paragraph` + `suggested_split`):**
+   - **CLI / MCP:** `stylus check-skeleton -o draft.tex -s skeleton.txt [--profile ...] [--strict-density] [--context ...]` / `check_skeleton_draft(..., profile="prl_main", strict_density=False)`.
 
 ### Step 2: Fidelity-Tiered Drafting (`stylus draft`), Batch SM (`stylus draft-batch`) & Guided Redraft (`stylus redraft`)
 
@@ -158,7 +158,7 @@ Compare the **Phase-1.5-clean original** against the candidate (**always re-run 
 
 Verify all four gates:
 1. **`hard_passed: true` & `fidelity_passed: true`** (`high_alert_count == 0`, `missing_locked_terms: []`, `missing_premises: []`).
-2. **`drift_alerts` (12 classes; 9 high-risk hard-blockers):** `NEGATION_SHIFT`, `QUANTIFIER_SHIFT`, `DROPPED_CONDITION`, `CERTAINTY_INFLATION` *(negation-aware: `"suggests---but does not prove---that"` passes)*, `SIGN_OR_BOUND_SHIFT`, `MISSING_LOCKED_TERM`, **`MISSING_MATH_QUALIFIER`** *(`$\tau$-invariant`)*, **`CONCEPT_SUBSTITUTION`** *(variational bound → bulk gap; multiplet → minima)*, **`ENTITY_BINDING_SHIFT`** *(cross-sentence parameter/energy swap)*; plus `MISSING_TERMS`, `DEPRECATED_TERM_RETAINED`, and **`PAREN_PATCH_REGRESSION`** *(newly stuffed parenthetical conditions)*.
+2. **`drift_alerts` (13 classes; 9 high-risk hard-blockers):** `NEGATION_SHIFT`, `QUANTIFIER_SHIFT`, `DROPPED_CONDITION`, `CERTAINTY_INFLATION` *(negation-aware)*, `SIGN_OR_BOUND_SHIFT`, `MISSING_LOCKED_TERM`, **`MISSING_MATH_QUALIFIER`** *(`$\tau$-invariant`)*, **`CONCEPT_SUBSTITUTION`** *(bound → gap; multiplet → minima)*, **`ENTITY_BINDING_SHIFT`** *(cross-sentence swap)*; plus medium `MISSING_TERMS`, `DEPRECATED_TERM_RETAINED`, **`PAREN_PATCH_REGRESSION`**, and **`DENSITY_REGRESSION`** *(with `density_comparison`)*.
 3. **`claim_checklist` (`S1..Sk` + `P1..Pm`):** classify every item; accept **ONLY** at **100% `ENTAILED`**.
 4. **Advisory `mentor_lint`:** review readability (including R12/R13) + `.asr-rules.yaml`.
 
