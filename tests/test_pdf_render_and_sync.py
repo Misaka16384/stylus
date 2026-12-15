@@ -324,3 +324,48 @@ def test_check_pdf_caption_sync_legend_tax_isolation_and_precomputed_reuse(
     )
     assert sync_empty["legend_tax_terms"] == []
     assert sync_empty["synced"] is True
+
+
+def test_check_pdf_caption_sync_exempts_open_symbols_and_hollow_on_numerical_data_plots(
+    tmp_path: Path,
+) -> None:
+    # 1. Numerical data plot with continuous axis ticks -> exempts `open symbols` and `hollow`
+    plot_pdf = _create_test_pdf(
+        tmp_path / "fig_scaling_plot.pdf",
+        [
+            "0.00 0.25 0.50 0.75 1.00\n"
+            "10-6 10-5 10-4 10-3\n"
+            "Energy gap vs coupling J\n"
+            "L = 12\nL = 16\n"
+        ],
+    )
+    data_caption = (
+        r"Finite-size scaling of the energy gap versus coupling $J$ from DMRG at $L = 12, 16$. "
+        r"Open symbols and hollow circles denote unconverged points; inset shows the fit."
+    )
+    sync_data = check_pdf_caption_sync(plot_pdf, data_caption)
+    assert sync_data["pdf_readable"] is True
+    assert sync_data["legend_tax_terms"] == []
+    assert sync_data["synced"] is True
+
+    # 2. Schematic legend-tax phrases (`ringed bead`, `dashed even-d`, `solid arcs`, `dashed arcs`)
+    #    remain flagged even on a numerical data plot
+    mixed_caption = (
+        data_caption + " Schematic overlay adds a ringed bead and solid arcs with dashed even-d connectors."
+    )
+    sync_mixed = check_pdf_caption_sync(plot_pdf, mixed_caption)
+    assert set(sync_mixed["legend_tax_terms"]) == {"ringed bead", "solid arcs", "dashed even-d"}
+    assert "open symbols" not in sync_mixed["legend_tax_terms"]
+    assert "hollow" not in sync_mixed["legend_tax_terms"]
+    assert sync_mixed["synced"] is False
+
+    # 3. Pure schematic without numeric axis ticks/sizes still flags `open symbols` and `hollow`
+    schem_pdf = _create_test_pdf(
+        tmp_path / "fig_cartoon.pdf",
+        ["Bulk chain\nBoundary cut\nLeft half\nRight half\n"],
+    )
+    schem_caption = "Schematic illustration of the lattice cut using open symbols and hollow vertices."
+    sync_schem = check_pdf_caption_sync(schem_pdf, schem_caption)
+    assert set(sync_schem["legend_tax_terms"]) == {"open symbols", "hollow"}
+    assert sync_schem["synced"] is False
+

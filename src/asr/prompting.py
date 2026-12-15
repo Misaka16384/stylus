@@ -186,11 +186,19 @@ def format_training_example(
     }
 
 
+_TRAILING_TEMPLATE_HEADER_RE = re.compile(
+    r"(?:<\|style:[^|<>\r\n]+\|>|(?:\r?\n|[ \t]*)###\s+(?:PREV_END|SKELETON|PARAGRAPH)\b)"
+)
+
+
 def strip_completion_markers(text: str) -> str:
-    """Remove trailing end marker and surrounding whitespace from raw model output."""
+    """Remove trailing end marker, restarted prompt headers, and surrounding whitespace."""
     out = text
     for stop in STOP_SEQUENCES:
         idx = out.find(stop)
         if idx != -1:
             out = out[:idx]
+    m_hdr = _TRAILING_TEMPLATE_HEADER_RE.search(out)
+    if m_hdr is not None:
+        out = out[: m_hdr.start()]
     return out.strip()

@@ -595,13 +595,16 @@ def run_setup_wizard(
         prl_lora_abs = models_dir_abs / "loras" / "comet-4.0-L-12B-f16.gguf"
         prb_lora_abs = models_dir_abs / "loras" / "comet-4.0-B-12B-f16.gguf"
 
+        existing_loras = [p for p in (prl_lora_abs, prb_lora_abs) if p.is_file()]
         fallback_vram_mib = (
             int(env.gpu_vram_gb * 1024 * 0.90) if env.gpu_vram_gb is not None else None
         )
         cal_res = calibrate_local_serving(
             base_gguf_path=base_gguf_abs if base_gguf_abs.is_file() else None,
             llama_server_bin=env.llama_server_path,
+            lora_paths=existing_loras if len(existing_loras) >= 2 else None,
             run_bench=(calibrate and base_gguf_abs.is_file()),
+            run_server_probe=(calibrate and base_gguf_abs.is_file() and len(existing_loras) >= 2),
             is_windows=(env.platform_os.lower() == "windows") if env.platform_os else None,
             fallback_preset=recommended_preset,
             fallback_vram_mib=fallback_vram_mib,
@@ -649,6 +652,7 @@ def run_setup_wizard(
                     "calibrated_ngl": cal_res.calibrated_ngl,
                     "cliff_detected_at": cal_res.cliff_detected_at,
                     "bench_points": [bp.to_dict() for bp in cal_res.bench_points],
+                    "server_probe_points": [sp.to_dict() for sp in cal_res.server_probe_points],
                     "quant": resolved_quant,
                 },
             }

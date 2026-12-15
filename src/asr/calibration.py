@@ -16,7 +16,9 @@ import json
 import platform
 import re
 import shutil
+import socket
 import subprocess
+import time
 from collections.abc import Sequence
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
@@ -33,6 +35,27 @@ LLAMA_CPP_RELEASES_API = "https://api.github.com/repos/ggml-org/llama.cpp/releas
 _DEFAULT_IQ4_XS_MIB = 6328.0  # ~6.18 GiB (gemma-4-12B-IQ4_XS.gguf)
 _GEMMA4_12B_CPU_EMBD_MIB = 788.0  # CPU-mapped token_embd/output tensors
 _MIN_REAL_GGUF_BYTES = 256 * 1024 * 1024  # 256 MiB threshold to distinguish real GGUFs from test stubs
+_WINDOWS_8GB_EXTRA_RESERVE_MIB = 700.0  # 2x125 MiB f16 LoRA buffers + 2-slot q8_0 KV + desktop VRAM jitter
+_WINDOWS_8GB_MAX_SAFE_NGL = 36
+_WINDOWS_8GB_BENCH_EXTRA_DROP = 3
+_SERVER_PROBE_MIN_PP_TPS = 35.0
+_SERVER_PROBE_STEP = 2
+_SERVER_PROBE_MAX_RETRIES = 3
+_SERVER_PROBE_PROMPT = (
+    "### STYLE: prl\n"
+    "### SKELETON\n"
+    "[ROLE] result\n"
+    "[POINTS]\n"
+    "- [rigor: derivation] Analyze the effective lattice Hamiltonian <MATH_1> on periodic chains of length <MATH_2> "
+    "under local interactions and uniform coupling <MATH_3>.\n"
+    "- [rigor: numerical] Finite-size scaling indicates a nonzero spectral gap <MATH_4> consistent with "
+    "perturbation theory <CITE_1> and Eq.~<REF_1>.\n"
+    "[CONDITIONS]\n"
+    "- Valid for sufficiently large system sizes <MATH_2> in the weak-coupling regime.\n"
+    "[CAVEATS]\n"
+    "- Finite-size numerical evidence only; higher-order corrections are deferred to future work.\n"
+    "### PARAGRAPH\n"
+)
 
 _VULKAN_INIT_RE = re.compile(
     r"ggml_vulkan:\s*(?P<idx>\d+)\s*=\s*(?P<rest>.+)$",
@@ -95,10 +118,23 @@ class BenchPoint:
 
 
 @dataclass
+class ServerProbePoint:
+    """Single real `llama-server` dual-LoRA probe sample at a specific `n_gpu_layers`."""
+
+    n_gpu_layers: int
+    pp_tps: float
+    tg_tps: float
+    passed: bool
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+
+@dataclass
 class CalibrationResult:
     """Outcome of local device selection and WDDM-safe `n_gpu_layers` calibration."""
 
-    method: str  # "llama_bench" | "vram_heuristic" | "preset_fallback"
+    method: str  # "llama_server_probe" | "llama_bench" | "vram_heuristic" | "preset_fallback"
     devices: list[LlamaDevice] = field(default_factory=list)
     selected_device: LlamaDevice | None = None
     recommended_device_id: str | None = None
@@ -111,6 +147,7 @@ class CalibrationResult:
     cache_type_k: str = "q8_0"
     cache_type_v: str = "q8_0"
     bench_points: list[BenchPoint] = field(default_factory=list)
+    server_probe_points: list[ServerProbePoint] = field(default_factory=list)
     cliff_detected_at: int | None = None
     notes: list[str] = field(default_factory=list)
 
@@ -148,6 +185,7 @@ class CalibrationResult:
             "cache_type_k": self.cache_type_k,
             "cache_type_v": self.cache_type_v,
             "bench_points": [bp.to_dict() for bp in self.bench_points],
+            "server_probe_points": [sp.to_dict() for sp in self.server_probe_points],
             "cliff_detected_at": self.cliff_detected_at,
             "notes": list(self.notes),
         }
@@ -352,6 +390,25 @@ def select_best_discrete_device(devices: Sequence[LlamaDevice]) -> LlamaDevice |
     return None
 
 
+def _is_windows_8gb_tier(
+    *,
+    is_windows: bool,
+    total_vram_mib: int | None = None,
+    free_vram_mib: int | None = None,
+    preset: str | None = None,
+) -> bool:
+    """Return True for Windows 8 GB VRAM GPUs requiring dual-LoRA + 2-slot KV WDDM reserve."""
+    if not is_windows:
+        return False
+    if preset == "8gb":
+        return True
+    if total_vram_mib is not None:
+        return total_vram_mib <= 9000
+    if preset is None and free_vram_mib is not None:
+        return free_vram_mib <= 8500
+    return False
+
+
 def estimate_safe_ngl(
     base_gguf_path: Path | None,
     free_vram_mib: int,
@@ -360,15 +417,26 @@ def estimate_safe_ngl(
     is_windows: bool | None = None,
     lora_mib: int = 260,
     kv_compute_mib: int = 500,
+    total_vram_mib: int | None = None,
+    preset: str | None = None,
+    extra_reserve_mib: float | None = None,
 ) -> int:
     """Estimate a safe `--n-gpu-layers` avoiding Windows WDDM shared-RAM eviction cliffs.
 
     Accounts for base GGUF layer size (minus ~788 MiB CPU-mapped embeddings for Gemma-4-12B),
-    2x125 MiB LoRA adapters, KV + compute buffers, and OS/driver headroom (~1,100 MiB and
-    85% WDDM eviction budget on Windows vs ~600 MiB and 95% budget on Linux/macOS).
+    2x125 MiB LoRA adapters, KV + compute buffers, OS/driver headroom (~1,100 MiB and
+    85% WDDM eviction budget on Windows vs ~600 MiB and 95% budget on Linux/macOS), plus
+    an extra 700 MiB reserve (and <=36 layer cap) on Windows 8 GB GPUs to cover dual-LoRA
+    runtime buffers, 2-slot `q8_0` KV cache, and desktop VRAM jitter.
     Returns `99` when all layers comfortably fit, otherwise clamps cleanly to `[16, 99]`.
     """
     win = (platform.system().lower() == "windows") if is_windows is None else bool(is_windows)
+    win_8gb = _is_windows_8gb_tier(
+        is_windows=win,
+        total_vram_mib=total_vram_mib,
+        free_vram_mib=free_vram_mib,
+        preset=preset,
+    )
 
     file_mib = _DEFAULT_IQ4_XS_MIB
     if base_gguf_path is not None:
@@ -386,13 +454,23 @@ def estimate_safe_ngl(
 
     os_overhead_mib = 1100.0 if win else 600.0
     usable_ratio = 0.85 if win else 0.95
-    usable_for_layers = (free_vram_mib * usable_ratio) - (lora_mib + kv_compute_mib + os_overhead_mib)
+    win_extra_mib = (
+        float(extra_reserve_mib)
+        if extra_reserve_mib is not None
+        else (_WINDOWS_8GB_EXTRA_RESERVE_MIB if win_8gb else 0.0)
+    )
+    effective_free_mib = max(0.0, float(free_vram_mib) - win_extra_mib)
+    usable_for_layers = (effective_free_mib * usable_ratio) - (
+        lora_mib + kv_compute_mib + os_overhead_mib
+    )
 
     if usable_for_layers >= offloadable_mib:
         return 99
 
     estimated = int(usable_for_layers / per_layer_mib) if per_layer_mib > 0 else 16
     upper = min(max(total_layers - 1, 16), 99)
+    if win_8gb:
+        upper = min(upper, _WINDOWS_8GB_MAX_SAFE_NGL)
     return max(16, min(upper, estimated))
 
 
@@ -542,24 +620,331 @@ def _preset_for_device(device: LlamaDevice) -> tuple[str, int, int]:
     return "8gb", 2048, 2
 
 
+def _pick_free_local_port() -> int:
+    """Bind an ephemeral loopback port and return it for a short-lived local probe server."""
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+        sock.bind(("127.0.0.1", 0))
+        return int(sock.getsockname()[1])
+
+
+def _terminate_process_safely(proc: subprocess.Popen[Any] | None) -> None:
+    """Terminate and reap a child process without ever raising."""
+    if proc is None:
+        return
+    try:
+        if proc.poll() is None:
+            proc.terminate()
+            try:
+                proc.wait(timeout=5.0)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                try:
+                    proc.wait(timeout=5.0)
+                except subprocess.TimeoutExpired:
+                    pass
+    except OSError:
+        pass
+
+
+def _resolve_probe_lora_paths(
+    base_gguf_path: Path | None,
+    lora_paths: Sequence[Path | str] | None = None,
+) -> list[Path]:
+    """Resolve existing LoRA GGUF paths for the live dual-LoRA `llama-server` probe."""
+    if lora_paths is not None:
+        resolved: list[Path] = []
+        for raw in lora_paths:
+            if not raw or not str(raw).strip():
+                continue
+            cand = Path(raw).expanduser()
+            if cand.is_file():
+                resolved.append(cand)
+        return resolved
+
+    if base_gguf_path is None:
+        return []
+    base_dir = Path(base_gguf_path).expanduser().parent
+    prl = base_dir / "loras" / "comet-4.0-L-12B-f16.gguf"
+    prb = base_dir / "loras" / "comet-4.0-B-12B-f16.gguf"
+    if prl.is_file() and prb.is_file():
+        return [prl, prb]
+    return []
+
+
+def _extract_completion_timings(data: dict[str, Any]) -> tuple[float, float]:
+    """Extract `(prompt_per_second, predicted_per_second)` from a `llama-server /completion` JSON payload."""
+    timings = data.get("timings")
+    if not isinstance(timings, dict):
+        return 0.0, 0.0
+    try:
+        pp_tps = float(timings.get("prompt_per_second") or 0.0)
+    except (TypeError, ValueError):
+        pp_tps = 0.0
+    if pp_tps <= 0.0:
+        try:
+            prompt_n = float(timings.get("prompt_n") or 0.0)
+            prompt_ms = float(timings.get("prompt_ms") or 0.0)
+            if prompt_n > 0.0 and prompt_ms > 0.0:
+                pp_tps = prompt_n / (prompt_ms / 1000.0)
+        except (TypeError, ValueError):
+            pp_tps = 0.0
+
+    try:
+        tg_tps = float(timings.get("predicted_per_second") or 0.0)
+    except (TypeError, ValueError):
+        tg_tps = 0.0
+    if tg_tps <= 0.0:
+        try:
+            pred_n = float(timings.get("predicted_n") or 0.0)
+            pred_ms = float(timings.get("predicted_ms") or 0.0)
+            if pred_n > 0.0 and pred_ms > 0.0:
+                tg_tps = pred_n / (pred_ms / 1000.0)
+        except (TypeError, ValueError):
+            tg_tps = 0.0
+
+    return pp_tps, tg_tps
+
+
+def _probe_single_llama_server_ngl(
+    *,
+    llama_server_bin: str,
+    base_gguf_path: Path,
+    lora_paths: Sequence[Path],
+    n_gpu_layers: int,
+    device_id: str | None = None,
+    backend: str | None = None,
+    ctx_size: int = 2048,
+    parallel: int = 2,
+    flash_attn: str = "on",
+    cache_type_k: str = "q8_0",
+    cache_type_v: str = "q8_0",
+    timeout: float = 45.0,
+    transport: httpx.BaseTransport | None = None,
+) -> tuple[float, float] | None:
+    """Boot a temporary dual-LoRA `llama-server`, measure 1 short prompt's `pp_tps`, and terminate cleanly."""
+    resolved_server = _resolve_binary(llama_server_bin)
+    if not resolved_server:
+        return None
+
+    port = _pick_free_local_port()
+    cmd: list[str] = [
+        resolved_server,
+        "--model",
+        str(base_gguf_path),
+    ]
+    if device_id and backend != "metal":
+        cmd.extend(["--device", device_id])
+    cmd.extend(
+        [
+            "--n-gpu-layers",
+            str(n_gpu_layers),
+            "--ctx-size",
+            str(ctx_size),
+            "--parallel",
+            str(parallel),
+            "--flash-attn",
+            flash_attn,
+            "--cache-type-k",
+            cache_type_k,
+            "--cache-type-v",
+            cache_type_v,
+            "--lora-init-without-apply",
+            "--lora",
+            ",".join(str(p) for p in lora_paths),
+            "--host",
+            "127.0.0.1",
+            "--port",
+            str(port),
+        ]
+    )
+
+    proc: subprocess.Popen[Any] | None = None
+    try:
+        proc = subprocess.Popen(
+            cmd,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+        base_url = f"http://127.0.0.1:{port}"
+        client_kwargs: dict[str, Any] = {"timeout": timeout}
+        if transport is not None:
+            client_kwargs["transport"] = transport
+
+        with httpx.Client(**client_kwargs) as client:
+            startup_deadline = time.monotonic() + max(25.0, timeout)
+            healthy = False
+            while time.monotonic() < startup_deadline:
+                if proc.poll() is not None:
+                    return None
+                try:
+                    health_resp = client.get(f"{base_url}/health", timeout=2.0)
+                    if health_resp.status_code == 200:
+                        healthy = True
+                        break
+                except (httpx.HTTPError, OSError):
+                    pass
+                time.sleep(0.25)
+
+            if not healthy or proc.poll() is not None:
+                return None
+
+            payload = {
+                "prompt": _SERVER_PROBE_PROMPT,
+                "n_predict": 16,
+                "temperature": 0.0,
+                "seed": 42,
+                "cache_prompt": False,
+                "lora": [{"id": 0, "scale": 1.0}],
+            }
+            comp_resp = client.post(f"{base_url}/completion", json=payload, timeout=timeout)
+            if comp_resp.status_code != 200:
+                return None
+            data = comp_resp.json()
+            if not isinstance(data, dict):
+                return None
+            pp_tps, tg_tps = _extract_completion_timings(data)
+            if pp_tps <= 0.0:
+                return None
+            return pp_tps, tg_tps
+    except (httpx.HTTPError, OSError, ValueError):
+        return None
+    finally:
+        _terminate_process_safely(proc)
+
+
+def probe_llama_server_ngl(
+    *,
+    start_ngl: int,
+    base_gguf_path: Path,
+    lora_paths: Sequence[Path],
+    llama_server_bin: str,
+    device_id: str | None = None,
+    backend: str | None = None,
+    ctx_size: int = 2048,
+    parallel: int = 2,
+    flash_attn: str = "on",
+    cache_type_k: str = "q8_0",
+    cache_type_v: str = "q8_0",
+    min_pp_tps: float = _SERVER_PROBE_MIN_PP_TPS,
+    step: int = _SERVER_PROBE_STEP,
+    max_retries: int = _SERVER_PROBE_MAX_RETRIES,
+    total_layers: int = 49,
+    timeout: float = 45.0,
+    transport: httpx.BaseTransport | None = None,
+) -> tuple[int, list[ServerProbePoint], int | None, list[str]]:
+    """Run a live dual-LoRA `llama-server` prompt-eval probe, stepping down `ngl` when `pp_tps < min_pp_tps`."""
+    probe_points: list[ServerProbePoint] = []
+    probe_notes: list[str] = []
+    probe_cliff_at: int | None = None
+
+    current_ngl = start_ngl
+    eff_step = max(1, step)
+    eff_retries = max(0, max_retries)
+
+    for attempt in range(eff_retries + 1):
+        res = _probe_single_llama_server_ngl(
+            llama_server_bin=llama_server_bin,
+            base_gguf_path=base_gguf_path,
+            lora_paths=lora_paths,
+            n_gpu_layers=current_ngl,
+            device_id=device_id,
+            backend=backend,
+            ctx_size=ctx_size,
+            parallel=parallel,
+            flash_attn=flash_attn,
+            cache_type_k=cache_type_k,
+            cache_type_v=cache_type_v,
+            timeout=timeout,
+            transport=transport,
+        )
+        if res is not None:
+            pp_tps, tg_tps = res
+            passed = pp_tps >= min_pp_tps
+            probe_points.append(
+                ServerProbePoint(
+                    n_gpu_layers=current_ngl,
+                    pp_tps=round(pp_tps, 2),
+                    tg_tps=round(tg_tps, 2),
+                    passed=passed,
+                )
+            )
+            if passed:
+                probe_notes.append(
+                    f"Live dual-LoRA `llama-server` probe passed at ngl={current_ngl} "
+                    f"(pp={pp_tps:.1f} t/s >= {min_pp_tps:.1f} t/s, tg={tg_tps:.1f} t/s)."
+                )
+                return current_ngl, probe_points, probe_cliff_at, probe_notes
+
+            if probe_cliff_at is None:
+                probe_cliff_at = current_ngl
+            probe_notes.append(
+                f"Live dual-LoRA `llama-server` probe at ngl={current_ngl} hit WDDM/VRAM slowdown "
+                f"(pp={pp_tps:.1f} t/s < {min_pp_tps:.1f} t/s, tg={tg_tps:.1f} t/s)."
+            )
+        else:
+            probe_points.append(
+                ServerProbePoint(
+                    n_gpu_layers=current_ngl,
+                    pp_tps=0.0,
+                    tg_tps=0.0,
+                    passed=False,
+                )
+            )
+            if probe_cliff_at is None:
+                probe_cliff_at = current_ngl
+            probe_notes.append(
+                f"Live dual-LoRA `llama-server` probe at ngl={current_ngl} failed or timed out."
+            )
+
+        base_for_step = min(current_ngl, total_layers)
+        next_ngl = max(16, base_for_step - eff_step)
+        if attempt >= eff_retries or next_ngl == current_ngl:
+            break
+        probe_notes.append(f"Stepping down `n_gpu_layers` {current_ngl} -> {next_ngl} and retrying probe.")
+        current_ngl = next_ngl
+
+    valid_pts = [pt for pt in probe_points if pt.pp_tps > 0.0]
+    if valid_pts:
+        best_pt = max(valid_pts, key=lambda pt: (pt.pp_tps, -pt.n_gpu_layers))
+        probe_notes.append(
+            f"All live probe attempts stayed below {min_pp_tps:.1f} t/s; selected safest probed "
+            f"ngl={best_pt.n_gpu_layers} (pp={best_pt.pp_tps:.1f} t/s)."
+        )
+        return best_pt.n_gpu_layers, probe_points, probe_cliff_at, probe_notes
+
+    probe_notes.append(
+        f"Live dual-LoRA `llama-server` probe did not complete; keeping pre-probe ngl={start_ngl}."
+    )
+    return start_ngl, probe_points, None, probe_notes
+
+
 def calibrate_local_serving(
     *,
     base_gguf_path: Path | None,
     llama_server_bin: str | None = "llama-server",
     llama_bench_bin: str | None = None,
+    lora_paths: Sequence[Path | str] | None = None,
     run_bench: bool = True,
+    run_server_probe: bool = True,
+    server_probe_min_pp_tps: float = _SERVER_PROBE_MIN_PP_TPS,
+    server_probe_step: int = _SERVER_PROBE_STEP,
+    server_probe_max_retries: int = _SERVER_PROBE_MAX_RETRIES,
+    server_probe_timeout: float = 45.0,
     is_windows: bool | None = None,
     timeout_per_point: float = 25.0,
     fallback_preset: str | None = None,
     fallback_vram_mib: int | None = None,
 ) -> CalibrationResult:
-    """Enumerate `llama-server` devices and run fast `llama-bench` micro-calibration.
+    """Enumerate `llama-server` devices, run `llama-bench` micro-calibration, and optionally probe live dual-LoRA serving.
 
     Gracefully falls back to `"vram_heuristic"` when `llama-bench` or `base.gguf` is
     absent or a benchmark point times out, and to `"preset_fallback"` when no GPU device
-    can be enumerated.
+    can be enumerated. When local dual LoRA GGUFs are available, runs a short live
+    `llama-server` prompt-eval probe and automatically steps down `n_gpu_layers` if
+    `pp_tps < server_probe_min_pp_tps`.
     """
     notes: list[str] = []
+    win_flag = (platform.system().lower() == "windows") if is_windows is None else bool(is_windows)
     devices = list_llama_devices(llama_server_bin) if llama_server_bin else []
     selected = select_best_discrete_device(devices)
 
@@ -574,7 +959,8 @@ def calibrate_local_serving(
             ngl_val = estimate_safe_ngl(
                 base_gguf_path,
                 fallback_vram_mib,
-                is_windows=is_windows,
+                is_windows=win_flag,
+                preset=preset_key,
             )
             method = "vram_heuristic"
             notes.append(
@@ -600,26 +986,46 @@ def calibrate_local_serving(
         )
 
     rec_preset, rec_ctx, rec_parallel = _preset_for_device(selected)
+    win_8gb = _is_windows_8gb_tier(
+        is_windows=win_flag,
+        total_vram_mib=selected.total_vram_mib,
+        free_vram_mib=selected.free_vram_mib,
+        preset=rec_preset,
+    )
     est_ngl = estimate_safe_ngl(
         base_gguf_path,
         selected.free_vram_mib,
-        is_windows=is_windows,
+        is_windows=win_flag,
+        total_vram_mib=selected.total_vram_mib,
+        preset=rec_preset,
+    )
+    reserve_note = (
+        f" (Windows 8 GB dual-LoRA + 2-slot KV reserve={int(_WINDOWS_8GB_EXTRA_RESERVE_MIB)} MiB)"
+        if win_8gb
+        else ""
     )
     notes.append(
         f"Selected device `{selected.device_id}` ({selected.name}, "
         f"{selected.total_vram_mib} MiB total / {selected.free_vram_mib} MiB free); "
-        f"VRAM heuristic estimated ngl={est_ngl} (preset={rec_preset})."
+        f"VRAM heuristic estimated ngl={est_ngl} (preset={rec_preset}){reserve_note}."
     )
 
     bench_points: list[BenchPoint] = []
     bench_bin = _find_llama_bench_bin(llama_server_bin, llama_bench_bin)
     base_exists = base_gguf_path is not None and Path(base_gguf_path).expanduser().is_file()
+    method = "vram_heuristic"
+    cal_ngl = est_ngl
+    cliff_at: int | None = None
 
     if run_bench and base_exists and bench_bin:
         assert base_gguf_path is not None
         base_str = str(Path(base_gguf_path).expanduser())
         if est_ngl >= 49:
             sweep_ngls = [44, 99]
+        elif win_8gb:
+            sweep_ngls = sorted(
+                {max(20, est_ngl), min(49, max(est_ngl + 4, 38)), min(49, max(est_ngl + 8, 42))}
+            )
         else:
             sweep_ngls = sorted({max(20, est_ngl - 2), est_ngl, min(49, est_ngl + 4)})
 
@@ -663,46 +1069,78 @@ def calibrate_local_serving(
                 bench_points.append(pt)
 
         if bench_points:
-            cal_ngl, cliff_at = _analyze_bench_points(bench_points, lora_layer_headroom=3)
-            if cal_ngl is not None:
-                if cliff_at is not None:
+            bench_ngl, cliff_at = _analyze_bench_points(bench_points, lora_layer_headroom=3)
+            if bench_ngl is not None:
+                method = "llama_bench"
+                if win_8gb:
+                    cal_ngl = max(
+                        16,
+                        min(bench_ngl - _WINDOWS_8GB_BENCH_EXTRA_DROP, _WINDOWS_8GB_MAX_SAFE_NGL),
+                    )
                     notes.append(
-                        f"WDDM/VRAM swap cliff detected at ngl={cliff_at}; "
-                        f"calibrated ngl={cal_ngl} (includes 3-layer LoRA/KV safety headroom)."
+                        f"Bare `llama-bench` yielded ngl={bench_ngl} (cliff={cliff_at}); "
+                        f"applied Windows 8 GB dual-LoRA + 2-slot KV safety margin -> ngl={cal_ngl}."
                     )
                 else:
-                    notes.append(f"`llama-bench` micro-calibration verified ngl={cal_ngl}.")
-                return CalibrationResult(
-                    method="llama_bench",
-                    devices=devices,
-                    selected_device=selected,
-                    recommended_device_id=selected.device_id,
-                    recommended_preset=rec_preset,
-                    estimated_ngl=est_ngl,
-                    calibrated_ngl=cal_ngl,
-                    ctx_size=rec_ctx,
-                    parallel=rec_parallel,
-                    bench_points=bench_points,
-                    cliff_detected_at=cliff_at,
-                    notes=notes,
-                )
-        notes.append("`llama-bench` produced no usable points; falling back to VRAM heuristic.")
+                    cal_ngl = bench_ngl
+                    if cliff_at is not None:
+                        notes.append(
+                            f"WDDM/VRAM swap cliff detected at ngl={cliff_at}; "
+                            f"calibrated ngl={cal_ngl} (includes 3-layer LoRA/KV safety headroom)."
+                        )
+                    else:
+                        notes.append(f"`llama-bench` micro-calibration verified ngl={cal_ngl}.")
+        if method != "llama_bench":
+            notes.append("`llama-bench` produced no usable points; falling back to VRAM heuristic.")
     elif run_bench and not base_exists:
         notes.append("Base GGUF not present yet; skipped `llama-bench` and used VRAM heuristic.")
     elif run_bench and not bench_bin:
         notes.append("`llama-bench` binary not found alongside `llama-server` or on PATH; used VRAM heuristic.")
 
+    server_probe_points: list[ServerProbePoint] = []
+    resolved_loras = _resolve_probe_lora_paths(base_gguf_path, lora_paths)
+    if (
+        run_server_probe
+        and base_exists
+        and llama_server_bin
+        and len(resolved_loras) >= 1
+        and (lora_paths is not None or len(resolved_loras) >= 2)
+    ):
+        assert base_gguf_path is not None
+        probed_ngl, server_probe_points, probe_cliff_at, probe_notes = probe_llama_server_ngl(
+            start_ngl=cal_ngl,
+            base_gguf_path=Path(base_gguf_path).expanduser(),
+            lora_paths=resolved_loras,
+            llama_server_bin=llama_server_bin,
+            device_id=selected.device_id,
+            backend=selected.backend,
+            ctx_size=rec_ctx,
+            parallel=rec_parallel,
+            min_pp_tps=server_probe_min_pp_tps,
+            step=server_probe_step,
+            max_retries=server_probe_max_retries,
+            timeout=server_probe_timeout,
+        )
+        notes.extend(probe_notes)
+        if any(pt.pp_tps > 0.0 for pt in server_probe_points):
+            cal_ngl = probed_ngl
+            method = "llama_server_probe"
+            if probe_cliff_at is not None and cliff_at is None:
+                cliff_at = probe_cliff_at
+
     return CalibrationResult(
-        method="vram_heuristic",
+        method=method,
         devices=devices,
         selected_device=selected,
         recommended_device_id=selected.device_id,
         recommended_preset=rec_preset,
         estimated_ngl=est_ngl,
-        calibrated_ngl=est_ngl,
+        calibrated_ngl=cal_ngl,
         ctx_size=rec_ctx,
         parallel=rec_parallel,
         bench_points=bench_points,
+        server_probe_points=server_probe_points,
+        cliff_detected_at=cliff_at,
         notes=notes,
     )
 

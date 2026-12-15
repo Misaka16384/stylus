@@ -115,7 +115,7 @@ class ServingConfig(BaseModel):
     base_model_gguf: str = "models/base.gguf"
     parallel_slots: int = 4
     ctx_size: int = 4096
-    timeout_seconds: float = 120.0
+    timeout_seconds: float = 240.0
     candidate_base_models: list[str] = Field(default_factory=list)
 
 
@@ -171,6 +171,10 @@ def apply_user_config_overrides(cfg: AppConfig, user_cfg: object) -> AppConfig:
         port = profile.port
         if host and port:
             cfg.serving.base_url = f"http://{host}:{port}"
+        if profile.parallel is not None and profile.parallel > 0:
+            cfg.serving.parallel_slots = profile.parallel
+        if profile.ctx_size is not None and profile.ctx_size > 0:
+            cfg.serving.ctx_size = profile.ctx_size
 
     return cfg
 

@@ -982,3 +982,241 @@ def test_setup_skips_duplicate_when_antigravity_native_plugin_installed(
     assert forced_payload["agent_install"]["actions"][0]["mcp_status"] == "created"
     assert (fake_home / ".gemini" / "config" / "skills" / "stylus" / "SKILL.md").is_file()
     assert (fake_home / ".gemini" / "config" / "mcp_config.json").is_file()
+
+
+# ---------------------------------------------------------------------------
+# 5. P0-2: Windows 8 GB VRAM Reserve & Dual-LoRA Live `llama-server` Probe
+# ---------------------------------------------------------------------------
+
+
+def test_windows_8gb_vram_reserve_and_bare_bench_conservative_cap(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from asr.backend import SERVE_PRESETS
+    from asr.calibration import calibrate_local_serving, estimate_safe_ngl
+
+    # 1) 8gb preset defaults conservatively to ngl=36
+    assert SERVE_PRESETS["8gb"]["n_gpu_layers"] == 36
+
+    # 2) Windows 8 GB VRAM heuristic deducts extra 700 MiB reserve vs Linux 8 GB & stays <= 36
+    est_win = estimate_safe_ngl(None, 7355, is_windows=True, total_vram_mib=8176, preset="8gb")
+    est_win_no_extra = estimate_safe_ngl(
+        None, 7355, is_windows=True, total_vram_mib=8176, preset="8gb", extra_reserve_mib=0.0
+    )
+    est_linux = estimate_safe_ngl(None, 7355, is_windows=False, total_vram_mib=8176, preset="8gb")
+    assert est_win <= 36
+    assert est_win < est_win_no_extra
+    assert est_win < est_linux
+    # Even with completely empty 8 GB VRAM on Windows, heuristic caps <= 36
+    assert estimate_safe_ngl(None, 8100, is_windows=True, total_vram_mib=8176, preset="8gb") <= 36
+
+    # 3) Bare `llama-bench` with no cliff up to 42 (raw bench_ngl=39) conservatively drops to <= 36
+    bin_dir = tmp_path / "llama_bin"
+    bin_dir.mkdir()
+    fake_server = bin_dir / "llama-server.exe"
+    fake_bench = bin_dir / "llama-bench.exe"
+    fake_server.write_text("stub", encoding="utf-8")
+    fake_bench.write_text("stub", encoding="utf-8")
+    fake_base = tmp_path / "base.gguf"
+    fake_base.write_bytes(b"GGUF-STUB")
+
+    devices_stdout = (
+        "Available devices:\n"
+        "  Vulkan0: AMD Radeon RX 7600M XT (8176 MiB, 7355 MiB free) [uma: 0, rebar: 0]\n"
+        "  Vulkan1: Intel(R) Arc(TM) Graphics (18015 MiB, 18015 MiB free) [uma: 1, rebar: 0]\n"
+    )
+
+    def _fake_bare_bench_no_cliff(cmd, **_kw):
+        if "--list-devices" in cmd:
+            return subprocess.CompletedProcess(cmd, 0, stdout=devices_stdout, stderr="")
+        ngl = int(cmd[cmd.index("-ngl") + 1])
+        # Reproduce real field log: bare llama-bench stays fast all the way to ngl=42
+        curve = {33: (84.0, 13.5), 38: (95.0, 15.19), 42: (122.95, 15.23)}
+        pp, tg = curve.get(ngl, (90.0, 14.0))
+        payload = json.dumps(
+            [
+                {"n_gpu_layers": ngl, "n_prompt": 128, "n_gen": 0, "avg_ts": pp},
+                {"n_gpu_layers": ngl, "n_prompt": 0, "n_gen": 32, "avg_ts": tg},
+            ]
+        )
+        return subprocess.CompletedProcess(cmd, 0, stdout=payload, stderr="")
+
+    monkeypatch.setattr("asr.calibration.subprocess.run", _fake_bare_bench_no_cliff)
+    res = calibrate_local_serving(
+        base_gguf_path=fake_base,
+        llama_server_bin=str(fake_server),
+        run_bench=True,
+        run_server_probe=False,
+        is_windows=True,
+    )
+    assert res.method == "llama_bench"
+    assert res.calibrated_ngl == 36
+    assert res.cliff_detected_at is None
+
+
+def test_dual_lora_llama_server_probe_stepdown_pass_and_guaranteed_cleanup(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from asr.calibration import _probe_single_llama_server_ngl, calibrate_local_serving
+
+    bin_dir = tmp_path / "llama_bin"
+    bin_dir.mkdir()
+    fake_server = bin_dir / "llama-server.exe"
+    fake_server.write_text("stub", encoding="utf-8")
+
+    models_dir = tmp_path / "models"
+    (models_dir / "loras").mkdir(parents=True)
+    fake_base = models_dir / "base.gguf"
+    prl_lora = models_dir / "loras" / "comet-4.0-L-12B-f16.gguf"
+    prb_lora = models_dir / "loras" / "comet-4.0-B-12B-f16.gguf"
+    fake_base.write_bytes(b"GGUF-BASE")
+    prl_lora.write_bytes(b"GGUF-PRL")
+    prb_lora.write_bytes(b"GGUF-PRB")
+
+    devices_stdout = (
+        "Available devices:\n"
+        "  Vulkan0: AMD Radeon RX 7600M XT (8176 MiB, 7355 MiB free) [uma: 0, rebar: 0]\n"
+    )
+    monkeypatch.setattr(
+        "asr.calibration.subprocess.run",
+        lambda cmd, **_kw: subprocess.CompletedProcess(cmd, 0, stdout=devices_stdout, stderr=""),
+    )
+
+    spawned_procs: list[object] = []
+    spawned_cmds: list[list[str]] = []
+    active_ngl_holder: dict[str, int] = {"ngl": 0}
+
+    class _FakePopen:
+        def __init__(self, cmd, **_kw) -> None:
+            self.cmd = list(cmd)
+            self.alive = True
+            self.terminated = False
+            self.killed = False
+            self.waited = False
+            spawned_cmds.append(self.cmd)
+            spawned_procs.append(self)
+            if "--n-gpu-layers" in self.cmd:
+                active_ngl_holder["ngl"] = int(self.cmd[self.cmd.index("--n-gpu-layers") + 1])
+
+        def poll(self) -> int | None:
+            return None if self.alive else 0
+
+        def terminate(self) -> None:
+            self.terminated = True
+            self.alive = False
+
+        def kill(self) -> None:
+            self.killed = True
+            self.alive = False
+
+        def wait(self, timeout: float | None = None) -> int:
+            self.waited = True
+            self.alive = False
+            return 0
+
+    monkeypatch.setattr("asr.calibration.subprocess.Popen", _FakePopen)
+
+    # Scenario A: pp_tps < 35.0 at starting ngl=33 & 31 -> auto step-down by 2 layers until >= 35 passes!
+    pp_by_ngl_slow = {
+        33: (9.1, 3.0),
+        31: (22.4, 3.3),
+        29: (68.5, 4.1),
+    }
+
+    def _make_fake_client(pp_map: dict[int, tuple[float, float]], *, raise_on_comp: bool = False):
+        class _FakeClient:
+            def __init__(self, **_kw) -> None:
+                pass
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *_exc) -> None:
+                pass
+
+            def get(self, url: str, **_kw) -> httpx.Response:
+                assert url.endswith("/health")
+                return httpx.Response(200, json={"status": "ok"})
+
+            def post(self, url: str, json=None, **_kw) -> httpx.Response:
+                assert url.endswith("/completion")
+                if raise_on_comp:
+                    raise httpx.ReadTimeout("simulated probe timeout")
+                pp, tg = pp_map[active_ngl_holder["ngl"]]
+                return httpx.Response(
+                    200,
+                    json={
+                        "content": "Probed output.",
+                        "timings": {
+                            "prompt_per_second": pp,
+                            "predicted_per_second": tg,
+                        },
+                    },
+                )
+
+        return _FakeClient
+
+    monkeypatch.setattr("asr.calibration.httpx.Client", _make_fake_client(pp_by_ngl_slow))
+
+    res_step = calibrate_local_serving(
+        base_gguf_path=fake_base,
+        llama_server_bin=str(fake_server),
+        lora_paths=[prl_lora, prb_lora],
+        run_bench=False,
+        run_server_probe=True,
+        is_windows=True,
+    )
+    assert res_step.method == "llama_server_probe"
+    assert res_step.calibrated_ngl == 29
+    assert res_step.cliff_detected_at == 33
+    assert [p.n_gpu_layers for p in res_step.server_probe_points] == [33, 31, 29]
+    assert [p.passed for p in res_step.server_probe_points] == [False, False, True]
+    assert res_step.server_probe_points[-1].pp_tps == pytest.approx(68.5)
+    assert len(spawned_procs) == 3
+    assert all(p.terminated and p.waited for p in spawned_procs)
+    # Verify exact dual-LoRA + 2-slot q8_0 flags on every spawned server
+    for cmd in spawned_cmds:
+        assert "--lora-init-without-apply" in cmd
+        assert f"{prl_lora},{prb_lora}" in cmd
+        assert "--parallel" in cmd and cmd[cmd.index("--parallel") + 1] == "2"
+        assert "--ctx-size" in cmd and cmd[cmd.index("--ctx-size") + 1] == "2048"
+        assert "--cache-type-k" in cmd and cmd[cmd.index("--cache-type-k") + 1] == "q8_0"
+        assert "--cache-type-v" in cmd and cmd[cmd.index("--cache-type-v") + 1] == "q8_0"
+
+    # Scenario B: Healthy pp_tps >= 50 passes immediately on attempt 1 with zero retries
+    spawned_procs.clear()
+    spawned_cmds.clear()
+    monkeypatch.setattr("asr.calibration.httpx.Client", _make_fake_client({33: (76.2, 4.2)}))
+
+    res_fast = calibrate_local_serving(
+        base_gguf_path=fake_base,
+        llama_server_bin=str(fake_server),
+        lora_paths=[prl_lora, prb_lora],
+        run_bench=False,
+        run_server_probe=True,
+        is_windows=True,
+    )
+    assert res_fast.method == "llama_server_probe"
+    assert res_fast.calibrated_ngl == 33
+    assert res_fast.cliff_detected_at is None
+    assert len(res_fast.server_probe_points) == 1
+    assert res_fast.server_probe_points[0].passed is True
+    assert res_fast.server_probe_points[0].pp_tps == pytest.approx(76.2)
+    assert len(spawned_procs) == 1
+    assert spawned_procs[0].terminated and spawned_procs[0].waited
+
+    # Scenario C: Timeout/error during /completion still guarantees subprocess termination in finally
+    spawned_procs.clear()
+    monkeypatch.setattr("asr.calibration.httpx.Client", _make_fake_client({}, raise_on_comp=True))
+    out_err = _probe_single_llama_server_ngl(
+        llama_server_bin=str(fake_server),
+        base_gguf_path=fake_base,
+        lora_paths=[prl_lora, prb_lora],
+        n_gpu_layers=36,
+        device_id="Vulkan0",
+        backend="vulkan",
+    )
+    assert out_err is None
+    assert len(spawned_procs) == 1
+    assert spawned_procs[0].terminated and spawned_procs[0].waited
+

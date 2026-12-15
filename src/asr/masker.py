@@ -7,7 +7,7 @@ Placeholder classes:
 - `<DMATH_k>`   : display math environments (equation/align/gather/multline/eqnarray/subequations, `\\[...\\]`, `$$...$$`)
 - `<MATH_k>`    : inline math (`$...$`, `\\(...\\)`)
 - `<CITE_k>`    : citation macros (`\\cite`, `\\citep`, `\\citet`, `\\onlinecite`, ...) with optional `[...]` args
-- `<REF_k>`     : cross-reference macros (`\\ref`, `\\eqref`, `\\cref`, `\\Cref`, `\\autoref`, ...)
+- `<REF_k>`     : cross-reference macros (`\\ref`, `\\eqref`, `\\extref`, `\\cref`, `\\Cref`, `\\autoref`, ...)
 - `<LABEL_k>`   : `\\label{...}`
 - `<MACRO_k>`   : protected structural macros (`\\url`, `\\href`, `\\texttt`, `\\footnote`, `\\verb`, inline Markdown code)
 - `<NUM_k>`     : precise standalone quantitative values / units / uncertainties outside math
@@ -70,6 +70,8 @@ REF_COMMANDS: frozenset[str] = frozenset(
     {
         "ref",
         "eqref",
+        "extref",
+        "Extref",
         "autoref",
         "cref",
         "Cref",

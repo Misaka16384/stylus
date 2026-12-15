@@ -575,6 +575,53 @@ _LEGEND_TAX_REGEXES: tuple[tuple[str, re.Pattern[str]], ...] = tuple(
     )
     for phrase in LEGEND_TAX_PHRASES
 )
+_DATA_PLOT_EXEMPT_LEGEND_PHRASES: frozenset[str] = frozenset({"open symbols", "hollow"})
+_SCHEMATIC_FLOWCHART_RE = re.compile(r"\b(?:flowchart|decision\s+diagram)\b", re.IGNORECASE)
+_DATA_PLOT_SEMANTIC_RE = re.compile(
+    r"\b(?:versus|vs\.?|scaling|curves?|data|error\s+bars?|dmrg|vumps|ed|qmc|"
+    r"fit(?:s|ted|ting)?|inset|spectrum|correlator|entanglement|energ(?:y|ies)|"
+    r"gap|exponents?|susceptibility|magnetization|convergence|splitting|"
+    r"bond\s+dimension|finite[\s-]size|scatter)\b",
+    re.IGNORECASE,
+)
+_DECIMAL_TICK_RE = re.compile(r"(?<![A-Za-z0-9.])-?\d+\.\d+(?![A-Za-z0-9.])")
+_SCI_TICK_RE = re.compile(
+    r"(?:10(?:\^\{?[-+]?\d+\}?|[-+]\d+)|\b\d+(?:\.\d+)?[eE][-+]?\d+\b)"
+)
+_AXIS_INT_TICK_RE = re.compile(r"(?<![A-Za-z0-9_.])[-+]?\d+(?![A-Za-z0-9_.])")
+
+
+def _has_numeric_axis_ticks(pdf_text: str) -> bool:
+    """Return True when embedded PDF text contains characteristic numerical plot axis ticks."""
+    if not pdf_text:
+        return False
+    if len(set(_DECIMAL_TICK_RE.findall(pdf_text))) >= 3:
+        return True
+    if len(set(_SCI_TICK_RE.findall(pdf_text))) >= 2:
+        return True
+    # Check for numeric tick series with negative/large values (e.g. -20 -10 0 10 20 or 64 128 256 512)
+    raw_ints: set[int] = set()
+    for m in _AXIS_INT_TICK_RE.findall(pdf_text):
+        try:
+            raw_ints.add(int(m))
+        except ValueError:
+            continue
+    if len(raw_ints) >= 5 and any(abs(v) >= 10 for v in raw_ints):
+        return True
+    return False
+
+
+def _is_numerical_data_plot(pdf_info: dict[str, Any], caption_text: str) -> bool:
+    """Detect whether a figure is clearly a numerical/data plot rather than a schematic."""
+    if not pdf_info.get("available"):
+        return False
+    if _SCHEMATIC_FLOWCHART_RE.search(caption_text):
+        return False
+    has_multi_size = len(pdf_info.get("size_tags") or ()) >= 2
+    has_ticks = _has_numeric_axis_ticks(str(pdf_info.get("full_text") or ""))
+    if not (has_multi_size or has_ticks):
+        return False
+    return bool(_DATA_PLOT_SEMANTIC_RE.search(caption_text))
 
 
 def _normalize_pdf_text(raw: str) -> str:
@@ -895,9 +942,14 @@ def check_pdf_caption_sync(
                 )
 
     # 4. Visual legend-tax jargon in figure caption / scoped citing prose
+    #    Exempt standard data-point legend conventions (`open symbols`, `hollow`) on clear numerical data plots
+    #    while preserving all schematic legend-tax checks (`ringed bead`, `dashed even-d`, `solid arcs`, `dashed arcs`).
+    is_data_plot = _is_numerical_data_plot(info, caption_text)
     tax_source = combined_raw if legend_tax_text is None else legend_tax_text
     prose_norm = re.sub(r"\s+", " ", tax_source.replace("$", ""))
     for phrase, pat in _LEGEND_TAX_REGEXES:
+        if is_data_plot and phrase in _DATA_PLOT_EXEMPT_LEGEND_PHRASES:
+            continue
         if pat.search(prose_norm):
             legend_tax_terms.append(phrase)
             issues.append(

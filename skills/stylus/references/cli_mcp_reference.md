@@ -1,4 +1,4 @@
-# Stylus v5.1.0 — Extended CLI, MCP & Protocol Reference
+# Stylus v5.1.1 — Extended CLI, MCP & Protocol Reference
 
 Companion reference for [`../SKILL.md`](../SKILL.md) (kept external so `SKILL.md` stays well under agent 24 KB context limits). Every `stylus` / `stylus-mcp` invocation also works identically under the legacy `asr` / `asr-mcp` aliases.
 
@@ -24,7 +24,7 @@ Key returned JSON fields:
 | `llama_server_path`, `llama_install_hint` | Resolved `llama-server` executable and platform/vendor-tailored install hint (CUDA for NVIDIA, Vulkan for AMD/Intel, Homebrew Metal for Apple Silicon) |
 | `llama_devices` | Active `llama-server --list-devices` probe entries (device ID, adapter name, total/free MiB) used to distinguish discrete GPUs from integrated iGPUs |
 | `user_config_path` | Active persistent user/plugin `config.json` path (if found), else `null` |
-| `calibrated_device`, `calibrated_ngl`, `preferred_backend` | Persisted discrete GPU device (`Vulkan0` / `CUDA0`), calibrated `--n-gpu-layers` (e.g. `38` on 8 GB Windows GPUs), and preferred backend (`local` \| `colab` \| `hf_space` \| `phase1_only`) |
+| `calibrated_device`, `calibrated_ngl`, `preferred_backend` | Persisted discrete GPU device (`Vulkan0` / `CUDA0`), calibrated `--n-gpu-layers` (e.g. `36` on 8 GB Windows GPUs), and preferred backend (`local` \| `colab` \| `hf_space` \| `phase1_only`) |
 | `local_models` | Presence map `{base_gguf, prl_lora, prb_lora}` resolved across **both** workspace-relative `models/` and persisted absolute paths in `user_config_path` |
 | `colab_cli_path` | Resolved `colab` CLI path if `google-colab-cli` is installed |
 | `phase1_ready` | Always `true` (Phase 1 macro scan, visual review, build check, and deterministic audit need 0 GPU) |
@@ -39,7 +39,7 @@ Key returned JSON fields:
   2. `$PLUGIN_DATA/config.json` (Antigravity / Codex plugin data directory)
   3. `~/.gemini/antigravity/plugin_data/stylus/config.json` (if present / Antigravity plugin data dir exists)
   4. Platform user config: `%APPDATA%\stylus\config.json` (Windows) or `~/.config/stylus/config.json` (macOS/Linux)
-- **Active Dual-GPU & WDDM Cliff Calibration (`stylus setup`):** Probes `llama-server --list-devices` to pin the discrete GPU (`--device Vulkan0`/`CUDA0`) on dual-GPU laptops, then runs a fast 10–15s `llama-bench` micro-calibration around the VRAM heuristic estimate to detect Windows WDDM shared-memory swap cliffs (e.g., picking `--n-gpu-layers 38` on 8 GB Windows GPUs with 2 × 125 MiB LoRAs + 2-slot `q8_0` KV to avoid the 7.6× cliff at `ngl=42+`), persisting absolute model paths + calibrated profile to `config.json`.
+- **Active Dual-GPU & WDDM Cliff Calibration (`stylus setup`):** Probes `llama-server --list-devices` to pin the discrete GPU (`--device Vulkan0`/`CUDA0`) on dual-GPU laptops, then runs a fast 10–15s `llama-bench` micro-calibration around the VRAM heuristic estimate to detect Windows WDDM shared-memory swap cliffs (e.g., picking `--n-gpu-layers 36` on 8 GB Windows GPUs with 2 × 125 MiB LoRAs + 2-slot `q8_0` KV to avoid the 7.6× cliff at `ngl=42+`), persisting absolute model paths + calibrated profile to `config.json`.
 - **1-Command Serving From Any Paper Workspace:** Run **`stylus serve`** from any `.tex` directory to launch `llama-server` with persisted absolute paths and calibrated `--device` / `--n-gpu-layers` (override via `--preset`, `--device`, `--n-gpu-layers`, `--model`, `--port`, or inspect via `--dry-run` / `stylus serve-cmd`).
 
 ### Colab Serving (`stylus colab-serve`) — `0.7.5` & `0.8.1+` + Loopback `exec_bridge`
@@ -60,7 +60,7 @@ When running `stylus setup` or `stylus install-agent`, Stylus checks for existin
 
 ### Layer A — Main + Appendix + SM Notation, Definitions, Acronyms, Jargon & Shorthand (`scan-paper`)
 
-In Stylus v5.1.0, Layer A scans **Abstract, Main Text, Appendix, AND Supplemental Material (`--sm`)** uniformly (closing the SM/Appendix blind spot) and supports `--profile auto|prl_main|sm_appendix`:
+In Stylus v5.1.1, Layer A scans **Abstract, Main Text, Appendix, AND Supplemental Material (`--sm`)** uniformly (closing the SM/Appendix blind spot) and supports `--profile auto|prl_main|sm_appendix`:
 
 - **`suspect_undefined_symbols`**: symbols used without nearby definition cues, or first introduced inside a parenthetical or figure caption before being defined in the main text.
 - **`once_used_symbols_or_terms` (`ONCE_USED_SYMBOL_OR_TERM`)**: main-prose symbols (e.g., `\rho_*`, `\tilde{\alpha}_R`, `q_T`) and rare coined modifiers (`zero-spread`, `\tau-equivariant`, `*-isomorphism`) appearing **exactly once** in main prose — replace with plain physical wording or move to SM.
@@ -216,7 +216,7 @@ Before sending a skeleton to Comet 4.0, `check_skeleton_drift(..., profile="prl_
 
 ### Fidelity-Tiered Style-First Ranking & Native `### PREV_END` Continuity (`stylus draft`)
 
-Under Stylus v5.1.0, candidates are sorted by **`(fidelity_tier, style_penalty, adjacent_4gram_repeats, len(warnings), not is_clean, candidate_index)`**:
+Under Stylus v5.1.1, candidates are sorted by **`(fidelity_tier, style_penalty, adjacent_4gram_repeats, len(warnings), not is_clean, candidate_index)`**:
 - **Tier 0 (`fidelity_tier == 0`)**: zero missing/extra placeholders, zero missing locked terms, `high_drift_count == 0`, zero forbidden term hits, zero `prev_bleed_overlap` / `inert_prev_token_leak`, zero syntax repairs needed. Within Tier 0, pure PRL/PRB voice (`style_penalty`, which penalizes long parentheticals at `1.50×`, stacked short prose parentheticals `max_sentence_parens >= 2` / `prose_paren_count >= 3`, `>40w` compound sentences, semicolon/paired em-dash cramming, and `+0.35×` per cross-paragraph boundary collision) ALWAYS wins.
 - **Tier 1 (`fidelity_tier == 1`)**: syntax-only repair (`dmath_as_ref`, `bare_ref_parens`) with `high_drift_count == 0` and zero dropped placeholders/locked terms/forbidden hits/prev bleed.
 - **Tier 2 (`fidelity_tier == 2`, `needs_redraft: true`)**: any missing placeholder, missing locked term, high-severity drift alert (`drift:<code>`), forbidden term hit (`forbidden_term:<term>`), verbatim preceding-paragraph bleed (`prev_bleed_overlap:<N>` for ≥4 overlapping non-skeleton 5-grams), or leaked inert continuity tag (`inert_prev_token_leak:<TOK>`). A smoother Tier-2 candidate NEVER outranks a Tier-0 candidate.
@@ -325,8 +325,8 @@ stylus install-agent [--agent auto|claude|antigravity|codex|cursor|copilot|winds
 # Environment & Serving
 stylus detect-env [WORKSPACE] [--no-check-server] [--json | --no-json]
 stylus styles [--json]
-stylus serve [--preset default|12gb|8gb|apple-16gb|cpu] [--device Vulkan0] [--n-gpu-layers 38] [--model PATH] [--port 8080] [--dry-run]
-stylus serve-cmd [--preset default|12gb|8gb|apple-16gb|cpu] [--device Vulkan0] [--n-gpu-layers 38] [--shell auto|posix|powershell] [--model PATH]
+stylus serve [--preset default|12gb|8gb|apple-16gb|cpu] [--device Vulkan0] [--n-gpu-layers 36] [--model PATH] [--port 8080] [--dry-run]
+stylus serve-cmd [--preset default|12gb|8gb|apple-16gb|cpu] [--device Vulkan0] [--n-gpu-layers 36] [--shell auto|posix|powershell] [--model PATH]
 stylus colab-serve start|tunnel|status|cmd|stop [--gpu T4|L4] [--transport auto|ssh|exec_bridge] [--no-json]
 
 # Phase 1 — Whole-Manuscript Review (Zero GPU, Main + Appendix + SM)

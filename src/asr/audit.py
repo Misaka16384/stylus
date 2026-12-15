@@ -50,6 +50,7 @@ from asr.postprocess import (
     extract_locked_terms,
     extract_skeleton_weights,
 )
+from asr.prompting import INERT_PREV_TOKEN_RE
 from asr.rules import (
     PaperContext,
     ProjectRules,
@@ -114,7 +115,7 @@ AGENT_AUDIT_PROTOCOL = (
 
 @dataclass
 class DriftAlert:
-    code: str  # NEGATION_SHIFT | QUANTIFIER_SHIFT | DROPPED_CONDITION | CERTAINTY_INFLATION | MISSING_TERMS | MISSING_LOCKED_TERM | SIGN_OR_BOUND_SHIFT | DEPRECATED_TERM_RETAINED | MISSING_MATH_QUALIFIER | CONCEPT_SUBSTITUTION | ENTITY_BINDING_SHIFT | PAREN_PATCH_REGRESSION | DENSITY_REGRESSION
+    code: str  # NEGATION_SHIFT | QUANTIFIER_SHIFT | DROPPED_CONDITION | CERTAINTY_INFLATION | MISSING_TERMS | MISSING_LOCKED_TERM | SIGN_OR_BOUND_SHIFT | DEPRECATED_TERM_RETAINED | MISSING_MATH_QUALIFIER | CONCEPT_SUBSTITUTION | ENTITY_BINDING_SHIFT | PAREN_PATCH_REGRESSION | DENSITY_REGRESSION | INERT_PREV_TOKEN_LEAK
     severity: str  # "high" | "medium"
     detail: str
     original_matches: list[str] = field(default_factory=list)
@@ -602,11 +603,17 @@ def _strip_not_only_idiom(prose: str) -> str:
     return _NOT_ONLY_IDIOM_RE.sub(" ", prose)
 
 
-def _extract_negation_profile(prose: str) -> tuple[dict[str, int], Counter[str], list[str]]:
-    """Extract negation sub-group counts, `non-<X>` terms, and matched surface tokens."""
+_NOT_FOLLOWING_STEM_RE = re.compile(r"(?:[ \t]+|[ \t]*\n[ \t]*)([A-Za-z]{3,}(?:-[A-Za-z]+)*)\b")
+
+
+def _extract_negation_profile(
+    prose: str,
+) -> tuple[dict[str, int], Counter[str], Counter[str], list[str], str]:
+    """Extract negation sub-group counts, `non-<X>` terms, `not <stem>` stems, surface tokens, and cleaned text."""
     surface: list[str] = []
     counts = {"general": 0, "vanish": 0, "nonzero": 0, "contrast": 0}
     prefixes: Counter[str] = Counter()
+    not_stems: Counter[str] = Counter()
 
     work = _strip_not_only_idiom(prose)
 
@@ -637,19 +644,67 @@ def _extract_negation_profile(prose: str) -> tuple[dict[str, int], Counter[str],
         surface.append(m.group(0).lower())
 
     for m in _GENERAL_NEG_RE.finditer(work):
+        tok = m.group(0).lower()
         counts["general"] += 1
-        surface.append(m.group(0).lower())
+        surface.append(tok)
+        if tok == "not":
+            m_stem = _NOT_FOLLOWING_STEM_RE.match(work, m.end())
+            if m_stem:
+                stem = m_stem.group(1).lower()
+                if not stem.startswith("non-") and stem not in _NON_SPELL_NORM:
+                    not_stems[stem] += 1
 
     for m in _CONTRAST_NEG_RE.finditer(work):
         counts["contrast"] += 1
         surface.append(m.group(0).lower())
 
-    return counts, prefixes, surface
+    return counts, prefixes, not_stems, surface, work
 
 
 def _check_negation_shift(orig_prose: str, cand_prose: str) -> DriftAlert | None:
-    o_cnt, o_pref, o_surf = _extract_negation_profile(orig_prose)
-    c_cnt, c_pref, c_surf = _extract_negation_profile(cand_prose)
+    o_cnt, o_pref, o_not_stems, o_surf, o_work = _extract_negation_profile(orig_prose)
+    c_cnt, c_pref, c_not_stems, c_surf, c_work = _extract_negation_profile(cand_prose)
+
+    # 1. Detect dynamic closed-up `non<stem>` forms not in `_NON_SPELL_NORM` (e.g. `nonstabilizer`)
+    def _collect_dynamic_closed_non(
+        target_work: str,
+        target_pref: Counter[str],
+        other_pref: Counter[str],
+        other_not_stems: Counter[str],
+    ) -> None:
+        candidate_stems: set[str] = set()
+        for p in other_pref:
+            if p.startswith("non-"):
+                stem = p[4:]
+                if len(stem) >= 3 and f"non{stem}" not in _NON_SPELL_NORM:
+                    candidate_stems.add(stem)
+        for stem in other_not_stems:
+            if len(stem) >= 3 and "-" not in stem and f"non{stem}" not in _NON_SPELL_NORM:
+                candidate_stems.add(stem)
+        for stem in candidate_stems:
+            hits = re.findall(rf"\bnon{re.escape(stem)}\b", target_work, re.IGNORECASE)
+            if hits:
+                target_pref[f"non-{stem}"] += len(hits)
+
+    _collect_dynamic_closed_non(c_work, c_pref, o_pref, o_not_stems)
+    _collect_dynamic_closed_non(o_work, o_pref, c_pref, c_not_stems)
+
+    # 2. Reconcile equivalent single-negation pairs: `non-<stem>` / `non<stem>` <-> `not <stem>`
+    for stem, n_cnt in c_not_stems.items():
+        pref = f"non-{stem}"
+        surplus = max(0, o_pref.get(pref, 0) - c_pref.get(pref, 0))
+        paired = min(n_cnt, surplus)
+        if paired > 0:
+            c_cnt["general"] -= paired
+            c_pref[pref] += paired
+
+    for stem, n_cnt in o_not_stems.items():
+        pref = f"non-{stem}"
+        surplus = max(0, c_pref.get(pref, 0) - o_pref.get(pref, 0))
+        paired = min(n_cnt, surplus)
+        if paired > 0:
+            o_cnt["general"] -= paired
+            o_pref[pref] += paired
 
     diffs: list[str] = []
     for k in ("general", "vanish", "nonzero", "contrast"):
@@ -659,20 +714,8 @@ def _check_negation_shift(orig_prose: str, cand_prose: str) -> DriftAlert | None
     o_pref_set = set(o_pref.keys())
     c_pref_set = set(c_pref.keys())
 
-    def _has_closed_non_form(pref: str, prose: str) -> bool:
-        if not pref.startswith("non-"):
-            return False
-        stem = pref[4:]
-        if len(stem) < 3:
-            return False
-        return bool(re.search(rf"\bnon{re.escape(stem)}\b", prose, re.IGNORECASE))
-
-    dropped_pref = sorted(
-        p for p in (o_pref_set - c_pref_set) if not _has_closed_non_form(p, cand_prose)
-    )
-    added_pref = sorted(
-        p for p in (c_pref_set - o_pref_set) if not _has_closed_non_form(p, orig_prose)
-    )
+    dropped_pref = sorted(o_pref_set - c_pref_set)
+    added_pref = sorted(c_pref_set - o_pref_set)
     if dropped_pref:
         diffs.append(f"dropped_prefix:{','.join(dropped_pref)}")
     if added_pref:
@@ -1213,9 +1256,15 @@ def _term_present_in_candidate(term: str, cand_prose: str, cand_raw: str) -> boo
     parts = [re.escape(p) for p in term.split("-")]
     if len(parts) > 1:
         # Match hyphenated or space-separated form (`subsystem-symmetry` or `subsystem symmetry`),
-        # and allow `non-invertible` <-> `noninvertible`.
+        # and allow `non-invertible` <-> `noninvertible` / `not invertible`.
         if term.lower().startswith("non-") and len(parts) == 2:
-            pat = re.compile(rf"\b{parts[0]}[\s-]?{parts[1]}\b", re.IGNORECASE)
+            pat = re.compile(
+                rf"\b(?:{parts[0]}[\s-]?{parts[1]}|not\s+{parts[1]})\b",
+                re.IGNORECASE,
+            )
+        elif term.lower().startswith("non-"):
+            stem_pat = r"[\s-]+".join(parts[1:])
+            pat = re.compile(rf"\b(?:{parts[0]}[\s-]+{stem_pat}|not\s+{stem_pat})\b", re.IGNORECASE)
         else:
             pat = re.compile(rf"\b{r'[\s-]+'.join(parts)}\b", re.IGNORECASE)
         return bool(pat.search(cand_prose))
@@ -1406,17 +1455,49 @@ def _extract_sign_and_bound_tokens(mask_res: MaskResult, prose_clean: str) -> Co
             counts["math:-"] += minus_n
 
     # 2. Scan placeholder-stripped prose for explicit operators, ±1, and sign/parity qualifiers
-    for m in _CMP_TOKEN_RE.finditer(prose_clean):
+    # Strip inert `### PREV_END` placeholders (`<EXPR>`, `<CITE>`, `<REF>`, `<TERM>`, `<NUM>`)
+    # first so their angle brackets never misclassify as `<` / `>` bound shifts.
+    prose_for_ops = INERT_PREV_TOKEN_RE.sub(" ", prose_clean)
+    for m in _CMP_TOKEN_RE.finditer(prose_for_ops):
         canon = _CMP_CANON.get(m.group(0), m.group(0))
         counts[canon] += 1
-    for m in _PROSE_SIGNED_ONE_RE.finditer(prose_clean):
+    for m in _PROSE_SIGNED_ONE_RE.finditer(prose_for_ops):
         counts[f"{m.group(1)}1"] += 1
     for label, pat in _PROSE_SIGN_PARITY_PATTERNS:
-        hits = pat.findall(prose_clean)
+        hits = pat.findall(prose_for_ops)
         if hits:
             counts[label] += len(hits)
 
     return counts
+
+
+def _find_leaked_inert_prev_tokens(orig_masked: str, cand_masked: str) -> list[str]:
+    """Return deduplicated inert `### PREV_END` tokens leaked in `cand_masked` but absent in `orig_masked`."""
+    orig_inert = set(INERT_PREV_TOKEN_RE.findall(orig_masked))
+    leaked: list[str] = []
+    seen: set[str] = set()
+    for m in INERT_PREV_TOKEN_RE.finditer(cand_masked):
+        tok = m.group(0)
+        if tok not in orig_inert and tok not in seen:
+            seen.add(tok)
+            leaked.append(tok)
+    return leaked
+
+
+def _check_inert_prev_token_leak(orig_res: MaskResult, cand_res: MaskResult) -> DriftAlert | None:
+    leaked = _find_leaked_inert_prev_tokens(orig_res.masked, cand_res.masked)
+    if not leaked:
+        return None
+    return DriftAlert(
+        code="INERT_PREV_TOKEN_LEAK",
+        severity="medium",
+        detail=(
+            f"Candidate leaks inert ### PREV_END context placeholder token(s) "
+            f"({', '.join(leaked[:5])}); regenerate or remove leaked context tokens."
+        ),
+        original_matches=[],
+        candidate_matches=leaked,
+    )
 
 
 def _check_sign_or_bound_shift(
@@ -2050,6 +2131,10 @@ def _run_drift_alerts(
     sign = _check_sign_or_bound_shift(orig_res, cand_res, orig_prose, cand_prose)
     if sign:
         alerts.append(sign)
+
+    inert_leak = _check_inert_prev_token_leak(orig_res, cand_res)
+    if inert_leak:
+        alerts.append(inert_leak)
 
     if include_paren_patch:
         paren = _check_paren_patch_regression(orig_res, cand_res)
@@ -3422,6 +3507,10 @@ def audit_draft(
     malformed = _has_malformed_placeholders(cand_strip)
     if malformed:
         hard_errors.append(f"malformed_placeholders:{','.join(malformed[:5])}")
+
+    leaked_inert = _find_leaked_inert_prev_tokens(orig_m.masked, cand_m.masked)
+    if leaked_inert:
+        hard_errors.append(f"inert_prev_token_leak:{','.join(leaked_inert[:5])}")
 
     # Structural prose hygiene checks
     if CHAT_PREAMBLE_RE.search(cand_strip) or "<think>" in cand_strip or "</think>" in cand_strip:

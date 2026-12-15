@@ -543,6 +543,7 @@ async def _sample_and_evaluate_round(
     prev_end: str = "",
     round_index: int,
     index_offset: int = 0,
+    max_concurrent_candidates: int | None = None,
 ) -> tuple[list[PassedCandidate], list[RejectedCandidate], bool]:
     """Run one generation + evaluation round (supporting mix_plan, PREV_END, dynamic n_predict, and adaptive waves)."""
     if dynamic_max_tokens:
@@ -589,6 +590,13 @@ async def _sample_and_evaluate_round(
 
     prompt = format_completion_prompt(style, mask_res.masked, prev_end=prev_end or None)
     eff_wave_size = max(1, wave_size)
+    chunk_limit = (
+        max(1, max_concurrent_candidates)
+        if max_concurrent_candidates is not None and max_concurrent_candidates > 0
+        else None
+    )
+    if chunk_limit is not None:
+        eff_wave_size = min(eff_wave_size, chunk_limit)
 
     if adaptive_waves and requested_n > eff_wave_size:
         # Wave 1
@@ -627,35 +635,79 @@ async def _sample_and_evaluate_round(
         if has_fast_winner:
             return passed_w1, rejected_w1, True
 
-        # Wave 2: sample remaining candidates with non-overlapping seeds & sequential indices
-        rem_n = requested_n - eff_wave_size
-        raw_w2 = await call_generate_candidates(
-            client,
-            prompt,
-            profile,
-            n=rem_n,
-            base_seed=base_seed + eff_wave_size,
-            max_tokens_override=max_tokens_override,
-        )
-        passed_w2, rejected_w2 = _evaluate_raw_candidates(
-            raw_w2,
-            mask_res=mask_res,
-            clean_skeleton=clean_skeleton,
-            reference_text=reference_text,
-            style=style,
-            profile=profile,
-            explicit_prose_locked=explicit_prose_locked,
-            structured_must_preserve=structured_must_preserve,
-            auto_locked_prose=auto_locked_prose,
-            forbidden_terms=forbidden_terms,
-            max_words=max_words,
-            selection_mode=selection_mode,
-            mask_numbers=mask_numbers,
-            prev_end=prev_end,
-            round_index=round_index,
-            index_offset=index_offset + eff_wave_size,
-        )
-        return [*passed_w1, *passed_w2], [*rejected_w1, *rejected_w2], False
+        # Wave 2+: sample remaining candidates in chunks bounded by eff_wave_size
+        all_passed: list[PassedCandidate] = list(passed_w1)
+        all_rejected: list[RejectedCandidate] = list(rejected_w1)
+        sent = eff_wave_size
+        while sent < requested_n:
+            chunk_n = min(eff_wave_size, requested_n - sent)
+            raw_chunk = await call_generate_candidates(
+                client,
+                prompt,
+                profile,
+                n=chunk_n,
+                base_seed=base_seed + sent,
+                max_tokens_override=max_tokens_override,
+            )
+            p_chunk, r_chunk = _evaluate_raw_candidates(
+                raw_chunk,
+                mask_res=mask_res,
+                clean_skeleton=clean_skeleton,
+                reference_text=reference_text,
+                style=style,
+                profile=profile,
+                explicit_prose_locked=explicit_prose_locked,
+                structured_must_preserve=structured_must_preserve,
+                auto_locked_prose=auto_locked_prose,
+                forbidden_terms=forbidden_terms,
+                max_words=max_words,
+                selection_mode=selection_mode,
+                mask_numbers=mask_numbers,
+                prev_end=prev_end,
+                round_index=round_index,
+                index_offset=index_offset + sent,
+            )
+            all_passed.extend(p_chunk)
+            all_rejected.extend(r_chunk)
+            sent += chunk_n
+        return all_passed, all_rejected, False
+
+    if chunk_limit is not None and requested_n > chunk_limit:
+        all_passed = []
+        all_rejected = []
+        sent = 0
+        while sent < requested_n:
+            chunk_n = min(chunk_limit, requested_n - sent)
+            raw_chunk = await call_generate_candidates(
+                client,
+                prompt,
+                profile,
+                n=chunk_n,
+                base_seed=base_seed + sent,
+                max_tokens_override=max_tokens_override,
+            )
+            p_chunk, r_chunk = _evaluate_raw_candidates(
+                raw_chunk,
+                mask_res=mask_res,
+                clean_skeleton=clean_skeleton,
+                reference_text=reference_text,
+                style=style,
+                profile=profile,
+                explicit_prose_locked=explicit_prose_locked,
+                structured_must_preserve=structured_must_preserve,
+                auto_locked_prose=auto_locked_prose,
+                forbidden_terms=forbidden_terms,
+                max_words=max_words,
+                selection_mode=selection_mode,
+                mask_numbers=mask_numbers,
+                prev_end=prev_end,
+                round_index=round_index,
+                index_offset=index_offset + sent,
+            )
+            all_passed.extend(p_chunk)
+            all_rejected.extend(r_chunk)
+            sent += chunk_n
+        return all_passed, all_rejected, False
 
     raw_candidates = await call_generate_candidates(
         client,
@@ -711,6 +763,7 @@ async def draft_paragraph(
     dynamic_max_tokens: bool = True,
     prev_paragraph: str | None = None,
     prune_cut_candidates: bool = False,
+    max_concurrent_candidates: int | None = None,
 ) -> DraftResponse:
     """Run Extract Weights & Locks -> Auto-Lock Premises -> Inert PREV_END -> Mask -> Best-of-N -> Drift/Bleed Audit -> Fidelity-Tiered Rank -> Optional Guided Auto-Redraft."""
     if selection_mode not in _VALID_SELECTION_MODES:
@@ -811,6 +864,7 @@ async def draft_paragraph(
         prev_end=prev_end,
         round_index=1,
         index_offset=0,
+        max_concurrent_candidates=max_concurrent_candidates,
     )
 
     sort_key = _style_sort_key if selection_mode == "style_first" else _clean_sort_key
@@ -878,6 +932,7 @@ async def draft_paragraph(
                 prev_end=prev_end,
                 round_index=round_num,
                 index_offset=next_index_offset,
+                max_concurrent_candidates=max_concurrent_candidates,
             )
             redraft_rounds_run += 1
             next_index_offset += requested_n
@@ -1036,26 +1091,34 @@ async def draft_batch(
     mask_numbers: bool = True,
     forbidden_terms: list[str] | None = None,
 ) -> BatchDraftResponse:
-    """Bounded-concurrency batch drafting with short-paragraph routing and adaptive waves.
+    """Bounded-concurrency batch drafting with slot-aware throttling and adaptive waves.
 
-    Designed for 8 GB VRAM single-GPU setups: caps concurrent in-flight items via an
-    `asyncio.Semaphore` (default `min(config.serving.parallel_slots, 2)`), routes short
+    Designed for 8 GB VRAM single-GPU setups: computes default concurrency as
+    `max(1, config.serving.parallel_slots // wave_size)` so total in-flight candidate
+    HTTP requests never exceed `config.serving.parallel_slots` (avoiding 2-slot self-queueing
+    timeouts). When an explicit higher `concurrency` is requested, tightens `wave_size`
+    automatically to `max(1, parallel_slots // eff_concurrency)` and caps per-item
+    in-flight candidates so total in-flight requests stay `<= parallel_slots`. Routes short
     bridge paragraphs (`prose_word_count < short_prose_threshold`) to a single wave
-    (`min(base_n, wave_size)`), and isolates per-item exceptions so one failure never
+    (`min(base_n, eff_wave_size)`), and isolates per-item exceptions so one failure never
     aborts the batch.
     """
     if concurrency is not None and (isinstance(concurrency, bool) or concurrency <= 0):
         raise ValueError(f"concurrency must be a positive integer, got {concurrency!r}.")
 
     t0 = time.monotonic()
-    eff_concurrency = (
-        concurrency
-        if concurrency is not None
-        else max(1, min(config.serving.parallel_slots, 2))
-    )
+    parallel_slots = max(1, int(config.serving.parallel_slots))
+    eff_wave_size = max(1, wave_size)
+    if concurrency is None:
+        eff_concurrency = max(1, parallel_slots // eff_wave_size)
+    else:
+        eff_concurrency = min(concurrency, parallel_slots)
+    if eff_concurrency * eff_wave_size > parallel_slots:
+        eff_wave_size = max(1, parallel_slots // eff_concurrency)
+    max_per_item_candidates = max(1, parallel_slots // eff_concurrency)
+
     sem = asyncio.Semaphore(eff_concurrency)
     shared_backend = backend or create_backend(config.serving)
-    eff_wave_size = max(1, wave_size)
 
     async def _run_one(idx: int, item: BatchDraftItem) -> BatchDraftResult:
         item_style = item.style or style
@@ -1097,6 +1160,7 @@ async def draft_batch(
                     auto_redraft=auto_redraft,
                     dynamic_max_tokens=True,
                     prev_paragraph=item.prev_paragraph,
+                    max_concurrent_candidates=max_per_item_candidates,
                 )
                 return BatchDraftResult(
                     item_id=item.item_id,

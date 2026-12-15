@@ -122,6 +122,25 @@ class LlamaServerBackend:
         self.serving = serving
         self.base_url = serving.base_url.rstrip("/")
         self._transport = transport
+        self._slot_semaphores: dict[int, asyncio.Semaphore] = {}
+
+    def _get_slot_semaphore(self) -> asyncio.Semaphore:
+        """Return an event-loop-local semaphore capping in-flight requests to `parallel_slots`."""
+        loop = asyncio.get_running_loop()
+        loop_id = id(loop)
+        sem = self._slot_semaphores.get(loop_id)
+        if sem is None:
+            sem = asyncio.Semaphore(max(1, int(self.serving.parallel_slots)))
+            self._slot_semaphores = {loop_id: sem}
+        return sem
+
+    def compute_request_timeout(self, effective_max_tokens: int) -> float:
+        """Compute per-request HTTP read timeout (seconds) for local `llama-server`."""
+        return max(
+            float(self.serving.timeout_seconds),
+            180.0,
+            float(max(0, effective_max_tokens)) * 0.6,
+        )
 
     def _make_client(self, *, timeout: float) -> httpx.AsyncClient:
         if self._transport is not None:
@@ -155,7 +174,8 @@ class LlamaServerBackend:
             "cache_prompt": True,
             "lora": style.resolved_lora_payload(),
         }
-        resp = await client.post(f"{self.base_url}/completion", json=payload)
+        async with self._get_slot_semaphore():
+            resp = await client.post(f"{self.base_url}/completion", json=payload)
         resp.raise_for_status()
         data = resp.json()
         raw = data.get("content", "")
@@ -178,7 +198,11 @@ class LlamaServerBackend:
         max_tokens_override: int | None = None,
     ) -> list[RawCandidate]:
         count = n if n is not None else style.sampling.n
-        async with self._make_client(timeout=self.serving.timeout_seconds) as client:
+        effective_max_tokens = (
+            max_tokens_override if max_tokens_override is not None else style.sampling.max_tokens
+        )
+        req_timeout = self.compute_request_timeout(effective_max_tokens)
+        async with self._make_client(timeout=req_timeout) as client:
             tasks = [
                 self._sample_one(
                     client,
@@ -488,7 +512,7 @@ async def generate_mixed_candidates(
 
 SERVE_PRESETS: dict[str, dict[str, int | None]] = {
     "default": {"ctx_size": None, "parallel": None, "n_gpu_layers": 99},
-    "8gb": {"ctx_size": 2048, "parallel": 2, "n_gpu_layers": 38},
+    "8gb": {"ctx_size": 2048, "parallel": 2, "n_gpu_layers": 36},
     "12gb": {"ctx_size": 4096, "parallel": 4, "n_gpu_layers": 99},
     "apple-16gb": {"ctx_size": 2048, "parallel": 2, "n_gpu_layers": 99},
     "cpu": {"ctx_size": 2048, "parallel": 1, "n_gpu_layers": 0},

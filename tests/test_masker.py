@@ -117,3 +117,19 @@ def test_physanchor_precision_uncertainties_masked_losslessly() -> None:
     }
     assert unmask_text(res.masked, res.mapping, strict=True) == tex
 
+
+def test_extref_and_all_ref_commands_masked_as_ref_losslessly() -> None:
+    tex = (
+        r"See SM Sec.~\extref{sm:thm1}~\cite{SM}, \Extref{sm:eq2}, "
+        r"\ref{sec:a}, \eqref{eq:b}, \autoref{fig:c}, \cref{sec:d}, \Cref{sec:e}, "
+        r"\pageref{p:f}, \cpageref{p:g}, \nameref{sec:h}, \vref{eq:i}, \fref{fig:j}, and \Fref{fig:k}."
+    )
+    res = mask_text(tex, mask_numbers=True, preserve_comments=True)
+    assert res.counts["REF"] == 13
+    assert res.counts["CITE"] == 1
+    assert res.mapping["<REF_1>"] == r"\extref{sm:thm1}"
+    assert res.mapping["<REF_2>"] == r"\Extref{sm:eq2}"
+    assert "SM Sec.~<REF_1>~<CITE_1>" in res.masked
+    assert unmask_text(res.masked, res.mapping, strict=True) == tex
+
+

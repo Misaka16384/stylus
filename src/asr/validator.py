@@ -44,7 +44,8 @@ ROLE_LINE_RE = re.compile(r"(?:^|\n)\s*\[ROLE\]\s*[A-Za-z_]+\b", re.IGNORECASE)
 # Raw LaTeX constructs that should NEVER be freshly invented inside masked text
 INVENTED_LATEX_RE = re.compile(
     r"(?<!\\)\$|"
-    r"\\(?:cite|citep|citet|onlinecite|ref|eqref|cref|Cref|label|begin|end)\b"
+    r"\\(?:cite|citep|citet|onlinecite|ref|eqref|extref|Extref|autoref|cref|Cref|"
+    r"pageref|cpageref|nameref|vref|fref|Fref|label|begin|end)\b"
 )
 
 # Advisory (non-blocking) AI-ism clichés common in LLM academic drafts

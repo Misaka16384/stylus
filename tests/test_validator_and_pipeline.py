@@ -1311,6 +1311,185 @@ async def test_prose_reranker_penalizes_superlong_semicolon_cramming_and_preserv
     assert resp.candidates[2].needs_redraft is True
 
 
+@pytest.mark.asyncio
+async def test_draft_batch_slot_throttling_and_dynamic_llama_server_timeout() -> None:
+    """P0-1 regression: 2-slot GPU defaults to concurrency=1, tightens wave_size on explicit
+    higher concurrency so in-flight HTTP requests never exceed `parallel_slots`, and uses
+    dynamic local `llama-server` read timeout >= 240s."""
+    import asyncio
+    import json
+
+    import httpx
+
+    from asr.backend import LlamaServerBackend, RawCandidate
+    from asr.config import ServingConfig
+    from asr.pipeline import BatchDraftItem, draft_batch
+
+    # 1. Default ServingConfig & styles.yaml timeout relaxed to 240s; dynamic formula scales safely
+    assert ServingConfig().timeout_seconds == 240.0
+    cfg = load_config(apply_user_config=False)
+    assert cfg.serving.timeout_seconds == 240.0
+
+    backend_default = LlamaServerBackend(cfg.serving)
+    assert backend_default.compute_request_timeout(192) == pytest.approx(240.0)
+    assert backend_default.compute_request_timeout(640) == pytest.approx(384.0)
+    assert backend_default.compute_request_timeout(768) == pytest.approx(460.8)
+    assert backend_default.compute_request_timeout(200) >= 240.0
+
+    # Even with a legacy 120s config, dynamic timeout respects >=180s floor and 0.6 * n_predict
+    backend_legacy = LlamaServerBackend(ServingConfig(timeout_seconds=120.0))
+    assert backend_legacy.compute_request_timeout(192) == pytest.approx(180.0)
+    assert backend_legacy.compute_request_timeout(640) == pytest.approx(384.0)
+
+    # Verify LlamaServerBackend.generate_candidates passes the dynamic timeout (>= 240s) to httpx client
+    seen_timeouts: list[float] = []
+
+    class _CountingAsyncTransport(httpx.AsyncBaseTransport):
+        def __init__(self, response_text: str) -> None:
+            self._response_text = response_text
+            self.in_flight = 0
+            self.max_in_flight = 0
+            self.total_requests = 0
+
+        async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
+            self.in_flight += 1
+            self.max_in_flight = max(self.max_in_flight, self.in_flight)
+            self.total_requests += 1
+            try:
+                await asyncio.sleep(0.02)
+                return httpx.Response(
+                    200,
+                    json={"content": f"{self._response_text}<|end_paragraph|>"},
+                )
+            finally:
+                self.in_flight -= 1
+
+    short_skel = (
+        "[ROLE] setup\n"
+        "[POINTS]\n"
+        "- Introduce the spin Hamiltonian $H_0$ on a ring of length $L$.\n"
+    )
+    short_cand = "We introduce the spin Hamiltonian <MATH_1> on a ring of length <MATH_2>."
+
+    cfg_2slot = cfg.model_copy(deep=True)
+    cfg_2slot.serving.parallel_slots = 2
+    cfg_2slot.serving.ctx_size = 2048
+
+    transport_default = _CountingAsyncTransport(short_cand)
+    llama_2slot = LlamaServerBackend(cfg_2slot.serving, transport=transport_default)
+    orig_make_client = llama_2slot._make_client
+
+    def _recording_make_client(*, timeout: float) -> httpx.AsyncClient:
+        seen_timeouts.append(timeout)
+        return orig_make_client(timeout=timeout)
+
+    llama_2slot._make_client = _recording_make_client  # type: ignore[method-assign]
+
+    items = [BatchDraftItem(item_id=f"p{i}", skeleton=short_skel) for i in range(4)]
+
+    # 2. parallel_slots=2, wave_size=2, concurrency=None -> default concurrency == 1, peak HTTP <= 2
+    resp_default = await draft_batch(
+        items,
+        "prl",
+        cfg_2slot,
+        backend=llama_2slot,
+        n=4,
+        concurrency=None,
+        adaptive_waves=True,
+        wave_size=2,
+        auto_redraft=False,
+    )
+    assert resp_default.concurrency == 1
+    assert resp_default.failed_items == 0
+    assert resp_default.tier0_items == 4
+    assert transport_default.max_in_flight <= 2
+    assert seen_timeouts and all(t >= 240.0 for t in seen_timeouts)
+
+    # 3. Explicit concurrency=2 on parallel_slots=2, wave_size=2 -> wave_size auto-tightens to 1,
+    #    and total in-flight candidate requests NEVER exceed parallel_slots even without backend semaphore!
+    long_skel = (
+        "[ROLE] result\n"
+        "[TRANSITION] Contrast with weak-coupling perturbation theory.\n"
+        "[POINTS]\n"
+        "- [rigor: derivation] Study non-invertible symmetries in strong-coupling regime $g \\gg \\Delta$ "
+        "across a broad parameter window of local interactions and coupling strengths.\n"
+        "- [rigor: numerical] Numerical evidence suggests correlation length $\\xi$ remains finite near 1.5\\,meV, "
+        "consistent with earlier conjectures~\\cite{wen1990} and Eq.~\\eqref{eq:gap} across all measured chains.\n"
+        "[CONDITIONS]\n"
+        "- Assuming sufficiently large system size $L$ with open boundary conditions.\n"
+        "[CAVEATS]\n"
+        "- Finite-size numerical observation only; thermodynamic limit remains open.\n"
+    )
+    long_cand_clunky = (
+        "In contrast to weak-coupling perturbation theory, we examine non-invertible symmetries in the "
+        "strong-coupling regime <MATH_1> across a broad window of local interactions "
+        "(which stays stable across every finite chain length examined in our numerical study). "
+        "Assuming sufficiently large system size <MATH_3> with open boundary conditions, our numerical "
+        "data suggest that the correlation length <MATH_2> remains finite near <NUM_1>, consistent with "
+        "earlier conjectures <CITE_1> and Eq.~<REF_1> across all measured chains. This finite-size "
+        "observation holds only numerically, and the thermodynamic limit remains open."
+    )
+
+    class _RawSlotProbeBackend:
+        def __init__(self) -> None:
+            self.in_flight_requests = 0
+            self.max_in_flight_requests = 0
+            self.recorded_ns: list[int] = []
+
+        async def generate_candidates(
+            self, prompt, style, *, n=None, base_seed=42, max_tokens_override=None
+        ):
+            cnt = n if n is not None else style.sampling.n
+            self.recorded_ns.append(cnt)
+            self.in_flight_requests += cnt
+            self.max_in_flight_requests = max(self.max_in_flight_requests, self.in_flight_requests)
+            try:
+                await asyncio.sleep(0.02)
+                return [RawCandidate(i, base_seed + i, long_cand_clunky, long_cand_clunky) for i in range(cnt)]
+            finally:
+                self.in_flight_requests -= cnt
+
+    raw_probe = _RawSlotProbeBackend()
+    long_items = [BatchDraftItem(item_id=f"L{i}", skeleton=long_skel) for i in range(3)]
+    resp_explicit = await draft_batch(
+        long_items,
+        "prl",
+        cfg_2slot,
+        backend=raw_probe,
+        n=4,
+        concurrency=2,
+        adaptive_waves=True,
+        wave_size=2,
+        auto_redraft=False,
+        short_prose_threshold=10,
+    )
+    assert resp_explicit.concurrency == 2
+    assert resp_explicit.failed_items == 0
+    # Every call was tightened to wave_size=1, so 2 concurrent items x 1 req <= 2 slots (even across Wave 2!)
+    assert raw_probe.recorded_ns and max(raw_probe.recorded_ns) == 1
+    assert raw_probe.max_in_flight_requests <= 2
+
+    # 4. Real LlamaServerBackend with concurrency=4 > parallel_slots=2 & adaptive_waves=False still obeys <= 2
+    transport_over = _CountingAsyncTransport(short_cand)
+    llama_over = LlamaServerBackend(cfg_2slot.serving, transport=transport_over)
+    resp_over = await draft_batch(
+        items,
+        "prl",
+        cfg_2slot,
+        backend=llama_over,
+        n=4,
+        concurrency=4,
+        adaptive_waves=False,
+        wave_size=2,
+        auto_redraft=False,
+    )
+    assert resp_over.concurrency == 2
+    assert resp_over.failed_items == 0
+    assert transport_over.max_in_flight <= 2
+    assert json.loads(json.dumps(resp_over.to_dict()))["concurrency"] == 2
+
+
+
 
 
 

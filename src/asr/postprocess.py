@@ -898,6 +898,172 @@ def _is_sentence_start(text: str, pos: int) -> bool:
     return False
 
 
+# Physics eponyms and APS fixed-capitalization words that MUST retain uppercase
+# mid-sentence even when a locked term otherwise has lowercase trailing letters.
+_PROPER_CAPITALIZED_PHYSICS_WORDS: frozenset[str] = frozenset(
+    {
+        "abelian",
+        "affleck",
+        "anderson",
+        "arf",
+        "bayesian",
+        "berezinskii",
+        "berezinsky",
+        "berry",
+        "bethe",
+        "bloch",
+        "bogoliubov",
+        "boltzmann",
+        "boolean",
+        "bose",
+        "bosonic",
+        "brillouin",
+        "cartesian",
+        "casimir",
+        "chebyshev",
+        "chern",
+        "clifford",
+        "coulomb",
+        "curie",
+        "debye",
+        "dirac",
+        "drude",
+        "dyson",
+        "einstein",
+        "euclidean",
+        "euler",
+        "feynman",
+        "fermi",
+        "fermionic",
+        "floquet",
+        "fock",
+        "fourier",
+        "gauss",
+        "gaussian",
+        "gibbs",
+        "ginzburg",
+        "goldstone",
+        "grassmann",
+        "haldane",
+        "hall",
+        "hamiltonian",
+        "hamiltonians",
+        "hartree",
+        "hastings",
+        "heisenberg",
+        "hermitian",
+        "higgs",
+        "hilbert",
+        "hofstadter",
+        "hubbard",
+        "ising",
+        "jacobi",
+        "jordan",
+        "josephson",
+        "kagome",
+        "kane",
+        "kitaev",
+        "kohn",
+        "kondo",
+        "kosterlitz",
+        "kramers",
+        "kronecker",
+        "kubo",
+        "lagrange",
+        "lagrangian",
+        "lagrangians",
+        "landau",
+        "laplace",
+        "laughlin",
+        "levin",
+        "lieb",
+        "lindblad",
+        "liouville",
+        "lorentz",
+        "lorentzian",
+        "luttinger",
+        "lyapunov",
+        "majorana",
+        "markov",
+        "markovian",
+        "matsubara",
+        "mattis",
+        "maxwell",
+        "mele",
+        "mermin",
+        "mills",
+        "minkowski",
+        "mobius",
+        "möbius",
+        "mott",
+        "nambu",
+        "neel",
+        "néel",
+        "neumann",
+        "newton",
+        "noether",
+        "onsager",
+        "oshikawa",
+        "pauli",
+        "peierls",
+        "pfaffian",
+        "planck",
+        "poincare",
+        "poincaré",
+        "poisson",
+        "potts",
+        "rabi",
+        "rayleigh",
+        "riemann",
+        "rydberg",
+        "sachdev",
+        "schrodinger",
+        "schrödinger",
+        "schultz",
+        "schwinger",
+        "seiberg",
+        "shannon",
+        "slater",
+        "sommerfeld",
+        "stokes",
+        "thouless",
+        "trotter",
+        "virasoro",
+        "wagner",
+        "wannier",
+        "wen",
+        "weyl",
+        "wick",
+        "wigner",
+        "wilson",
+        "witten",
+        "yang",
+        "zak",
+        "zeeman",
+        "zener",
+        "zeno",
+    }
+)
+
+
+def _is_sentence_case_common_term(term: str) -> bool:
+    """Return True when ``term`` only carries ordinary sentence-initial capitalization.
+
+    Returns False for acronyms (``C1S2``, ``MIT``, ``Z2``, ``U1``), Title Case phrases
+    (``Toric Code``), internal-uppercase/symbol terms (``Lieb--Schultz--Mattis``, ``U(1)``),
+    and physics eponyms / APS fixed-capitalization words (``Ising``, ``Hamiltonian``, ...).
+    """
+    if len(term) < 2 or not term[0].isupper():
+        return False
+    rest = term[1:]
+    if not all(ch.islower() or ch in " -–" for ch in rest):
+        return False
+    if not any(ch.islower() for ch in rest):
+        return False
+    first_word = re.split(r"[\s\-–]+", term, maxsplit=1)[0].lower()
+    return first_word not in _PROPER_CAPITALIZED_PHYSICS_WORDS
+
+
 def check_and_restore_locked_terms(
     unmasked_text: str,
     locked_terms: list[str],
@@ -907,8 +1073,10 @@ def check_and_restore_locked_terms(
     Matches each locked term case-insensitively with flexible ``-`` / ``--`` / ``–``
     equivalence outside math environments and LaTeX command names. Whenever a match
     differs in casing or dash style from the canonical term, deterministically restores
-    the canonical spelling — preserving sentence-initial capitalization ONLY when the
-    canonical term starts lowercase and the match occurs at sentence start.
+    the canonical spelling — preserving sentence-initial capitalization when a lowercase
+    locked term occurs at sentence start, and preserving mid-sentence lowercase when an
+    ordinary sentence-case locked term (non-acronym, non-Title-Case, non-proper-noun)
+    appears lowercase mid-sentence.
 
     Returns ``(restored_text, missing_terms, canonical_restorations_applied)``.
     """
@@ -969,6 +1137,13 @@ def check_and_restore_locked_terms(
             and _is_sentence_start(unmasked_text, start)
         ):
             expected = term[0].upper() + term[1:]
+        elif (
+            _is_sentence_case_common_term(term)
+            and surface
+            and surface[0].islower()
+            and not _is_sentence_start(unmasked_text, start)
+        ):
+            expected = term[0].lower() + term[1:]
 
         normalized_surface = re.sub(r"\s+", " ", surface)
         if normalized_surface != expected:
@@ -1196,6 +1371,39 @@ def count_prev_5gram_overlap(text: str, prev_end: str | None, skeleton: str = ""
     return len(c5 & p5)
 
 
+_REF_TAIL_TOKEN = (
+    r"(?:<(?:REF|CITE)_[1-9]\d*>|"
+    r"\[\s*\d+(?:\s*(?:--|-|–|,)\s*\d+)*\s*\]|"
+    r"\b(?:SM|Refs?|Eqs?|Figs?|Secs?|Apps?|and|or|in|of)\b\.?|"
+    r"\b(?:S\d+(?:\.\d+)*|[IVXLCDM]+|\d+(?:\.\d+)*|[A-Z]\d*)\b)"
+)
+_REF_TAIL_SEQ = rf"(?:\(\s*)?{_REF_TAIL_TOKEN}(?:\s*\))?(?:[\s~,()\-–]+{_REF_TAIL_TOKEN}(?:\s*\))?)*"
+# Orphaned reference fragment sentence: e.g. `... [34]. SM Sec.~S7 [26].` or `...~<CITE_1>. Sec.~<REF_1>.`
+_ORPHAN_REF_SENT_RE = re.compile(
+    rf"(?<=[.!?])\s+(?:SM\s+)?Secs?\.[\s~]+{_REF_TAIL_SEQ}\s*(?:[.!?]|$)"
+)
+# Trailing bare-comma SM reference without `see`/`in` (excluding `e.g.,`/`i.e.,`): `..., SM Sec.~S7 [26].`
+_BARE_COMMA_SM_REF_RE = re.compile(
+    rf"(?<!e\.g\.)(?<!i\.e\.),\s+SM\s+Secs?\.[\s~]+{_REF_TAIL_SEQ}\s*(?:[.!?;)]|$)"
+)
+
+
+def _count_dangling_ref_glitches(text: str) -> int:
+    """Count orphaned section-reference fragments and trailing bare-comma SM references."""
+    if not text or ("Sec." not in text and "Secs." not in text):
+        return 0
+    probe = mask_text(text, mask_numbers=False, preserve_comments=False).masked
+    abbr_ends = {m.end() for m in ABBR_DOT_RE.finditer(probe)}
+    glitches = 0
+    for m in _ORPHAN_REF_SENT_RE.finditer(probe):
+        if m.start() in abbr_ends:
+            continue
+        glitches += 1
+    for _m in _BARE_COMMA_SM_REF_RE.finditer(probe):
+        glitches += 1
+    return glitches
+
+
 def compute_style_score(
     masked_text: str,
     unmasked_text: str,
@@ -1207,7 +1415,8 @@ def compute_style_score(
 
     Formula:
         ``report.prose_penalty + 0.35 * adj_4gram_repeats + 0.60 * ai_ism_count
-          + 1.50 * long_paren_count + multi_paren_penalty + 0.35 * prev_boundary_collisions``
+          + 1.50 * long_paren_count + multi_paren_penalty + 0.80 * dangling_ref_count
+          + 0.35 * prev_boundary_collisions``
 
     where ``ai_ism_count`` counts ``residual_ai_isms`` warnings in ``report.warnings``,
     ``long_paren_count`` counts ``R7_long_parenthetical`` / ``R7_parenthetical_clutter``
@@ -1215,14 +1424,17 @@ def compute_style_score(
     equation references, ``multi_paren_penalty`` reuses ``lint_report.metrics`` (zero extra
     lint calls) to penalize ``>= 2`` short non-ref/non-subpanel/non-acronym prose
     parentheticals crammed into one sentence (or ``>= 3`` across a paragraph when not
-    already captured by ``R7``), and ``prev_boundary_collisions`` is 0 unless ``prev_end``
-    is given.
+    already captured by ``R7``), ``dangling_ref_count`` penalizes orphaned section-reference
+    fragments (``... [34]. SM Sec.~S7 [26].``) and trailing bare-comma SM references
+    (``..., SM Sec.~...`` without ``see``/``in``), and ``prev_boundary_collisions`` is 0
+    unless ``prev_end`` is given.
 
     Returns ``(style_penalty_rounded_3, adj_4gram_repeats, long_paren_count)``.
     """
     adj_4gram_repeats = count_adjacent_4gram_repeats(masked_text or unmasked_text)
     ai_ism_count = _count_ai_ism_warnings(report.warnings)
     prev_collisions = count_prev_boundary_collisions(masked_text or unmasked_text, prev_end)
+    dangling_ref_count = _count_dangling_ref_glitches(unmasked_text or masked_text)
 
     lint_input = _strip_ref_parentheses_for_lint(unmasked_text)
     lint_report = lint_physics_prose(lint_input)
@@ -1249,6 +1461,7 @@ def compute_style_score(
         + 0.60 * ai_ism_count
         + 1.50 * long_paren_count
         + multi_paren_penalty
+        + 0.80 * dangling_ref_count
         + 0.35 * prev_collisions,
         3,
     )

@@ -863,6 +863,9 @@ def analyze_prose_cognitive_load(
     }
 
 
+_SETUP_DEF_ROLES: frozenset[str] = frozenset({"setup", "definition"})
+
+
 def compute_concept_density(
     text: str,
     *,
@@ -870,6 +873,8 @@ def compute_concept_density(
     rules: ProjectRules | None = None,
     known_acronyms: set[str] | None = None,
     profile: str = "prl_main",
+    role: str | None = None,
+    is_definition_paragraph: bool = False,
     prior_symbols: set[str] | None = None,
     reintroduced_symbols: set[str] | None = None,
     exempt_symbols: set[str] | None = None,
@@ -877,12 +882,13 @@ def compute_concept_density(
 ) -> dict[str, Any]:
     """Compute unified three-track paragraph cognitive load metrics (`CONCEPT_DENSITY_ALERT`).
 
-    Track 1 (`novel_concept_load`): newly introduced symbol stems (+ 0.5 * SM long-gap
-    reintroduced symbols) + explicit/coined terms + prose parenthetical pairs.
+    Track 1 (`novel_concept_load`): newly introduced symbol stems (weighted 0.5x in PRL
+    `setup`/`definition` paragraphs, 1.0x elsewhere; + 0.5 * SM long-gap reintroduced symbols)
+    + explicit/coined terms + prose parenthetical pairs.
     Track 2 (`active_symbol_crowding`): total simultaneous non-exempt symbols in one paragraph
-    (catches paragraphs juggling >=8 / >=10 already-defined symbols in tight prose).
+    (catches paragraphs juggling >=8 / >=10 already-defined symbols in tight prose; full weight).
     Track 3 (`prose_cognitive_load`): pure-English logical-turn, bureaucratic nominalization,
-    and 5+ content-word stack load (closes the 0-formula / 0-parenthetical blind spot).
+    and 5+ content-word stack load (closes the 0-formula / 0-parenthetical blind spot; full weight).
     """
     resolved = resolve_lint_profile(profile, text=text)
     raw = text.replace("\r\n", "\n").replace("\r", "\n").strip()
@@ -965,7 +971,19 @@ def compute_concept_density(
     prose_paren_pairs = count_prose_parentheticals(prose)
 
     # Track 1: Novel concept introduction budget
-    raw_concept_load = novel_symbols_count + 0.5 * reintroduced_symbols_count + new_terms_count + prose_paren_pairs
+    # For PRL setup/definition paragraphs, routine new-symbol definitions are weighted at 0.5x
+    # while explicit/coined terms, prose parentheticals, Track 2 crowding, and Track 3 prose load
+    # remain at full weight.
+    role_norm = (role or "").strip().lower()
+    is_setup_or_def = bool(is_definition_paragraph or role_norm in _SETUP_DEF_ROLES)
+    novel_symbol_weight = 0.5 if (resolved == "prl_main" and is_setup_or_def) else 1.0
+
+    raw_concept_load = (
+        novel_symbol_weight * novel_symbols_count
+        + 0.5 * reintroduced_symbols_count
+        + new_terms_count
+        + prose_paren_pairs
+    )
     concept_load: int | float = (
         int(raw_concept_load) if raw_concept_load == int(raw_concept_load) else round(raw_concept_load, 2)
     )
@@ -1016,6 +1034,8 @@ def compute_concept_density(
         "concept_density_per_100w": density_per_100w,
         "density_cap": density_cap,
         "load_cap": load_cap,
+        "is_definition_paragraph": is_setup_or_def,
+        "novel_symbol_weight": novel_symbol_weight,
         "prose_word_count": prose_info["prose_word_count"],
         "prose_clause_turns": prose_info["prose_clause_turns"],
         "prose_nominal_stacks": prose_info["prose_nominal_stacks"],
@@ -1526,6 +1546,7 @@ def lint_physics_prose(
         rules=rules,
         known_acronyms=known_acronyms,
         profile=resolved_profile,
+        role=role,
         prior_symbols=prior_symbols,
         exempt_symbols=exempt_symbols,
         mask_res=active_mask_res,
@@ -1539,10 +1560,16 @@ def lint_physics_prose(
                 if density_info.get("reintroduced_symbols_count", 0)
                 else ""
             )
+            sym_w = float(density_info.get("novel_symbol_weight", 1.0))
+            sym_txt = (
+                f"{sym_w:g}x{density_info['novel_symbols_count']} setup/def symbols"
+                if sym_w != 1.0
+                else f"{density_info['novel_symbols_count']} novel symbols"
+            )
             reason_parts.append(
                 f"novel load {density_info['concept_density_per_100w']}/100w > "
                 f"{density_info['density_cap']}/100w (load={density_info['concept_load']} = "
-                f"{density_info['novel_symbols_count']} novel symbols{reintro_txt} + "
+                f"{sym_txt}{reintro_txt} + "
                 f"{density_info['new_terms_count']} terms + {density_info['prose_paren_pairs']} prose parens)"
             )
         if "active_symbol_crowding" in reasons:
@@ -1733,6 +1760,7 @@ def lint_physics_prose(
         "new_terms_count": density_info["new_terms_count"],
         "prose_paren_pairs": density_info["prose_paren_pairs"],
         "concept_density_per_100w": density_info["concept_density_per_100w"],
+        "is_definition_paragraph": density_info["is_definition_paragraph"],
         "prose_word_count": density_info["prose_word_count"],
         "prose_clause_turns": density_info["prose_clause_turns"],
         "prose_nominal_stacks": density_info["prose_nominal_stacks"],

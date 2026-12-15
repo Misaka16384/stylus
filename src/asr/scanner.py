@@ -133,6 +133,19 @@ _STD_MATH_COMMANDS: frozenset[str] = frozenset(
         "\\underbrace", "\\overbrace", "\\overset", "\\underset", "\\stackrel", "\\binom",
         "\\choose", "\\pmatrix", "\\bmatrix", "\\vmatrix", "\\matrix", "\\cases", "\\pi",
         "\\infty", "\\ell", "\\mathrm{i}", "\\mathrm{d}", "\\mathrm{e}", "\\mathrm{id}",
+        "\\colon", "\\coloneqq", "\\eqqcolon", "\\triangleq",
+        "\\langle", "\\rangle", "\\lvert", "\\rvert", "\\lVert", "\\rVert",
+        "\\lfloor", "\\rfloor", "\\lceil", "\\rceil", "\\bra", "\\ket", "\\braket",
+        "\\lesssim", "\\gtrsim", "\\lessapprox", "\\gtrapprox", "\\nless", "\\ngtr",
+        "\\asymp", "\\doteq", "\\nmid", "\\setminus", "\\cup", "\\cap", "\\sqcup",
+        "\\wedge", "\\vee", "\\neg", "\\lnot", "\\hookrightarrow", "\\twoheadrightarrow",
+        "\\xrightarrow", "\\xleftarrow", "\\impliedby", "\\longmapsto", "\\longrightarrow",
+        "\\longleftarrow", "\\longleftrightarrow", "\\Longrightarrow", "\\Longleftarrow",
+        "\\Longleftrightarrow", "\\bigm", "\\Bigm", "\\biggm", "\\Biggm", "\\middle",
+        "\\vdots", "\\ddots", "\\prime", "\\limits", "\\nolimits", "\\displaystyle",
+        "\\textstyle", "\\scriptstyle", "\\scriptscriptstyle", "\\enspace", "\\thinspace",
+        "\\hspace", "\\vspace", "\\textnormal", "\\textup", "\\textsf", "\\texttt",
+        "\\boldsymbol", "\\bm", "\\mathbbm",
     }
 )
 
@@ -1081,6 +1094,8 @@ def _scan_jargon_and_rules(
     *,
     annotated_lines: list[tuple[SourceLine, bool]] | None = None,
     mask_cache: dict[tuple[str, bool], Any] | None = None,
+    max_coined_terms: int = 15,
+    coined_stats: dict[str, int] | None = None,
 ) -> list[JargonFinding]:
     """Build whole-paper jargon census (Main + Abstract + Appendix + SM) + optional `.asr-rules.yaml` hits."""
     # First collect explicitly defined prose terms (\emph{...}, ``...'', called ...) across all body regions
@@ -1240,8 +1255,13 @@ def _scan_jargon_and_rules(
             token_to_line_idxs[tok].add(line_idx)
 
     bigram_min_repeats = 4 if total_body_words >= 5000 else 2
-    for citem in sorted(coined_term_items, key=lambda x: (-int(x["count"]), str(x["normalized"]))):
-        term = str(citem["term"])
+    _coined_kind_rank = {
+        "emphasized": 0,
+        "repeated_compound": 1,
+        "repeated_bigram": 2,
+    }
+    coined_candidates: list[dict[str, Any]] = []
+    for citem in coined_term_items:
         norm = str(citem["normalized"])
         # Deduplicate terms already emitted under `unpackable_compound`
         if norm in emitted_unpackable:
@@ -1249,6 +1269,23 @@ def _scan_jargon_and_rules(
         # Raise `repeated_bigram` repeat threshold on full-length manuscripts to suppress incidental pairs
         if citem.get("kind") == "repeated_bigram" and int(citem["count"]) < bigram_min_repeats:
             continue
+        coined_candidates.append(citem)
+
+    coined_candidates.sort(
+        key=lambda x: (
+            _coined_kind_rank.get(str(x.get("kind", "")), 9),
+            -int(x["count"]),
+            str(x["normalized"]),
+        )
+    )
+    kept_coined = coined_candidates[:max_coined_terms] if max_coined_terms > 0 else coined_candidates
+    if coined_stats is not None:
+        coined_stats["total_coined_physics_terms"] = len(coined_candidates)
+        coined_stats["emitted_coined_physics_terms"] = len(kept_coined)
+
+    for citem in kept_coined:
+        term = str(citem["term"])
+        norm = str(citem["normalized"])
 
         pat = _phrase_pattern(norm)
         key_tokens = _COI_TOK_RE.findall(norm.lower())
@@ -2013,17 +2050,49 @@ def _iter_paragraph_blocks(
     return blocks
 
 
+_INDEX_ATOM = r"(?:\\ell|[a-z](?:'{1,2})?|\d+)"
 _INDEX_SUB_CONTENT_RE = re.compile(
-    r"^(?:"
-    r"\d+|"
-    r"-?[ijklmnpqrst](?:'|\s*[+-]\s*(?:\d+|[ijklmnpqrst]))?|"
-    r"[ijklmnpqrst]\s*,\s*[ijklmnpqrst](?:\s*[+-]\s*\d+)?"
-    r")$"
+    rf"^(?:"
+    rf"[+-]?{_INDEX_ATOM}(?:\s*[+-]\s*{_INDEX_ATOM})*"
+    rf"|[+-]?{_INDEX_ATOM}(?:\s*[+-]\s*{_INDEX_ATOM})*\s*,\s*[+-]?{_INDEX_ATOM}(?:\s*[+-]\s*{_INDEX_ATOM})*"
+    rf")$"
 )
-_NEG_POWER_SUFFIX_RE = re.compile(r"^\^\{?(?:-[A-Za-z0-9]+|\\dagger)\}?$")
+_NEG_POWER_SUFFIX_RE = re.compile(
+    r"^\^\{?(?:-(?:\\ell|[a-z0-9]+)|\\dagger|\\top)\}?$"
+)
+_INDEX_SUP_SUFFIX_RE = re.compile(
+    rf"^\^\{{?(?:[+-]?{_INDEX_ATOM}(?:\s*[+-]\s*{_INDEX_ATOM})*|\\dagger|\\top)\}}?$"
+)
 _SITE_SUB_SUFFIX_RE = re.compile(
-    r"^_(?:\{([^{}]+)\}|([A-Za-z0-9]))(?:\^\{?(?:[+-]?[A-Za-z0-9]+|\\dagger|\*)\}?)*$"
+    r"^_(?:\{([^{}]+)\}|([A-Za-z0-9]|\\ell))(?:\^\{?(?:[+-]?(?:\\ell|[A-Za-z0-9]+)|\\dagger|\\top|\*)\}?)*$"
 )
+_BARE_LOWER_DUMMY_RE = re.compile(
+    r"\\(?:sum|prod|bigoplus|bigotimes|bigcup|bigcap)_\{?\s*([a-zA-Z])(?:\b|[=\\,\s])"
+)
+
+
+def _extract_bare_lower_stems_for_counts(math_tex: str) -> list[str]:
+    """Extract bare single lowercase variable stems (e.g. `h`, `s`) for symbol-family frequency counts."""
+    inner = math_tex.strip()
+    if inner.startswith("$$") and inner.endswith("$$") and len(inner) >= 4:
+        inner = inner[2:-2]
+    elif inner.startswith(r"\[") and inner.endswith(r"\]") and len(inner) >= 4:
+        inner = inner[2:-2]
+    elif inner.startswith(r"\(") and inner.endswith(r"\)") and len(inner) >= 4:
+        inner = inner[2:-2]
+    elif inner.startswith("$") and inner.endswith("$") and len(inner) >= 2:
+        inner = inner[1:-1]
+    inner = re.sub(r"\\label\{[^}]*\}", " ", inner)
+    inner = re.sub(r"\\(?:text|textrm|textbf|textit|mbox|mathrm|operatorname)\{[^{}]*\}", " ", inner)
+    dummies = set(_BARE_LOWER_DUMMY_RE.findall(inner))
+    no_cmds = re.sub(r"\\[A-Za-z@]+", " ", inner)
+    no_sub = re.sub(r"[_^](?:\{[^{}]*\}|[A-Za-z0-9*])", " ", no_cmds)
+    found: list[str] = []
+    for m in re.finditer(r"(?<![A-Za-z])([a-z])(?![A-Za-z])", no_sub):
+        ch = m.group(1)
+        if ch not in dummies and ch not in found:
+            found.append(ch)
+    return found
 
 
 def _scan_once_used_symbols_or_terms(
@@ -2064,6 +2133,8 @@ def _scan_once_used_symbols_or_terms(
                 st = _symbol_base_stem(tok)
                 if st:
                     stem_counts[st] += 1
+            for ch in _extract_bare_lower_stems_for_counts(cleaned):
+                stem_counts[ch] += 1
             continue
 
         mres = _cached_mask_text(cleaned, mask_numbers=False, cache=mask_cache)
@@ -2075,6 +2146,8 @@ def _scan_once_used_symbols_or_terms(
                     st = _symbol_base_stem(tok)
                     if st:
                         stem_counts[st] += 1
+                for ch in _extract_bare_lower_stems_for_counts(tex):
+                    stem_counts[ch] += 1
             elif ph.startswith("<MATH_"):
                 for tok in extract_local_symbol_tokens([tex], known_symbols=known_syms):
                     all_base_counts[tok[0]] += 1
@@ -2082,6 +2155,8 @@ def _scan_once_used_symbols_or_terms(
                     if st:
                         stem_counts[st] += 1
                     prose_sym_locs[tok].append((loc, cleaned.strip()[:120]))
+                for ch in _extract_bare_lower_stems_for_counts(tex):
+                    stem_counts[ch] += 1
 
         # Terms: coined hyphenated compounds + math-prefixed compounds (\tau-equivariant, *-isomorphism)
         prose_only = PLACEHOLDER_RE.sub(" PH ", mres.masked)
@@ -2136,13 +2211,15 @@ def _scan_once_used_symbols_or_terms(
         # Exempt concrete site indices of frequent Pauli operators (e.g. Z_0, X_1, Z_{j+2})
         if re.match(r"^[XYZ]'?_", tok) and all_base_counts[tok[0]] >= 3:
             continue
-        # Exempt negative powers/inverses and lattice/numeric site instances of frequent base symbol families
+        # Exempt negative powers/inverses and routine indexed/powered instances of frequent base symbol families
         stem = _symbol_base_stem(tok)
         if stem and tok.startswith(stem) and len(tok) > len(stem):
             tok_suffix = tok[len(stem) :].lstrip("'")
             if stem_counts[stem] >= 2 and _NEG_POWER_SUFFIX_RE.fullmatch(tok_suffix):
                 continue
             if stem_counts[stem] >= 3:
+                if _INDEX_SUP_SUFFIX_RE.fullmatch(tok_suffix):
+                    continue
                 m_sub = _SITE_SUB_SUFFIX_RE.fullmatch(tok_suffix)
                 if m_sub:
                     sub_inner = (m_sub.group(1) or m_sub.group(2) or "").strip()
@@ -2653,6 +2730,44 @@ def _find_heaviest_paren_sentence(masked_text: str) -> tuple[int, str]:
     return best_idx, snippet
 
 
+_SETUP_DEF_SECTION_RE = re.compile(
+    r"\b(?:setup|model|models|notation|definitions?|formalism|preliminar(?:y|ies)|conventions?)\b",
+    re.IGNORECASE,
+)
+_DEF_PARA_CUE_RE = re.compile(
+    r"\b(?:we\s+(?:define|introduce|denote|set|write)|"
+    r"where\b[^.]{0,45}\b(?:denotes?|is|are|gives?|sets?)|"
+    r"is\s+defined\s+(?:as|by)|stands\s+for)\b|:=|\\equiv|\\coloneqq",
+    re.IGNORECASE,
+)
+
+
+def _is_setup_or_definition_block(
+    blk: dict[str, Any],
+    raw_blk: str,
+    mres: Any,
+    dm_line_indices: list[int],
+) -> bool:
+    """Heuristically identify routine PRL setup/notation/definition paragraphs."""
+    sec_title = str(blk.get("section") or "")
+    if _SETUP_DEF_SECTION_RE.search(sec_title):
+        return True
+    if not _DEF_PARA_CUE_RE.search(raw_blk):
+        return False
+    # Require nearby display equation or inline definitional equation (`=`, `:=`, `\equiv`, `\coloneqq`)
+    start_i = int(blk.get("start_idx", 0))
+    end_i = int(blk.get("end_idx", start_i))
+    pos = bisect_right(dm_line_indices, start_i - 4)
+    has_adjacent_dm = pos < len(dm_line_indices) and dm_line_indices[pos] <= end_i + 3
+    if has_adjacent_dm:
+        return True
+    return any(
+        any(op in v for op in ("=", ":=", r"\equiv", r"\coloneqq"))
+        for k, v in mres.mapping.items()
+        if k.startswith(("<MATH_", "<DMATH_"))
+    )
+
+
 def _scan_paragraph_and_sentence_loads(
     lines: list[SourceLine],
     caption_line_keys: set[tuple[str, int]],
@@ -2684,9 +2799,12 @@ def _scan_paragraph_and_sentence_loads(
 
     # Collect display-math events in document order (Abstract does NOT pre-warm Main)
     dm_events: list[tuple[int, str, str]] = []
+    dm_main_indices: list[int] = []
     for ann_idx, (ln, in_dm) in enumerate(annotated):
         if in_dm and ln.region in ("main", "appendix", "supplement"):
             dm_events.append((ann_idx, ln.region, _strip_draft_annotations(ln.text)))
+            if ln.region == "main":
+                dm_main_indices.append(ann_idx)
 
     exempt_set: set[str] = {s.strip() for s in (rules.known_symbols if rules else []) if s and s.strip()}
     seen_main_stems: set[str] = set()
@@ -2737,12 +2855,18 @@ def _scan_paragraph_and_sentence_loads(
             prior_set = set(seen_main_stems)
             reintro_set = set()
 
+        is_def_para = (
+            prof == "prl_main"
+            and _is_setup_or_definition_block(blk, raw_blk, mres, dm_main_indices)
+        )
+
         dens = compute_concept_density(
             raw_blk,
             is_raw_latex=True,
             rules=rules,
             known_acronyms=known_acronyms,
             profile=prof,
+            is_definition_paragraph=is_def_para,
             prior_symbols=prior_set,
             reintroduced_symbols=reintro_set,
             exempt_symbols=exempt_set,
@@ -2763,6 +2887,7 @@ def _scan_paragraph_and_sentence_loads(
                 "paragraph_id": blk["paragraph_id"],
                 "location": loc,
                 "profile": prof,
+                "is_definition_paragraph": bool(dens.get("is_definition_paragraph", False)),
                 "word_count": dens["word_count"],
                 "concept_load": dens["concept_load"],
                 "concept_density_per_100w": dens["concept_density_per_100w"],
@@ -2940,6 +3065,28 @@ _SM_REANCHOR_BACKREF_RE = re.compile(
     r"Apps?\.?|Appendices?)[\s~]+(?:\(?S?\d|[A-Z]\b|\\)",
     re.IGNORECASE,
 )
+_SM_LIST_DETECT_RE = re.compile(
+    r"\\(?:begin|end)\{(?:itemize|enumerate)\}|\\item(?![A-Za-z])"
+)
+_SM_LIST_SPLIT_RE = re.compile(
+    r"(?:\\begin\{(?:itemize|enumerate)\}(?:\[[^\]]*\])?"
+    r"(?:\s*\\(?:setlength|setlist|itemsep|parskip|topsep|parsep)\b(?:\{[^{}]*\})*)*"
+    r"|\\end\{(?:itemize|enumerate)\}"
+    r"|\\item(?:\[[^\]]*\])?(?![A-Za-z]))"
+)
+
+
+def _split_sm_list_units(list_aware_text: str) -> list[str]:
+    """Split an SM block containing `itemize`/`enumerate`/`\\item` into independent prose/item units."""
+    if not _SM_LIST_DETECT_RE.search(list_aware_text):
+        cleaned = list_aware_text.strip()
+        return [cleaned] if cleaned else []
+    units: list[str] = []
+    for chunk in _SM_LIST_SPLIT_RE.split(list_aware_text):
+        cleaned = chunk.strip()
+        if cleaned:
+            units.append(cleaned)
+    return units
 
 
 def _scan_dual_mode_and_sm_readability(
@@ -2993,7 +3140,7 @@ def _scan_dual_mode_and_sm_readability(
     else:
         return dual_alerts, sm_alerts
 
-    # 2. SM_PARAGRAPH_WALL (> 150 prose words)
+    # 2. SM_PARAGRAPH_WALL (> 150 prose words per independent prose or list-item unit)
     sm_blocks = _iter_paragraph_blocks(
         lines,
         caption_line_keys,
@@ -3001,20 +3148,42 @@ def _scan_dual_mode_and_sm_readability(
         annotated_lines=annotated,
     )
     for blk in sm_blocks:
-        raw_blk = blk["text"].replace("\r\n", "\n").replace("\r", "\n").strip()
-        mres = _cached_mask_text(raw_blk, mask_numbers=True, cache=mask_cache)
-        prose = PLACEHOLDER_RE.sub(" ", mres.masked)
-        wc = len(re.findall(r"[A-Za-z0-9]+", prose))
-        if wc > 150:
+        # Rebuild block text from `annotated[start_idx : end_idx + 1]` so `\begin{itemize}`/`\end{itemize}`
+        # boundary lines (skipped by `_iter_paragraph_blocks`) stay visible for clean unit splitting.
+        start_i = int(blk.get("start_idx", 0))
+        end_i = int(blk.get("end_idx", start_i))
+        raw_sub_lines: list[str] = []
+        for sub_ln, sub_dm in annotated[start_i : end_i + 1]:
+            if sub_ln.file != blk["file"] or sub_ln.paragraph_id != blk["paragraph_id"] or sub_dm:
+                continue
+            if (sub_ln.file, sub_ln.line_no) in caption_line_keys:
+                continue
+            cleaned_sub = _strip_draft_annotations(sub_ln.text)
+            if cleaned_sub.strip():
+                raw_sub_lines.append(cleaned_sub)
+        list_aware = "\n".join(raw_sub_lines).replace("\r\n", "\n").replace("\r", "\n").strip()
+        if not list_aware:
+            list_aware = blk["text"].replace("\r\n", "\n").replace("\r", "\n").strip()
+
+        has_list = bool(_SM_LIST_DETECT_RE.search(list_aware))
+        units = _split_sm_list_units(list_aware) if has_list else [list_aware]
+        unit_wcs: list[int] = []
+        for unit in units:
+            mres = _cached_mask_text(unit, mask_numbers=True, cache=mask_cache)
+            prose = PLACEHOLDER_RE.sub(" ", mres.masked)
+            unit_wcs.append(len(re.findall(r"[A-Za-z0-9]+", prose)))
+        max_wc = max(unit_wcs, default=0)
+        if max_wc > 150:
+            unit_label = "list item / prose unit" if has_list else "paragraph"
             sm_alerts.append(
                 {
                     "kind": "SM_PARAGRAPH_WALL",
                     "location": f"{blk['file']}:{blk['start_line']}",
                     "section": blk["section"],
                     "paragraph_id": blk["paragraph_id"],
-                    "word_count": wc,
+                    "word_count": max_wc,
                     "detail": (
-                        f"SM/Appendix paragraph at {blk['file']}:{blk['start_line']} has {wc} words (> 150w) — "
+                        f"SM/Appendix {unit_label} at {blk['file']}:{blk['start_line']} has {max_wc} words (> 150w) — "
                         "split into shorter readable paragraphs."
                     ),
                 }
@@ -3308,8 +3477,14 @@ def scan_paper(
         pdf_cache=pdf_cache,
         mask_cache=mask_cache,
     )
+    coined_stats: dict[str, int] = {}
     jargon_findings = _scan_jargon_and_rules(
-        lines, effective_rules, annotated_lines=annotated_lines, mask_cache=mask_cache
+        lines,
+        effective_rules,
+        annotated_lines=annotated_lines,
+        mask_cache=mask_cache,
+        max_coined_terms=15,
+        coined_stats=coined_stats,
     )
     sm_notation_divergences = _scan_sm_notation_divergence(
         lines,
@@ -3380,6 +3555,8 @@ def scan_paper(
     total_sentence_load_alerts = len(sentence_load_alerts)
     total_sm_readability_alerts = len(sm_readability_alerts)
     struct_summary["total_jargon_findings"] = total_jargon_findings
+    struct_summary["total_coined_physics_terms"] = int(coined_stats.get("total_coined_physics_terms", 0))
+    struct_summary["emitted_coined_physics_terms"] = int(coined_stats.get("emitted_coined_physics_terms", 0))
     struct_summary["total_paragraph_load_alerts"] = total_paragraph_load_alerts
     struct_summary["total_sentence_load_alerts"] = total_sentence_load_alerts
     struct_summary["total_sm_readability_alerts"] = total_sm_readability_alerts
@@ -3399,9 +3576,18 @@ def scan_paper(
         "unpackable_compound": 5,
         "coined_physics_term": 6,
     }
-    jargon_findings.sort(
-        key=lambda j: (_jargon_cat_rank.get(j.category, 9), -j.count, j.term.lower())
-    )
+    # Preserve confidence-ordered Top-15 ranking within `coined_physics_term`
+    jargon_findings = [
+        item
+        for _idx, item in sorted(
+            enumerate(jargon_findings),
+            key=lambda pair: (
+                _jargon_cat_rank.get(pair[1].category, 9),
+                pair[0] if pair[1].category == "coined_physics_term" else -pair[1].count,
+                pair[1].term.lower(),
+            ),
+        )
+    ]
     jargon_findings = jargon_findings[:80]
 
     paragraph_load_alerts.sort(

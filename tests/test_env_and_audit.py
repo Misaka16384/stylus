@@ -2115,6 +2115,172 @@ def test_p04_quantifier_each_and_dynamic_closed_non_prefix_zero_fp() -> None:
     assert rep_flip.fidelity_passed is False
 
 
+@pytest.mark.asyncio
+async def test_p03_extref_hard_conservation_in_mask_validate_audit_and_tier2() -> None:
+    from asr.backend import MockBackend
+    from asr.config import load_config
+    from asr.pipeline import draft_paragraph
+
+    orig = r"The bulk obstruction follows directly from SM Sec.~\extref{sm:thm1}~\cite{SM}."
+    cand_dropped = r"The bulk obstruction follows directly from SM Sec.~SM~\cite{SM}."
+    cand_preserved = r"Directly from SM Sec.~\extref{sm:thm1}~\cite{SM}, the bulk obstruction follows."
+
+    # 1. Masking generates `<REF_1>` for `\extref{sm:thm1}`
+    m_orig = mask_text(orig)
+    assert "<REF_1>" in m_orig.masked
+    assert m_orig.mapping["<REF_1>"] == r"\extref{sm:thm1}"
+    assert m_orig.counts["REF"] == 1
+
+    # 2. Validator hard-fails when `<REF_1>` is replaced by bare text `SM`, and rejects invented raw `\extref`
+    cand_dropped_masked = m_orig.masked.replace("<REF_1>", "SM")
+    vrep_drop = validate_candidate(m_orig.masked, cand_dropped_masked)
+    assert vrep_drop.passed is False
+    assert any("missing_placeholders:<REF_1>" in e for e in vrep_drop.hard_errors)
+
+    vrep_inv = validate_candidate(
+        m_orig.masked,
+        m_orig.masked + r" and \extref{sm:invented}",
+    )
+    assert vrep_inv.passed is False
+    assert any(e.startswith("invented_raw_latex:") for e in vrep_inv.hard_errors)
+
+    # 3. Audit hard-fails with `entity_summary["refs"]["original_count"] == 1` and `missing == 1`
+    rep_drop = audit_draft(orig, cand_dropped)
+    assert rep_drop.hard_passed is False
+    assert rep_drop.fidelity_passed is False
+    assert rep_drop.entity_summary["refs"]["original_count"] == 1
+    assert rep_drop.entity_summary["refs"]["candidate_count"] == 0
+    assert rep_drop.entity_summary["refs"]["missing"] == 1
+    assert "missing_refs:sm:thm1" in rep_drop.hard_errors
+
+    # Preserved `\extref{sm:thm1}` passes cleanly
+    rep_ok = audit_draft(orig, cand_preserved, strict_alerts=True)
+    assert rep_ok.hard_passed is True
+    assert rep_ok.fidelity_passed is True
+    assert rep_ok.entity_summary["refs"]["original_count"] == 1
+    assert rep_ok.entity_summary["refs"]["missing"] == 0
+
+    # 4. Pipeline demotes dropped `\extref` candidate to Tier-2 while clean candidate wins Tier-0
+    cfg = load_config()
+    skel = (
+        "[ROLE] result\n"
+        "[POINTS]\n"
+        r"- [rigor: derivation] The bulk obstruction follows directly from SM Sec.~\extref{sm:thm1}~\cite{SM}."
+        "\n"
+    )
+    cand_bad_masked = "The bulk obstruction follows directly from SM Sec.~SM~<CITE_1>."
+    cand_good_masked = "The bulk obstruction follows directly from SM Sec.~<REF_1>~<CITE_1>."
+    resp = await draft_paragraph(
+        skel,
+        "prl",
+        cfg,
+        backend=MockBackend([cand_bad_masked, cand_good_masked]),
+        n=2,
+        original=orig,
+        auto_redraft=False,
+    )
+    assert resp.tier0_count == 1
+    assert [c.fidelity_tier for c in resp.candidates] == [0, 2]
+    assert resp.candidates[0].unmasked_text == orig
+    assert resp.candidates[1].needs_redraft is True
+    assert any("missing_placeholders:<REF_1>" in r for r in resp.candidates[1].repair_needed)
+
+
+def test_p21_negation_shift_non_stem_vs_not_stem_equivalence_and_true_polarity_flips() -> None:
+    # 1. Equivalent single-negation pairs (`non-<stem>` / `non<stem>` <-> `not <stem>`) -> ZERO NEGATION_SHIFT
+    equiv_pairs = [
+        (
+            "The duality operator remains non-invertible.",
+            "The duality operator is not invertible.",
+        ),
+        (
+            "A non-invertible duality remains non-invertible under coarse-graining.",
+            "A non-invertible duality is not invertible under coarse-graining.",
+        ),
+        (
+            "The effective interactions are non-local across the chain.",
+            "The effective interactions are not local across the chain.",
+        ),
+        (
+            "The boundary anomaly remains non-trivial at criticality.",
+            "The boundary anomaly remains not trivial at criticality.",
+        ),
+        (
+            "The mapping is noninvertible on finite rings.",
+            "The mapping is not invertible on finite rings.",
+        ),
+        (
+            "The resource state is nonstabilizer in this basis.",
+            "The resource state is not stabilizer in this basis.",
+        ),
+        (
+            "The duality operator is not invertible and the coupling is not local.",
+            "The duality operator is non-invertible and the coupling is non-local.",
+        ),
+    ]
+    for orig, cand in equiv_pairs:
+        rep = audit_draft(orig, cand, strict_alerts=True)
+        assert not any(
+            a.code == "NEGATION_SHIFT" for a in rep.drift_alerts
+        ), f"Unexpected NEGATION_SHIFT for {orig!r} -> {cand!r}: {rep.drift_alerts}"
+        assert rep.hard_passed is True
+        assert rep.fidelity_passed is True
+
+    # 2. Genuine polarity flips and double-negation collapses MUST still fire HIGH NEGATION_SHIFT
+    flip_pairs = [
+        ("The duality operator is non-invertible.", "The duality operator is invertible."),
+        ("The duality operator is not invertible.", "The duality operator is invertible."),
+        ("The duality operator is not non-invertible.", "The duality operator is non-invertible."),
+        ("The duality operator is not non-invertible.", "The duality operator is not invertible."),
+        ("The duality operator is non-invertible.", "The duality operator is not local."),
+        (
+            "The non-invertible duality maps $A$ to an invertible operator $B$.",
+            "The non-invertible duality maps $A$ to an operator $B$ that is not invertible.",
+        ),
+    ]
+    for orig, cand in flip_pairs:
+        rep = audit_draft(orig, cand, strict_alerts=True)
+        assert any(
+            a.code == "NEGATION_SHIFT" and a.severity == "high" for a in rep.drift_alerts
+        ), f"Expected HIGH NEGATION_SHIFT for {orig!r} -> {cand!r}"
+        assert rep.hard_passed is False
+        assert rep.fidelity_passed is False
+
+
+def test_p22_inert_prev_tokens_separated_from_sign_shift_with_dedicated_audit_error() -> None:
+    orig = r"We establish the spectral bound $E > 0$ following Ref.~\cite{wen1990}."
+    cand_leaked = (
+        r"We establish the spectral bound $E > 0$ following Ref.~\cite{wen1990}. "
+        "Earlier we analyzed <EXPR> in <CITE>."
+    )
+    rep = audit_draft(orig, cand_leaked, strict_alerts=True)
+
+    # Must NOT misclassify `<EXPR>` / `<CITE>` angle brackets as `SIGN_OR_BOUND_SHIFT`
+    assert not any(a.code == "SIGN_OR_BOUND_SHIFT" for a in rep.drift_alerts)
+
+    # Must report dedicated `INERT_PREV_TOKEN_LEAK` alert and hard error while preserving exact HIGH_RISK_ALERT_CODES
+    leak_alerts = [a for a in rep.drift_alerts if a.code == "INERT_PREV_TOKEN_LEAK"]
+    assert len(leak_alerts) == 1
+    assert leak_alerts[0].severity == "medium"
+    assert leak_alerts[0].candidate_matches == ["<EXPR>", "<CITE>"]
+    assert "inert_prev_token_leak:<EXPR>,<CITE>" in rep.hard_errors
+    assert rep.hard_passed is False
+    assert rep.fidelity_passed is False
+    assert "INERT_PREV_TOKEN_LEAK" not in HIGH_RISK_ALERT_CODES
+
+    # Real bound flip (`$E > 0$` -> `$E < 0$`) alongside leaked `<EXPR>` MUST still trigger BOTH!
+    cand_both = (
+        r"We establish the spectral bound $E < 0$ following Ref.~\cite{wen1990}. "
+        "Earlier we analyzed <EXPR>."
+    )
+    rep_both = audit_draft(orig, cand_both)
+    codes_both = {a.code for a in rep_both.drift_alerts}
+    assert "SIGN_OR_BOUND_SHIFT" in codes_both
+    assert "INERT_PREV_TOKEN_LEAK" in codes_both
+    assert rep_both.hard_passed is False
+
+
+
 
 
 

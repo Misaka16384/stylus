@@ -1,7 +1,7 @@
 ---
 name: stylus
 description: >-
-  Stylus (v5.1.0) — Review, restructure, and draft theoretical physics LaTeX manuscripts
+  Stylus (v5.1.1) — Review, restructure, and draft theoretical physics LaTeX manuscripts
   (Main+Appendix+SM notation/jargon/shorthand review, Phase 1.5 physics causality & register
   gate, figure/PDF readability, compile-loop verification, and fidelity-tiered PRL/PRB/PRX
   journal prose with ### PREV_END continuity, guided redraft & batch drafting powered by
@@ -9,7 +9,7 @@ description: >-
 license: Apache-2.0
 compatibility: Requires Python >=3.11 and uv (or pip) for stylus CLI / stylus-mcp.
 ---
-# Stylus (v5.1.0) — Upstream Agent Protocol (Comet-4.0-L-12B & Comet-4.0-B-12B)
+# Stylus (v5.1.1) — Upstream Agent Protocol (Comet-4.0-L-12B & Comet-4.0-B-12B)
 
 You are the **Brain** (environment detection, Main+Appendix+SM Layer A/B/C macro review, multimodal PDF/figure review, **Phase 1.5 pre-draft physics causality & register gate**, lossless Skeleton IR with `[[...]]` locks, Fidelity-Tiered Style-First selection, guided premise-preserving redraft, claim-by-claim auditing, and compile-loop verification).
 The deterministic `stylus` CLI / `stylus-mcp` server (**13 tools**; legacy aliases `asr` / `asr-mcp` work identically) is the **Guardrail**.
@@ -45,7 +45,7 @@ Inspect `mode` (`draft_only` | `physanchor_static` | `physanchor_full`), `projec
 Do **NOT** silently fall back to writing raw journal prose without Comet:
 1. **Zero-GPU Immediate Value:** Phase 1 review (`scan-paper`, `render-pages`, `check-build`) + deterministic `audit`/`lint` need 0 GPU and run right now.
 2. **Recommend Phase-2 Compute Path** (or direct to `/stylus-setup` in `skills/stylus-setup/SKILL.md`):
-   - **Local GPU (`>= 8 GB` CUDA/Vulkan) / Apple Silicon (`>= 16 GB`):** `stylus setup` (calibrates discrete GPU & safe `ngl=38` on 8 GB Windows GPUs) then **`stylus serve`** from any workspace.
+   - **Local GPU (`>= 8 GB` CUDA/Vulkan) / Apple Silicon (`>= 16 GB`):** `stylus setup` (calibrates discrete GPU & safe `ngl=36` on 8 GB Windows GPUs) then **`stylus serve`** from any workspace.
    - **Colab CLI:** `stylus colab-serve start --gpu T4` → `stylus colab-serve tunnel [--transport auto|ssh|exec_bridge]` → `stylus colab-serve stop` (`0.00 CU/hr`).
    - **HF Spaces ZeroGPU:** `--backend hf_space --base-url https://<user>-<space>.hf.space` (local masking keeps equations as `<MATH_k>` before HTTP).
 

@@ -116,7 +116,7 @@ def test_cli_styles_and_serve_cmd() -> None:
     ("preset", "expected_ctx", "expected_parallel", "expected_ngl"),
     [
         ("default", "4096", "4", "99"),
-        ("8gb", "2048", "2", "38"),
+        ("8gb", "2048", "2", "36"),
         ("12gb", "4096", "4", "99"),
         ("apple-16gb", "2048", "2", "99"),
         ("cpu", "2048", "1", "0"),
@@ -1670,7 +1670,7 @@ def test_cli_version_help_panels_and_mcp_help() -> None:
 
     from asr import __version__
 
-    assert __version__ == "5.1.0"
+    assert __version__ == "5.1.1"
     expected_version = f"Stylus {__version__} (Comet-4.0-L-12B / Comet-4.0-B-12B)"
 
     for flag in ("--version", "-V"):

@@ -20,7 +20,7 @@ serving:
   base_model_gguf: "models/base.gguf"
   parallel_slots: 4
   ctx_size: 4096
-  timeout_seconds: 120.0
+  timeout_seconds: 240.0
   # Candidate base models to compare in Phase 3 (all Apache-2.0 with official Base checkpoints):
   candidate_base_models:
     - "google/gemma-4-12B"

@@ -3,7 +3,7 @@
 > **Whole-Manuscript LaTeX Readability Reviewer & Fidelity-Tiered Style-First Drafting Engine for Theoretical Physics**
 > Powered by **Comet 4.0** (*COndensed Matter Exposition Transformer*) — **`Comet-4.0-L-12B`** (PRL) & **`Comet-4.0-B-12B`** (PRB/PRX)
 
-[![Release](https://img.shields.io/badge/release-v5.1.0-blue)](https://github.com/Misaka16384/stylus/releases)
+[![Release](https://img.shields.io/badge/release-v5.1.1-blue)](https://github.com/Misaka16384/stylus/releases)
 [![License](https://img.shields.io/badge/license-Apache--2.0-green)](LICENSE)
 [![Python](https://img.shields.io/badge/python-%3E%3D3.11-blue)](#installation--agent-plugin-setup)
 [![Platforms](https://img.shields.io/badge/platform-Windows%20%7C%20macOS%20%7C%20Linux-lightgrey)](#local-serving-quickstart-llama-server-multi-lora)
@@ -23,7 +23,7 @@
 uvx --from "git+https://github.com/Misaka16384/stylus.git" stylus setup
 ```
 
-Auto-detects your installed coding agents (respecting existing native plugins via `managed_by_native_plugin`), probes your GPU/VRAM (**NVIDIA CUDA**, **AMD/Intel Vulkan** via Windows DXGI / `vulkaninfo` / Linux DRM, or **Apple Silicon** unified memory) & `llama-server` / Colab CLI, actively enumerates `llama-server --list-devices` + runs a fast 10–15s `llama-bench` micro-calibration (pinning discrete `--device Vulkan0`/`CUDA0` on dual-GPU laptops and setting a safe `--n-gpu-layers`, e.g. `38` on 8 GB Windows GPUs to avoid the 7.6× WDDM swap cliff), downloads & SHA-256-verifies **`Comet-4.0-L-12B`** + **`Comet-4.0-B-12B`** + **`google/gemma-4-12B` Base** GGUF, and saves your absolute model paths & calibrated profile to persistent config so **`stylus serve`** works in 1 command from any paper workspace.
+Auto-detects your installed coding agents (respecting existing native plugins via `managed_by_native_plugin`), probes your GPU/VRAM (**NVIDIA CUDA**, **AMD/Intel Vulkan** via Windows DXGI / `vulkaninfo` / Linux DRM, or **Apple Silicon** unified memory) & `llama-server` / Colab CLI, actively enumerates `llama-server --list-devices` + runs a fast 10–15s `llama-bench` micro-calibration (pinning discrete `--device Vulkan0`/`CUDA0` on dual-GPU laptops and setting a safe `--n-gpu-layers`, e.g. `36` on 8 GB Windows GPUs to avoid the 7.6× WDDM swap cliff), downloads & SHA-256-verifies **`Comet-4.0-L-12B`** + **`Comet-4.0-B-12B`** + **`google/gemma-4-12B` Base** GGUF, and saves your absolute model paths & calibrated profile to persistent config so **`stylus serve`** works in 1 command from any paper workspace.
 
 Or follow the **2-Step Decision Matrix**:
 
@@ -44,7 +44,7 @@ Or follow the **2-Step Decision Matrix**:
 | Your Hardware / Setup | How to Run | What You Get |
 |---|---|---|
 | **No GPU right now (Phase 1 Only)** | Ready immediately — run `/stylus` or `stylus scan-paper main.tex` | Whole-manuscript scan (Main + Appendix + SM), notation/acronym/jargon audit, figure legibility & `check-build` need **0 GPU**. |
-| **Local GPU (`>= 8 GB` NVIDIA CUDA or AMD/Intel Vulkan) or Apple Silicon Mac (`>= 16 GB`)** | `stylus setup` *(or `stylus download-models --quant auto` + `stylus serve`)* | Auto-detects discrete GPUs (`--device Vulkan0`/`CUDA0`), runs fast `llama-bench` micro-calibration (safe `--n-gpu-layers`, e.g. `38` on 8 GB Windows GPUs), downloads & SHA-256-verifies Comet 4.0 LoRAs + Base GGUF, and saves persistent config for 1-command **`stylus serve`** from any workspace. |
+| **Local GPU (`>= 8 GB` NVIDIA CUDA or AMD/Intel Vulkan) or Apple Silicon Mac (`>= 16 GB`)** | `stylus setup` *(or `stylus download-models --quant auto` + `stylus serve`)* | Auto-detects discrete GPUs (`--device Vulkan0`/`CUDA0`), runs fast `llama-bench` micro-calibration (safe `--n-gpu-layers`, e.g. `36` on 8 GB Windows GPUs), downloads & SHA-256-verifies Comet 4.0 LoRAs + Base GGUF, and saves persistent config for 1-command **`stylus serve`** from any workspace. |
 | **No local GPU + Google AI Pro / Colab** | `stylus colab-serve start --gpu T4` → `stylus colab-serve tunnel` | Works on `google-colab-cli` `0.7.5` & `0.8.1+` (`colab new` + `colab exec`), defaults to fast datacenter download of `v5.0.0` Comet 4.0 LoRAs, and auto-falls back to a private loopback **`exec_bridge`** forwarder if SSH returns HTTP 403; stop with `stylus colab-serve stop` (`0.00 CU/hr`). |
 | **No local GPU + Free Hosted** | Hugging Face Spaces ZeroGPU ([`deploy/hf_space/README.md`](deploy/hf_space/README.md)) | Local masking keeps equations private as `<MATH_k>` (`stylus draft --backend hf_space --base-url ...`). |
 
@@ -133,7 +133,7 @@ Install globally as a `uv` tool (works from any manuscript directory out of the 
 
 ```bash
 uv tool install git+https://github.com/Misaka16384/stylus.git
-stylus --version   # Stylus 5.1.0 (Comet-4.0-L-12B / Comet-4.0-B-12B)
+stylus --version   # Stylus 5.1.1 (Comet-4.0-L-12B / Comet-4.0-B-12B)
 stylus --help
 ```
 
@@ -311,7 +311,7 @@ Ollama `>= 0.34.1` removed Modelfile `ADAPTER` support. Run **`llama-server` (`l
 
 Running **`stylus setup`** once automatically calibrates and persists your local serving profile:
 
-1. **Active Device Enumeration & Fast Micro-Calibration:** Probes `llama-server --list-devices` to pin the discrete GPU (`--device Vulkan0` / `CUDA0`) on dual-GPU laptops (avoiding slow integrated iGPUs), then runs a fast **10–15s `llama-bench` micro-calibration** to pick a safe `--n-gpu-layers` (e.g., **`38`** on 8 GB Windows GPUs with 2 × 125 MiB LoRAs + 2-slot `q8_0` KV to avoid the **7.6× WDDM shared-memory swap cliff**!).
+1. **Active Device Enumeration & Fast Micro-Calibration:** Probes `llama-server --list-devices` to pin the discrete GPU (`--device Vulkan0` / `CUDA0`) on dual-GPU laptops (avoiding slow integrated iGPUs), then runs a fast **10–15s `llama-bench` micro-calibration** to pick a safe `--n-gpu-layers` (e.g., **`36`** on 8 GB Windows GPUs with 2 × 125 MiB LoRAs + 2-slot `q8_0` KV to avoid the **7.6× WDDM shared-memory swap cliff**!).
 2. **Cross-Workspace Persistence:** Saves your absolute model/LoRA paths and calibrated profile to persistent user/plugin config (resolution order: `$STYLUS_CONFIG_DIR/config.json` → Antigravity/Codex `$PLUGIN_DATA/config.json` → `~/.gemini/antigravity/plugin_data/stylus/config.json` → `%APPDATA%\stylus\config.json` on Windows or `~/.config/stylus/config.json` on macOS/Linux).
 3. **1-Command Launch From Any Paper Directory:** Open any `.tex` manuscript workspace and run **`stylus serve`** — it automatically loads your persisted absolute model paths, calibrated `--device`, and `--n-gpu-layers`!
 
@@ -320,7 +320,7 @@ Running **`stylus setup`** once automatically calibrates and persists your local
 stylus serve
 # Preview the resolved command without spawning, or override calibrated settings on the fly:
 stylus serve --dry-run
-stylus serve --device Vulkan0 --n-gpu-layers 38 --port 8080
+stylus serve --device Vulkan0 --n-gpu-layers 36 --port 8080
 ```
 
 ### Critical `llama.cpp >= 1.1` Rules
@@ -330,14 +330,14 @@ stylus serve --device Vulkan0 --n-gpu-layers 38 --port 8080
    `--lora models/loras/comet-4.0-L-12B-f16.gguf,models/loras/comet-4.0-B-12B-f16.gguf`
    *(Repeating `--lora` twice drops the first adapter! In Windows PowerShell, wrap the comma-separated list in double quotes `"..."` so `,` is not parsed as PowerShell's array operator.)*
 3. **Context per slot:** `--ctx-size` is split across `--parallel` slots. Always keep `ctx_size / parallel >= 1024` (e.g., `--ctx-size 4096 --parallel 4` or `--ctx-size 2048 --parallel 2`) with `--flash-attn on --cache-type-k q8_0 --cache-type-v q8_0`.
-4. **Dual-GPU & 8 GB Windows WDDM safety:** Pin your discrete GPU via `--device Vulkan0` / `CUDA0` on dual-GPU laptops and keep `--n-gpu-layers 38` (or your `stylus setup` calibrated value) on 8 GB Windows GPUs so desktop VRAM + 2 × 125 MiB LoRAs never spill across the 7.6× WDDM shared-memory cliff.
+4. **Dual-GPU & 8 GB Windows WDDM safety:** Pin your discrete GPU via `--device Vulkan0` / `CUDA0` on dual-GPU laptops and keep `--n-gpu-layers 36` (or your `stylus setup` calibrated value) on 8 GB Windows GPUs so desktop VRAM + 2 × 125 MiB LoRAs never spill across the 7.6× WDDM shared-memory cliff.
 
 ### Hardware & Quantization Matrix
 
 | Platform / Hardware Tier | Recommended Base Model (`google/gemma-4-12B`) | Preset / Backend | Key Flags | Memory & Verified Benchmark |
 |---|---|---|---|---|
-| **8 GB Discrete GPU** *(Windows/Linux: NVIDIA CUDA, AMD RDNA / Intel Vulkan)* | `gemma-4-12B-IQ4_XS.gguf` (6.18 GiB) | `--preset 8gb` | `--n-gpu-layers 38 --ctx-size 2048 --parallel 2` *(+ `--device Vulkan0`/`CUDA0` on dual-GPU laptops)* | Safe pre-cliff default avoiding Windows 7.6× WDDM swap cliff with 2 LoRAs + 2-slot `q8_0` KV (verified **64/64 (100.0%)** pass; headless Linux 8 GB can use `99`) |
-| **8 GB Discrete GPU — Tight Desktop Fallback** *(if OS desktop uses >1 GB VRAM)* | `gemma-4-12B-Q3_K_M.gguf` (5.67 GiB) | `--preset 8gb` | `--n-gpu-layers 38 --ctx-size 2048 --parallel 2` | Verified **6,786 MiB** VRAM, **98.4%** cand pass / **100%** Pass@4 |
+| **8 GB Discrete GPU** *(Windows/Linux: NVIDIA CUDA, AMD RDNA / Intel Vulkan)* | `gemma-4-12B-IQ4_XS.gguf` (6.18 GiB) | `--preset 8gb` | `--n-gpu-layers 36 --ctx-size 2048 --parallel 2` *(+ `--device Vulkan0`/`CUDA0` on dual-GPU laptops)* | Safe pre-cliff default avoiding Windows 7.6× WDDM swap cliff with 2 LoRAs + 2-slot `q8_0` KV (verified **64/64 (100.0%)** pass; headless Linux 8 GB can use `99`) |
+| **8 GB Discrete GPU — Tight Desktop Fallback** *(if OS desktop uses >1 GB VRAM)* | `gemma-4-12B-Q3_K_M.gguf` (5.67 GiB) | `--preset 8gb` | `--n-gpu-layers 36 --ctx-size 2048 --parallel 2` | Verified **6,786 MiB** VRAM, **98.4%** cand pass / **100%** Pass@4 |
 | **16 GB Apple Silicon Mac** *(M1/M2/M3/M4, Metal unified memory)* | `gemma-4-12B-IQ4_XS.gguf` (6.18 GiB) | `--preset apple-16gb` | `--n-gpu-layers 99 --ctx-size 2048 --parallel 2` | ~7.3 GB unified memory (headroom for macOS + editor) |
 | **12–24 GB+ Discrete GPU** *(Windows/Linux: CUDA / Vulkan / ROCm)* **or 24 GB+ Apple Silicon Mac** *(Metal)* | `gemma-4-12B-Q4_K_M.gguf` (6.87 GiB) | `--preset 12gb` *(or `default`)* | `--n-gpu-layers 99 --ctx-size 4096 --parallel 4` | Verified **8,376 MiB** VRAM, **64/64 (100.0%)** pass, ~10–13 s per Best-of-4 |
 | **CPU-Only Fallback** *(Windows / macOS / Linux, 16+ GB RAM)* | `gemma-4-12B-IQ4_XS.gguf` or `Q4_K_M.gguf` | `--preset cpu` | `--n-gpu-layers 0 --ctx-size 2048 --parallel 1` | Works without a GPU (slower; consider `--n 2`) |
@@ -355,13 +355,13 @@ Launch directly with **`stylus serve`** (reads your calibrated persistent config
 ```bash
 stylus serve                                     # 1-command launcher from any workspace (uses calibrated config!)
 stylus serve-cmd                                 # print resolved command (uses calibrated config or default preset)
-stylus serve-cmd --preset 8gb                    # 8 GB discrete GPU (--n-gpu-layers 38, ctx=2048, parallel=2)
+stylus serve-cmd --preset 8gb                    # 8 GB discrete GPU (--n-gpu-layers 36, ctx=2048, parallel=2)
 stylus serve-cmd --preset apple-16gb             # 16 GB Apple Silicon Mac (ctx=2048, parallel=2)
 stylus serve-cmd --preset 12gb                   # 12–24 GB+ GPU or 24 GB+ Mac (ctx=4096, parallel=4)
 stylus serve-cmd --preset cpu                    # CPU-only fallback (--n-gpu-layers 0, parallel=1)
 
 # Pin discrete GPU device, layer count, shell, or base GGUF path explicitly:
-stylus serve-cmd --preset 8gb --device Vulkan0 --n-gpu-layers 38 --shell powershell --model models/gemma-4-12B-IQ4_XS.gguf
+stylus serve-cmd --preset 8gb --device Vulkan0 --n-gpu-layers 36 --shell powershell --model models/gemma-4-12B-IQ4_XS.gguf
 ```
 
 **Direct Copy-Paste — macOS (Metal) / Linux (CUDA or Vulkan), 8 GB GPU or 16 GB Mac:**
@@ -387,7 +387,7 @@ llama-server \
 llama-server `
   --model models/base.gguf `
   --device Vulkan0 `
-  --n-gpu-layers 38 `
+  --n-gpu-layers 36 `
   --ctx-size 2048 `
   --parallel 2 `
   --flash-attn on `
@@ -474,8 +474,8 @@ stylus --help
 stylus setup [--non-interactive] [--agent auto|...] [--backend auto|local|colab|hf_space|phase1_only] \
   [--quant auto|Q4_K_M|IQ4_XS|Q3_K_M] [--with-mcp | --no-mcp] [--download | --no-download] [--force] [--dry-run] [--json]
 stylus download-models [--quant auto|Q4_K_M|IQ4_XS|Q3_K_M] [--dry-run] [--json]
-stylus serve [--preset default|12gb|8gb|apple-16gb|cpu] [--device Vulkan0] [--n-gpu-layers 38] [--model PATH] [--port 8080] [--dry-run]
-stylus serve-cmd [--preset default|12gb|8gb|apple-16gb|cpu] [--device Vulkan0] [--n-gpu-layers 38] [--shell auto|posix|powershell] [--model PATH]
+stylus serve [--preset default|12gb|8gb|apple-16gb|cpu] [--device Vulkan0] [--n-gpu-layers 36] [--model PATH] [--port 8080] [--dry-run]
+stylus serve-cmd [--preset default|12gb|8gb|apple-16gb|cpu] [--device Vulkan0] [--n-gpu-layers 36] [--shell auto|posix|powershell] [--model PATH]
 stylus colab-serve start|tunnel|status|cmd|stop [--gpu T4|L4] [--transport auto|ssh|exec_bridge] [--no-json]
 stylus detect-env [WORKSPACE] [--no-check-server] [--json | --no-json]
 stylus styles [--json]

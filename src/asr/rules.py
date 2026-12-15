@@ -416,6 +416,9 @@ STANDARD_HYPHEN_TERMS: frozenset[str] = frozenset(
         "weak-coupling",
         "strong-coupling",
         "double-exponential",
+        "infinite-chain",
+        "finite-depth",
+        "anomaly-free",
     }
 )
 
@@ -569,6 +572,7 @@ STANDARD_PHYSICS_PHRASES: frozenset[str] = frozenset(
         "correlation function",
         "entanglement entropy",
         "energy gap",
+        "lowest energy",
         "excitation gap",
         "spectral gap",
         "spin gap",
@@ -725,6 +729,92 @@ STANDARD_PHYSICS_PHRASES: frozenset[str] = frozenset(
         "steady state",
         "thermal state",
         "else-nayak index",
+        "ising chain",
+        "ising chains",
+        "qubit chain",
+        "qubit chains",
+        "qudit chain",
+        "qudit chains",
+        "pauli stabilizer",
+        "pauli stabilizers",
+        "pauli string",
+        "pauli strings",
+        "pauli product",
+        "pauli products",
+        "arf invariant",
+        "arf invariants",
+        "unit translation",
+        "lattice translation",
+        "cellular automaton",
+        "cellular automata",
+        "clifford circuit",
+        "clifford circuits",
+        "clifford gate",
+        "clifford gates",
+        "spin flip",
+        "spin flips",
+        "finite ring",
+        "finite rings",
+        "unique gapped",
+        "unique ground",
+        "gapped ground",
+        "gapped symmetric",
+        "symmetric ground",
+        "spatially modulated",
+        "stabilizer states",
+        "stabilizer codes",
+        "symmetry group",
+        "symmetry groups",
+        "symmetry operator",
+        "symmetry operators",
+        "symmetry sector",
+        "symmetry sectors",
+        "symmetric operator",
+        "symmetric operators",
+        "translation invariant",
+        "inversion symmetry",
+        "charge conservation",
+        "dipole conservation",
+        "subsystem symmetry",
+        "subsystem symmetries",
+        "multipole symmetry",
+        "multipole symmetries",
+        "dual lattice",
+        "dual chain",
+        "bond operator",
+        "bond operators",
+        "bond subalgebra",
+        "fermion parity",
+        "bosonic system",
+        "bosonic systems",
+        "fermionic system",
+        "fermionic systems",
+        "spin model",
+        "spin models",
+        "ising symmetry",
+        "dual symmetry",
+        "bulk gap",
+        "flux insertion",
+        "twist operator",
+        "twist operators",
+        "boundary anomaly",
+        "self-dual hamiltonian",
+        "self-dual hamiltonians",
+        "laurent polynomial",
+        "laurent polynomials",
+        "quotient ring",
+        "quotient rings",
+        "gauss sum",
+        "gauss sums",
+        "quadratic refinement",
+        "quadratic refinements",
+        "symplectic pairing",
+        "irreducible factor",
+        "irreducible factors",
+        "repeated factor",
+        "repeated factors",
+        "type-i",
+        "self-reciprocal",
     }
 )
 
@@ -733,6 +823,10 @@ _HEADING_STRIP_RE = re.compile(
 )
 _EMPH_OR_QUOTE_RE = re.compile(
     r"\\emph\{([^{}]{2,80})\}|``([^'']{2,80})''"
+)
+_EMPH_STRUCTURAL_PREFIX_RE = re.compile(
+    r"^(?:step|stage|case|part|claim|fact|proof|note|remark|example|property|condition|item|check)\b",
+    re.IGNORECASE,
 )
 _COINED_STOPWORDS: frozenset[str] = frozenset(
     {
@@ -771,6 +865,51 @@ _COINED_STOPWORDS: frozenset[str] = frozenset(
         "more", "work", "paper", "result", "results", "model", "models", "system",
         "systems", "data", "set", "sets", "form", "forms", "type", "types", "kind",
         "level", "number", "numbers", "value", "values",
+        "rather", "than", "via", "out", "off", "back", "away",
+        "rules", "rule", "omits", "omit", "omitted",
+        "reduce", "reduces", "reduced", "reducing",
+        "satisfy", "satisfies", "satisfied",
+        "acquire", "acquires", "acquired",
+        "contribute", "contributes", "contributing",
+        "including", "include", "includes", "included",
+        "cancel", "cancels", "canceled", "cancelled",
+        "mod", "singling", "single",
+        "drop", "drops", "dropped", "dropping",
+        "pairs", "pair", "clusters", "cluster", "sites", "site", "terms", "term",
+        "maps", "map", "mapped", "mapping",
+        "acts", "act", "acting",
+        "fixes", "fix", "fixed",
+        "breaks", "break", "broken",
+        "shifts", "shift",
+        "splits", "split",
+        "commute", "commutes", "commuting",
+        "vanish", "vanishes", "vanishing",
+        "allow", "allows", "allowed",
+        "forbid", "forbids", "forbidden",
+        "ensure", "ensures", "enforce", "enforces",
+        "imply", "implies", "implied",
+        "correspond", "corresponds",
+        "restrict", "restricts", "restricted",
+        "extend", "extends", "extended",
+        "replace", "replaces", "replaced",
+        "generalize", "generalizes", "generalized",
+        "produce", "produces", "produced",
+        "generate", "generates", "generated",
+        "induce", "induces", "induced",
+        "exhibit", "exhibits", "exhibited",
+        "admit", "admits", "admitted",
+        "respect", "respects", "respected",
+        "violate", "violates", "violated",
+        "realize", "realizes", "realized",
+        "denote", "denotes", "denoted",
+        "represent", "represents", "represented",
+        "construct", "constructs", "constructed",
+        "select", "selects", "selected",
+        "choose", "chooses", "chosen",
+        "compute", "computes", "computed",
+        "evaluate", "evaluates", "evaluated",
+        "measure", "measures", "measured",
+        "test", "tests", "tested",
     }
 )
 _GENERIC_EMPH_PHRASES: frozenset[str] = frozenset(
@@ -891,7 +1030,7 @@ def detect_coined_physics_terms(
             continue
         surface = " ".join(tokens)
         norm = _normalize_physics_phrase(surface)
-        if norm in _GENERIC_EMPH_PHRASES:
+        if norm in _GENERIC_EMPH_PHRASES or _EMPH_STRUCTURAL_PREFIX_RE.match(norm):
             continue
         if all(t.lower() in _COINED_STOPWORDS for t in tokens):
             continue
@@ -1025,6 +1164,19 @@ _STD_MATH_IGNORE: frozenset[str] = frozenset(
         "\\tag", "\\phantom", "\\underbrace", "\\overbrace", "\\overset", "\\underset",
         "\\stackrel", "\\binom", "\\choose", "\\pi", "\\ell", "\\mathrm{i}", "\\mathrm{d}",
         "\\mathrm{e}", "\\mathrm{id}",
+        "\\colon", "\\coloneqq", "\\eqqcolon", "\\triangleq",
+        "\\langle", "\\rangle", "\\lvert", "\\rvert", "\\lVert", "\\rVert",
+        "\\lfloor", "\\rfloor", "\\lceil", "\\rceil", "\\bra", "\\ket", "\\braket",
+        "\\lesssim", "\\gtrsim", "\\lessapprox", "\\gtrapprox", "\\nless", "\\ngtr",
+        "\\asymp", "\\doteq", "\\nmid", "\\setminus", "\\cup", "\\cap", "\\sqcup",
+        "\\wedge", "\\vee", "\\neg", "\\lnot", "\\hookrightarrow", "\\twoheadrightarrow",
+        "\\xrightarrow", "\\xleftarrow", "\\impliedby", "\\longmapsto", "\\longrightarrow",
+        "\\longleftarrow", "\\longleftrightarrow", "\\Longrightarrow", "\\Longleftarrow",
+        "\\Longleftrightarrow", "\\bigm", "\\Bigm", "\\biggm", "\\Biggm", "\\middle",
+        "\\vdots", "\\ddots", "\\prime", "\\limits", "\\nolimits", "\\displaystyle",
+        "\\textstyle", "\\scriptstyle", "\\scriptscriptstyle", "\\enspace", "\\thinspace",
+        "\\hspace", "\\vspace", "\\textnormal", "\\textup", "\\textsf", "\\texttt",
+        "\\boldsymbol", "\\bm", "\\mathbbm",
     }
 )
 
@@ -1064,7 +1216,7 @@ def _symbol_base_stem(tok: str) -> str:
     for _ in range(2):
         s = _ACCENT_WRAP_RE.sub(r"\1", s)
     # Strip trailing subscripts / superscripts / primes / call args
-    s = re.sub(r"(?:_\{[^{}]*\}|_[A-Za-z0-9*]+|\^\{[^{}]*\}|\^[A-Za-z0-9*]+|'+)$", "", s)
+    s = re.sub(r"(?:_\{[^{}]*\}|_[A-Za-z0-9*]+|\^\{[^{}]*\}|\^[A-Za-z0-9*]+|'+)+$", "", s)
     # Handle decorated font commands like \mathcal{Q}_0 -> \mathcal{Q}
     fm = re.match(r"^(\\(?:mathbb|mathcal|mathfrak)\{[^{}]+\})", s)
     if fm:

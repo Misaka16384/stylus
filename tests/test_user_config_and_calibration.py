@@ -194,18 +194,22 @@ def test_load_config_applies_user_config_only_on_default_and_cross_workspace_det
     empty_paper_ws.mkdir()
     monkeypatch.chdir(empty_paper_ws)
 
-    # 1) Default load_config() applies persisted absolute paths + port
+    # 1) Default load_config() applies persisted absolute paths + port + parallel_slots + ctx_size
     cfg_default = load_config()
     assert cfg_default.serving.base_model_gguf == str(base_gguf)
     assert cfg_default.styles["prl"].lora_path == str(prl_lora)
     assert cfg_default.styles["prb_prx"].lora_path == str(prb_lora)
     assert cfg_default.serving.base_url == "http://127.0.0.1:8085"
+    assert cfg_default.serving.parallel_slots == 2
+    assert cfg_default.serving.ctx_size == 2048
 
     # 2) Explicit config_path OR apply_user_config=False MUST NOT be mutated
     repo_styles = Path(__file__).resolve().parents[1] / "configs" / "styles.yaml"
     cfg_explicit = load_config(repo_styles)
     assert cfg_explicit.serving.base_model_gguf == "models/base.gguf"
     assert cfg_explicit.serving.base_url == "http://127.0.0.1:8080"
+    assert cfg_explicit.serving.parallel_slots == 4
+    assert cfg_explicit.serving.timeout_seconds == 240.0
 
     cfg_optout = load_config(apply_user_config=False)
     assert cfg_optout.serving.base_model_gguf == "models/base.gguf"
@@ -319,17 +323,17 @@ Available devices:
 
 
 def test_estimate_safe_ngl_and_rx7600m_xt_empirical_wddm_cliff_curve(tmp_path: Path) -> None:
-    # 1) SERVE_PRESETS["8gb"] defaults to empirical ngl=38
-    assert SERVE_PRESETS["8gb"]["n_gpu_layers"] == 38
+    # 1) SERVE_PRESETS["8gb"] defaults to WDDM-safe ngl=36 (dual-LoRA + 2-slot q8_0 KV headroom)
+    assert SERVE_PRESETS["8gb"]["n_gpu_layers"] == 36
     assert SERVE_PRESETS["12gb"]["n_gpu_layers"] == 99
     assert SERVE_PRESETS["default"]["n_gpu_layers"] == 99
     assert SERVE_PRESETS["apple-16gb"]["n_gpu_layers"] == 99
     assert SERVE_PRESETS["cpu"]["n_gpu_layers"] == 0
 
-    # 2) estimate_safe_ngl on RX 7600M XT Windows (7355 MiB free) -> ~38!
+    # 2) estimate_safe_ngl on RX 7600M XT Windows (7355 MiB free) deducts extra 700 MiB reserve -> 33 (<= 36)
     est_win_8gb = estimate_safe_ngl(None, 7355, is_windows=True)
-    assert 36 <= est_win_8gb <= 40
-    assert est_win_8gb == 38
+    assert 30 <= est_win_8gb <= 36
+    assert est_win_8gb == 33
 
     # 3) Comfortable 12 GB+ free VRAM returns 99
     assert estimate_safe_ngl(None, 10_000, is_windows=True) == 99
@@ -382,7 +386,7 @@ def test_calibrate_local_serving_bench_and_heuristic_fallback(
         "  Vulkan1: Intel(R) Arc(TM) Graphics (18015 MiB, 18015 MiB free) [uma: 1, rebar: 0]\n"
     )
     bench_curve = {
-        36: (98.0, 11.8),
+        33: (92.0, 11.2),
         38: (118.0, 13.6),
         42: (41.0, 4.9),  # cliff!
     }
@@ -412,9 +416,9 @@ def test_calibrate_local_serving_bench_and_heuristic_fallback(
     assert res.method == "llama_bench"
     assert res.recommended_device_id == "Vulkan0"
     assert res.recommended_preset == "8gb"
-    assert res.estimated_ngl == 38
+    assert res.estimated_ngl == 33
     assert res.cliff_detected_at == 42
-    assert res.calibrated_ngl == 35  # 38 (pre-cliff peak in 3-pt sweep) - 3 headroom
+    assert res.calibrated_ngl == 32  # 38 pre-cliff -> 35 bench -> min(35 - 3, 36) = 32 on Windows 8 GB
     assert res.ctx_size == 2048 and res.parallel == 2
 
     # Fallback to vram_heuristic when llama-bench times out
@@ -432,7 +436,7 @@ def test_calibrate_local_serving_bench_and_heuristic_fallback(
     )
     assert res_fb.method == "vram_heuristic"
     assert res_fb.recommended_device_id == "Vulkan0"
-    assert res_fb.calibrated_ngl == 38
+    assert res_fb.calibrated_ngl == 33
 
 
 # ---------------------------------------------------------------------------
@@ -677,7 +681,7 @@ def test_setup_wizard_persists_colab_preflight_and_local_calibration(
     assert saved_colab.colab["authenticated"] is True
     assert "48.2 CU" in saved_colab.colab["usage"]
 
-    # 2) Local setup with dual-GPU llama-server calibrates and persists Vulkan0 + ngl=38
+    # 2) Local setup with dual-GPU llama-server calibrates and persists Vulkan0 + WDDM-safe ngl=33
     fake_bin = tmp_path / "llama-server"
     fake_bin.write_text("#!/bin/sh\n", encoding="utf-8")
     monkeypatch.setattr(
@@ -717,7 +721,7 @@ def test_setup_wizard_persists_colab_preflight_and_local_calibration(
     )
     assert rep_local.calibration is not None
     assert rep_local.calibration["recommended_device_id"] == "Vulkan0"
-    assert rep_local.calibration["calibrated_ngl"] == 38
+    assert rep_local.calibration["calibrated_ngl"] == 33
     assert any("stylus serve" in step for step in rep_local.next_steps)
 
     saved_local = load_user_config()
@@ -725,5 +729,5 @@ def test_setup_wizard_persists_colab_preflight_and_local_calibration(
     assert saved_local.preferred_backend == "local"
     assert saved_local.serving_profile is not None
     assert saved_local.serving_profile.device == "Vulkan0"
-    assert saved_local.serving_profile.n_gpu_layers == 38
+    assert saved_local.serving_profile.n_gpu_layers == 33
     assert saved_local.llama_server_path == str(fake_bin)

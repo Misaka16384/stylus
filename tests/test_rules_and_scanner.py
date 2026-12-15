@@ -1171,4 +1171,206 @@ After a long derivation gap we simultaneously bring back $\alpha$, $\beta$, $\ga
         assert "remediation" not in sa
 
 
+# ---------------------------------------------------------------------------
+# 8. Stylus v5.1.1: P1-1 Coined Denoising & Top-15, P1-3 Stem Families,
+#    P1-5 SM List Wall Splitting, and P2-4 PRL Setup/Definition Stratification
+# ---------------------------------------------------------------------------
+
+
+def test_p1_coined_physics_term_denoising_and_top15_cap(tmp_path: Path) -> None:
+    from asr.rules import detect_coined_physics_terms
+
+    # 1. Ordinary English verb/preposition bigrams, textbook physics terms, and proof-step labels -> 0 hits
+    clean_text = (
+        "Rather than dropping terms, this step rules out obstructions; boundary pairs contribute, "
+        "clusters satisfy constraints, and phases cancel mod two. "
+        "Again, rather than omitting site couplings, another check rules out anomalies; extra pairs contribute, "
+        "other clusters satisfy bounds, and signs cancel mod four. "
+        "We drop out variables and reduce via unitaries, singling out an Ising chain, a qubit chain, "
+        "a Pauli stabilizer, an Arf invariant, unit translation, a cellular automaton, a Clifford circuit, "
+        "a spin flip, finite rings, a unique gapped, a gapped ground, a spatially modulated, "
+        "a symmetry group, local unitary, and finite depth. "
+        "Later we drop out modes and reduce via projections, singling out each Ising chain, each qubit chain, "
+        "each Pauli stabilizer, each Arf invariant, each unit translation, each cellular automaton, each Clifford circuit, "
+        "each spin flip, all finite rings, any unique gapped, any gapped ground, any spatially modulated, "
+        "any symmetry group, any local unitary, and any finite depth. "
+        r"In the proof, \emph{Step 1: boundary check} and \emph{Case 2: even length} complete the argument."
+    )
+    assert detect_coined_physics_terms(clean_text, is_raw_latex=True) == []
+
+    # 2. Scanner prioritizes `emphasized` > `repeated_compound` > `repeated_bigram` and caps output at Top-15
+    #    while preserving full candidate total in `structure_summary`.
+    emph_lines = [
+        rf"We note \emph{{novel ribbon {chr(97 + i)}}} here." for i in range(6)
+    ]
+    # Include a defined repeated compound so it isn't deduplicated into `unpackable_compound`
+    cmp_line = (
+        r"The \emph{chiral-braid} phase is also called chiral-braid order and chiral-braid sector."
+    )
+    bigram_lines = [
+        f"Case {i} studies alpha{chr(97 + i)} gauge; again alpha{chr(97 + i)} gauge holds."
+        for i in range(18)
+    ]
+    tex = tmp_path / "main.tex"
+    tex.write_text(
+        "\\documentclass[aps,prl,twocolumn]{revtex4-2}\n\\begin{document}\n\\section{Intro}\n"
+        + "\n".join(emph_lines)
+        + "\n"
+        + cmp_line
+        + "\n\n"
+        + "\n".join(bigram_lines)
+        + "\n\\end{document}\n",
+        encoding="utf-8",
+    )
+    rep, _ = scan_paper(tex)
+    coined = [j for j in rep.jargon_findings if j.category == "coined_physics_term"]
+    assert len(coined) == 15
+    assert rep.structure_summary["total_coined_physics_terms"] >= 25
+    assert rep.structure_summary["emitted_coined_physics_terms"] == 15
+    # All 7 emphasized items appear at the front ahead of repeated bigrams
+    top7 = {c.term.lower() for c in coined[:7]}
+    assert "chiral-braid" in top7
+    for i in range(6):
+        assert f"novel ribbon {chr(97 + i)}" in top7
+
+
+def test_p1_once_used_complete_symbol_family_stem_normalization(tmp_path: Path) -> None:
+    main_tex = tmp_path / "main.tex"
+    main_tex.write_text(
+        r"""
+\documentclass[aps,prl,twocolumn]{revtex4-2}
+\newcommand{\fooMacro}{\mathcal{F}}
+\begin{document}
+\section{Model}
+We study local operators $O_j$, $O_{j'}$, $O_{j+1}$, $O_{-j}$, and $O_{j-s}$ acting on the chain.
+The coupling coefficients satisfy $\eta_r$, $\eta_s$, $\eta_{-d}$, $\eta_{j-j'}$, and $\eta_{s-r}$.
+A background field $h$ enters through $h$, $h_i$, and $h_{j-1}$ while Hamiltonians $H_0$, $H_1$, $H_2$, and $H_4$ commute.
+The translation map $\tau$ and its powers $\tau^{-1}$ and $\tau^{-s}$ preserve the bulk algebra.
+\begin{equation}
+O_j = \sum_r \eta_r h_j .
+\end{equation}
+Finally, a genuinely isolated custom macro $\fooMacro$, a starred state $\rho_*$, a decorated map $\tilde{\alpha}_R$,
+a non-frequent parameter $q_T$, and a matrix dimension $D_{\mathrm{MPO}}$ appear only once each.
+\end{document}
+""",
+        encoding="utf-8",
+    )
+    rep, _ = scan_paper(main_tex)
+    once_syms = {x.term for x in rep.once_used_symbols_or_terms if x.kind == "symbol"}
+
+    # All routine subscript/power instances of frequent base families must be exempted
+    for fam_inst in (
+        "O_j", "O_{j'}", "O_{j+1}", "O_{-j}", "O_{j-s}",
+        r"\eta_r", r"\eta_s", r"\eta_{-d}", r"\eta_{j-j'}", r"\eta_{s-r}",
+        "h_i", "h_{j-1}", "H_4", r"\tau^{-1}", r"\tau^{-s}",
+    ):
+        assert fam_inst not in once_syms, f"Expected frequent-family instance {fam_inst!r} to be exempted"
+
+    # Truly isolated custom macro, starred/tilde symbols, and non-frequent/semantic parameters must remain flagged
+    for true_once in (r"\fooMacro", r"\rho_*", r"\tilde{\alpha}_R", "q_T", "D_{MPO}"):
+        assert true_once in once_syms, f"Expected genuine once-used symbol {true_once!r} to be flagged"
+
+
+def test_p1_sm_paragraph_wall_splits_itemize_and_enumerate_lists(tmp_path: Path) -> None:
+    lead_25 = " ".join(["introductory"] * 25)
+    item_65 = " ".join(["statement"] * 65)
+    item_165 = " ".join(["overlong"] * 165)
+    tail_30 = " ".join(["closing"] * 30)
+    tail_165 = " ".join(["trailing"] * 165)
+    prose_165 = " ".join(["continuous"] * 165)
+
+    sm_tex = tmp_path / "supplement.tex"
+    sm_tex.write_text(
+        rf"""
+\documentclass[aps,prl,onecolumn]{{revtex4-2}}
+\renewcommand{{\thesection}}{{S\arabic{{section}}}}
+\begin{{document}}
+\section{{Structured Lists}}\label{{sm:lists}}
+{lead_25}:
+\begin{{itemize}}
+  \item {item_65}.
+  \item {item_65}.
+  \item {item_65}.
+  \item {item_65}.
+\end{{itemize}}
+
+{lead_25}:
+\begin{{enumerate}}
+  \item[(i)] {item_65}.
+  \item[(ii)] {item_65}.
+  \item[(iii)] {item_65}.
+\end{{enumerate}}
+{tail_30}.
+
+\section{{Long Single Item}}\label{{sm:long_item}}
+{lead_25}:
+\begin{{itemize}}
+  \item {item_65}.
+  \item {item_165}.
+\end{{itemize}}
+
+\section{{Long Trailing Prose}}\label{{sm:long_tail}}
+{lead_25}:
+\begin{{itemize}}
+  \item {item_65}.
+\end{{itemize}}
+{tail_165}.
+
+\section{{Plain Prose Wall}}\label{{sm:plain_wall}}
+{prose_165}.
+\end{{document}}
+""",
+        encoding="utf-8",
+    )
+    rep, _ = scan_paper(sm_tex, profile="auto")
+    walls = [a for a in rep.sm_readability_alerts if a["kind"] == "SM_PARAGRAPH_WALL"]
+    wall_secs = {a["section"] for a in walls}
+    assert "Structured Lists" not in wall_secs
+    assert "Long Single Item" in wall_secs
+    assert "Long Trailing Prose" in wall_secs
+    assert "Plain Prose Wall" in wall_secs
+    assert len(walls) == 3
+
+
+def test_p2_scanner_prl_setup_definition_paragraph_density_stratification(tmp_path: Path) -> None:
+    main_tex = tmp_path / "main.tex"
+    main_tex.write_text(
+        r"""
+\documentclass[aps,prl,twocolumn]{revtex4-2}
+\begin{document}
+\section{Model Setup}
+Consider a one-dimensional lattice of length $L$ with Hamiltonian $H$, coupling $J$,
+field $B$, and gap $\Delta$. Every local interaction remains finite range and obeys exact
+translation symmetry along the periodic chain so that all bulk observables converge smoothly
+in the thermodynamic limit across every parameter regime we analyze in this work.
+
+In the same setup we also add parenthetical clutter (defining a first auxiliary sector choice)
+and another parenthetical aside (imposing an extra cut condition on the open chain) alongside
+a third aside (tracking the subleading boundary shift) and a fourth aside (fixing gauge parity)
+across the full model construction.
+
+\section{Results}
+We evaluate five completely new diagnostics $\Theta$, $\Phi$, $\Psi$, $\Omega$, and $\Xi$
+along the phase boundary without prior setup cues or equations, comparing numerical trends
+across finite chains to summarize the main physical findings of our calculation in compact form.
+\end{document}
+""",
+        encoding="utf-8",
+    )
+    rep, _ = scan_paper(main_tex, profile="prl_main")
+    main_alerts = [a for a in rep.paragraph_load_alerts if a["region"] == "main"]
+    # Routine setup definition paragraph (5 new symbols, 0 parens, 0 coined terms, clean prose) passes!
+    # Parenthetical-heavy setup paragraph and Results paragraph with 5 uncalibrated new symbols still fire!
+    assert len(main_alerts) == 2
+    setup_alerts = [a for a in main_alerts if a["section"] == "Model Setup"]
+    result_alerts = [a for a in main_alerts if a["section"] == "Results"]
+    assert len(setup_alerts) == 1
+    assert setup_alerts[0]["is_definition_paragraph"] is True
+    assert setup_alerts[0]["prose_paren_pairs"] == 4
+    assert len(result_alerts) == 1
+    assert result_alerts[0]["is_definition_paragraph"] is False
+    assert result_alerts[0]["novel_symbols_count"] == 5
+
+
+
 

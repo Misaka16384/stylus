@@ -1720,7 +1720,7 @@ def draft_batch_cmd(
     ] = 42,
     concurrency: Annotated[
         Optional[int],
-        typer.Option("--concurrency", help="Maximum concurrent paragraph jobs (default: min(parallel_slots, 2))."),
+        typer.Option("--concurrency", help="Maximum concurrent paragraph jobs (default: max(1, parallel_slots // wave_size))."),
     ] = None,
     adaptive_waves: Annotated[
         bool,
@@ -2412,7 +2412,7 @@ def serve_launcher_cmd(
         typer.Option(
             "--n-gpu-layers",
             "--ngl",
-            help="Optional explicit --n-gpu-layers override (e.g. 38 for 8 GB Windows GPUs).",
+            help="Optional explicit --n-gpu-layers override (e.g. 36 for 8 GB Windows GPUs).",
         ),
     ] = None,
     model_path: Annotated[
@@ -2547,7 +2547,7 @@ def serve_cmd(
         typer.Option(
             "--n-gpu-layers",
             "--ngl",
-            help="Optional explicit --n-gpu-layers override (e.g. 38 for 8 GB Windows GPUs).",
+            help="Optional explicit --n-gpu-layers override (e.g. 36 for 8 GB Windows GPUs).",
         ),
     ] = None,
     shell: Annotated[

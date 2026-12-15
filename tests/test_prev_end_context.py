@@ -25,10 +25,12 @@ from asr.postprocess import (
 )
 from asr.prompting import (
     INERT_PREV_TOKEN_RE,
+    STOP_SEQUENCES,
     extract_prev_end,
     format_completion_prompt,
     format_training_example,
     mask_prev_end_inert,
+    strip_completion_markers,
 )
 from asr.validator import ValidationReport
 
@@ -258,6 +260,8 @@ async def test_prev_bleed_and_inert_token_leak_demote_candidates_to_tier2() -> N
     assert leak_c.fidelity_tier == 2
     assert leak_c.needs_redraft is True
     assert any(t.startswith("inert_prev_token_leak:") for t in leak_c.repair_needed)
+    assert not any(a["code"] == "SIGN_OR_BOUND_SHIFT" for a in leak_c.drift_alerts)
+    assert any(a["code"] == "INERT_PREV_TOKEN_LEAK" for a in leak_c.drift_alerts)
 
 
 @pytest.mark.asyncio
@@ -460,3 +464,40 @@ async def test_mcp_prev_paragraph_wiring(monkeypatch: pytest.MonkeyPatch) -> Non
     assert "<EXPR>" in out_batch["results"][0]["response"]["prev_end"]
     assert len(captured) == 3
     assert all("### PREV_END\n" in p for p in captured)
+
+
+def test_strip_completion_markers_truncates_prev_end_skeleton_and_style_restarts() -> None:
+    assert "\n### " in STOP_SEQUENCES
+
+    # Standard newline headers
+    assert (
+        strip_completion_markers("We establish <MATH_1>.\n### PREV_END\nEarlier <EXPR>.")
+        == "We establish <MATH_1>."
+    )
+    assert (
+        strip_completion_markers("We establish <MATH_1>.\r\n### PREV_END\r\nEarlier <EXPR>.")
+        == "We establish <MATH_1>."
+    )
+    assert (
+        strip_completion_markers("We establish <MATH_1>.\n### SKELETON\n- Bullet")
+        == "We establish <MATH_1>."
+    )
+    # Inline space or style-tag restarts
+    assert (
+        strip_completion_markers("We establish <MATH_1>. ### PREV_END Earlier <EXPR>.")
+        == "We establish <MATH_1>."
+    )
+    assert (
+        strip_completion_markers("We establish <MATH_1>. ### SKELETON - Bullet")
+        == "We establish <MATH_1>."
+    )
+    assert (
+        strip_completion_markers("We establish <MATH_1>. <|style:prl|>\n### PREV_END\nEarlier <EXPR>.")
+        == "We establish <MATH_1>."
+    )
+    # Leading header leaves empty output instead of leaking prompt framing
+    assert strip_completion_markers("### PREV_END\nEarlier <EXPR>.") == ""
+    # Normal physics prose stays intact
+    clean = "We establish <MATH_1> in Sec.~II following <CITE_1>."
+    assert strip_completion_markers(clean) == clean
+

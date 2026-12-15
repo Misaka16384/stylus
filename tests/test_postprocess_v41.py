@@ -920,6 +920,102 @@ def test_compute_style_score_penalizes_multi_short_prose_parens_and_exempts_refs
     assert score_clean == pytest.approx(0.0)
 
 
+def test_p23_check_and_restore_locked_terms_mid_sentence_case_protection_and_extref_guard() -> None:
+    # 1. Ordinary sentence-case locked term (`Unit translation`) keeps lowercase mid-sentence
+    #    while still capitalizing at sentence start, and preserves en-dash restoration (`Short--range`).
+    text = (
+        "However, unit translation reduces the unit cell in the bulk. "
+        "unit translation also shifts the momentum sector. "
+        "Meanwhile, the short-range entanglement remains stable, and see SM Sec.~\\extref{sm:unit_translation}."
+    )
+    restored, missing, applied = check_and_restore_locked_terms(
+        text,
+        ["Unit translation", "Short--range entanglement"],
+    )
+    assert missing == []
+    assert "However, unit translation reduces the unit cell in the bulk." in restored
+    assert "Unit translation also shifts the momentum sector." in restored
+    assert "Meanwhile, the short--range entanglement remains stable" in restored
+    # `\extref{sm:unit_translation}` must remain protected and untouched
+    assert r"\extref{sm:unit_translation}" in restored
+    assert applied == [
+        "unit translation->Unit translation",
+        "short-range entanglement->short--range entanglement",
+    ]
+
+    # 2. Proper nouns, physics eponyms, APS fixed-capitalization words, Title Case, and acronyms
+    #    MUST continue to restore exact uppercase mid-sentence!
+    proper_text = (
+        "However, the lieb-schultz-mattis constraint governs the hamiltonian of the ising chain "
+        "with pauli stabilizer, kitaev coupling, gaussian correlations, and phases c1s2, z2, u1, and toric code."
+    )
+    proper_locked = [
+        "Lieb--Schultz--Mattis",
+        "Hamiltonian",
+        "Ising chain",
+        "Pauli stabilizer",
+        "Kitaev coupling",
+        "Gaussian correlations",
+        "C1S2",
+        "Z2",
+        "U1",
+        "Toric Code",
+    ]
+    restored_p, missing_p, applied_p = check_and_restore_locked_terms(proper_text, proper_locked)
+    assert missing_p == []
+    assert restored_p == (
+        "However, the Lieb--Schultz--Mattis constraint governs the Hamiltonian of the Ising chain "
+        "with Pauli stabilizer, Kitaev coupling, Gaussian correlations, and phases C1S2, Z2, U1, and Toric Code."
+    )
+    assert len(applied_p) == len(proper_locked)
+
+    # 3. Parenthesized `\extref{...}` equation refs are excluded from R7 parenthetical clutter lint
+    extref_eqs = (
+        r"From Eq.~(\extref{sm:eq1}), Eq.~(\extref{sm:eq2}), Eq.~(\extref{sm:eq3}), "
+        r"and Eq.~(\extref{sm:eq4}), we establish the phase boundary cleanly."
+    )
+    rep_zero = ValidationReport(passed=True, prose_penalty=0.0, warnings=[], word_ratio=1.0)
+    score_ext, _, lp_ext = compute_style_score(mask_text(extref_eqs).masked, extref_eqs, rep_zero)
+    assert lp_ext == 0
+    assert score_ext == pytest.approx(0.0)
+
+
+def test_p23_compute_style_score_penalizes_orphan_ref_fragments_and_bare_comma_sm_refs() -> None:
+    rep_zero = ValidationReport(passed=True, prose_penalty=0.0, warnings=[], word_ratio=1.0)
+
+    # 1. Orphaned reference fragment sentences -> +0.80 penalty
+    orphan_plain = "The correlation decay agrees with earlier work [34]. SM Sec.~S7 [26]."
+    score_op, _, _ = compute_style_score(orphan_plain, orphan_plain, rep_zero)
+    assert score_op == pytest.approx(0.80)
+
+    orphan_tex = r"The correlation decay agrees with earlier work~\cite{a}. SM Sec.~\extref{sm:s7}~\cite{SM}."
+    score_ot, _, _ = compute_style_score(mask_text(orphan_tex).masked, orphan_tex, rep_zero)
+    assert score_ot == pytest.approx(0.80)
+
+    orphan_sec = r"The correlation decay agrees with earlier work~\cite{a}. Sec.~\ref{sec:deriv}."
+    score_os, _, _ = compute_style_score(mask_text(orphan_sec).masked, orphan_sec, rep_zero)
+    assert score_os == pytest.approx(0.80)
+
+    # 2. Trailing bare-comma SM reference without `see`/`in` -> +0.80 penalty
+    bare_comma_tex = r"The excitation gap stays finite for all even sizes, SM Sec.~\extref{sm:s7}~\cite{SM}."
+    score_bc, _, _ = compute_style_score(mask_text(bare_comma_tex).masked, bare_comma_tex, rep_zero)
+    assert score_bc == pytest.approx(0.80)
+
+    # 3. Clean negative controls MUST remain 0.000
+    clean_cases = [
+        r"The correlation decay agrees with earlier work~\cite{a} [see SM Sec.~\extref{sm:s7}~\cite{SM}].",
+        r"The excitation gap stays finite for all even sizes, see SM Sec.~\extref{sm:s7}~\cite{SM}.",
+        r"The excitation gap stays finite for all even sizes in SM Sec.~\extref{sm:s7}~\cite{SM}.",
+        r"The excitation gap stays finite, e.g., SM Sec.~\extref{sm:s7}~\cite{SM}.",
+        r"We define the lattice Hamiltonian. Sec.~\ref{sec:deriv} presents the complete derivation.",
+        r"As shown in Sec.~II, SM Sec.~S7 extends this bound to higher dimensions.",
+    ]
+    for clean_tex in clean_cases:
+        sc, _, _ = compute_style_score(mask_text(clean_tex).masked, clean_tex, rep_zero)
+        assert sc == pytest.approx(0.0), f"Unexpected penalty {sc} for {clean_tex!r}"
+
+
+
 
 
 

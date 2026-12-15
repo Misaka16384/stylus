@@ -695,6 +695,90 @@ def test_prose_en_dash_exemptions_and_masked_remediation_zero_remask(monkeypatch
     assert int(rep_crowd.remediation["culprit_load"]["symbols"]) == 9
 
 
+def test_concept_density_prl_setup_definition_stratification_and_std_math_ignore() -> None:
+    from asr.mentor_lint import compute_concept_density
+    from asr.rules import _symbol_base_stem, extract_prose_symbol_stems
+
+    # 1. Standard LaTeX delimiters/relations (`\colon`, `\langle`, `\rangle`, `\lvert`, `\rvert`, `\gtrsim`)
+    #    must not inflate symbol counts, and `_symbol_base_stem` strips chained sub+sup cleanly.
+    assert _symbol_base_stem("Z_{j+r}^{_r}") == "Z"
+    assert _symbol_base_stem(r"O_{j'}^{-1}") == "O"
+    stems = extract_prose_symbol_stems(
+        [r"$\tau\colon \lvert\Psi\rangle \mapsto \langle O_j \rangle \gtrsim 0$"]
+    )
+    for std_cmd in (r"\colon", r"\lvert", r"\rangle", r"\langle", r"\gtrsim"):
+        assert std_cmd not in stems
+    assert {r"\tau", r"\Psi", "O"} <= set(stems)
+
+    # 2. Routine PRL setup/definition paragraph with 5 new symbols, 0 parens, 0 coined terms, clean prose:
+    #    fires without role (`weight=1.0`, `load=5`), passes under `role="setup"` / `role="definition"` (`weight=0.5`, `load=2.5`).
+    setup_para = (
+        r"Consider a one-dimensional quantum spin chain of length $L$ with Hamiltonian $H$, "
+        r"nearest-neighbor exchange $J$, transverse field $B$, and excitation gap $\Delta$. "
+        r"All interactions remain finite range and respect discrete translation symmetry along the ring, "
+        r"allowing us to formulate the exact phase boundary directly in terms of these local parameters "
+        r"across every finite chain we analyze below."
+    )
+    d_default = compute_concept_density(setup_para, is_raw_latex=True, profile="prl_main")
+    assert d_default["is_definition_paragraph"] is False
+    assert d_default["novel_symbol_weight"] == 1.0
+    assert d_default["novel_symbols_count"] == 5  # L, H, J, B, \Delta
+    assert d_default["triggered"] is True
+    assert "novel_concept_load" in d_default["trigger_reasons"]
+
+    for setup_role in ("setup", "definition"):
+        d_setup = compute_concept_density(
+            setup_para, is_raw_latex=True, profile="prl_main", role=setup_role
+        )
+        assert d_setup["is_definition_paragraph"] is True
+        assert d_setup["novel_symbol_weight"] == 0.5
+        assert d_setup["concept_load"] == 2.5
+        assert d_setup["triggered"] is False
+
+        rep_setup = lint_physics_prose(
+            setup_para, is_raw_latex=True, profile="prl_main", role=setup_role
+        )
+        assert rep_setup.metrics["is_definition_paragraph"] is True
+        assert not any(it.rule_id == "CONCEPT_DENSITY_ALERT" for it in rep_setup.issues)
+
+    # 3. Full-weight invariants under `role="setup"`: prose parentheticals, Track 2 active crowding,
+    #    and Track 3 pure-English cognitive load still trigger at full weight.
+    paren_heavy_setup = (
+        "In our setup we fix the lattice geometry (defined on periodic chains of even length) "
+        "and boundary couplings (chosen to preserve spatial reflection) while comparing bulk sectors "
+        "(restricting to the even parity subspace) across finite sizes (up to thirty sites) in detail."
+    )
+    d_paren_setup = compute_concept_density(
+        paren_heavy_setup, is_raw_latex=True, profile="prl_main", role="setup"
+    )
+    assert d_paren_setup["prose_paren_pairs"] == 4
+    assert d_paren_setup["triggered"] is True
+    assert "novel_concept_load" in d_paren_setup["trigger_reasons"]
+
+    crowded_setup = (
+        r"In this setup we combine $H$, $L$, $J$, $\Delta$, $\xi$, $\Omega$, $T$, $S$, and $\chi$ simultaneously, "
+        r"finding that increasing $J$ suppresses $\Delta$ while $\xi$ diverges and $\Omega$ changes sign "
+        r"as $T$ approaches the transition, leaving $S$ and $\chi$ sensitive to $L$ across the finite-size window."
+    )
+    d_crowd_setup = compute_concept_density(
+        crowded_setup, is_raw_latex=True, profile="prl_main", role="setup"
+    )
+    assert d_crowd_setup["active_symbol_crowding_triggered"] is True
+    assert "active_symbol_crowding" in d_crowd_setup["trigger_reasons"]
+
+    clause_overload_setup = (
+        "Although local symmetries constrain bulk spectra, whereas nonlocal dualities permute boundary sectors, "
+        "the ground state remains gapped unless competing couplings soften the mode; moreover, whenever disorder "
+        "breaks translation invariance, this protection fails."
+    )
+    d_prose_setup = compute_concept_density(
+        clause_overload_setup, is_raw_latex=True, profile="prl_main", role="setup"
+    )
+    assert d_prose_setup["prose_load_triggered"] is True
+    assert "prose_cognitive_load" in d_prose_setup["trigger_reasons"]
+
+
+
 
 
 
