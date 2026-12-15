@@ -18,8 +18,9 @@ Local `llama-server` (or Colab CLI / HF Space) + **Comet 4.0** (`google/gemma-4-
 *Full flags, JSON fields, multi-adapter YAML, `.asr-rules.yaml`, and PhysAnchor recipes: [references/cli_mcp_reference.md](references/cli_mcp_reference.md).*
 
 > [!IMPORTANT]
-> **Golden Principle — Scientific Readability & Stylus × PhysAnchor Boundary:**
+> **Golden Principle — Scientific Readability, Diagnostic Judgment & Stylus × PhysAnchor Boundary:**
 > Every edit MUST improve precision, clarity, notation findability, or visual/typesetting legibility for a working physicist.
+> - **Metrics Are Diagnostic Aids, Not Hard Targets:** Numeric readability thresholds (`CONCEPT_DENSITY_ALERT`, `SENTENCE_LOAD_METRICS`, `SM_PARAGRAPH_WALL`, `ONCE_USED_SYMBOL_OR_TERM`, `COINED_PHYSICS_TERM`, `density_assessment`, `remediation` split hints) exist to **surface potential bottlenecks for human/Brain judgment**, NOT as KPI quotas to force to zero. Always defer to actual physics clarity and manuscript context—never split a crisp causal derivation, strip essential notation, or distort prose merely to silence an advisory warning. *(Only entity/LaTeX conservation, `hard_passed`, `fidelity_passed`, 100% `ENTAILED` claims, and compile-clean TeX are strict gates.)*
 > - **Boundary:** **Stylus** owns readability, narrative focus, cognitive load, notation findability, visual architecture, and LaTeX/caption/build sync. **PhysAnchor** owns formal proof completeness, numerical plot/data filters, and mathematical equivalence behind prose analogies.
 > - **NEVER** police figure color palettes or apply anti-AI paranoia rules; `.asr-rules.yaml` & `physanchor.toml` are optional.
 
@@ -38,7 +39,7 @@ Local `llama-server` (or Colab CLI / HF Space) + **Comet 4.0** (`google/gemma-4-
 - **CLI:** `stylus detect-env [WORKSPACE] [--no-check-server] [--json | --no-json]`
 - **MCP:** `detect_environment(workspace_dir=".", check_server=True)`
 
-Inspect `mode` (`draft_only` | `physanchor_static` | `physanchor_full`), `project_rules_path`, `pdf_renderer`, hardware/calibration fields (`gpu_vendor`, `gpu_vram_gb`, `calibrated_device`, `calibrated_ngl`, `local_models`, `server_reachable`, `recommended_backend`, `recommended_preset`). Native plugin installs (Antigravity, Claude Code, Codex) auto-detect as `managed_by_native_plugin`.
+Inspect `mode` (`draft_only` | `physanchor_static` | `physanchor_full`), `project_rules_path`, `pdf_renderer`, GPU/calibration fields (`gpu_vendor`, `gpu_vram_gb`, `calibrated_device`, `calibrated_ngl`, `local_models`, `server_reachable`, `recommended_backend`/`_preset`). Native plugins auto-detect as `managed_by_native_plugin`.
 
 ### Unreachable-Server Triage (`server_reachable: false`)
 
@@ -68,12 +69,11 @@ Do **NOT** silently fall back to writing raw journal prose without Comet:
 - **MCP:** `scan_latex_paper(main_tex, sm_tex=..., rules_path=..., export_context="paper_context.json", profile="auto")`
 
 Review all three layers (details in [references/cli_mcp_reference.md](references/cli_mcp_reference.md)):
-1. **Layer A — Main + Appendix + SM:** scans all regions uniformly:
-   - Fix `suspect_undefined_symbols`, `acronym_issues`, `ONCE_USED_SYMBOL_OR_TERM` (1x main-prose symbols/modifiers), `ABSTRACT_SYMBOL_BUDGET` (PRL abstract allowlist), and `.asr-rules.yaml` hits.
-   - **`jargon_findings` (5 categories):** `unpackable_compound`, `vague_metaphor` *(record concrete rephrases in `paper_context.json` `"approved_rephrases"`)*, `non_academic_jargon` *(R12: `benchmark`, `pipeline`, `protocol`, `certif*`, `harness`, `ablation`, `ledger`)*, `internal_shorthand` *(R13: `Ew`, `E3`, `top4`, `run1`)*, and **`coined_physics_term` (`COINED_PHYSICS_TERM`)** *(verify `\emph{...}`/`` ``...'' ``/repeated two-word labels against standard literature)*.
-   - **`sm_notation_divergences`:** subscripted symbols occurring ≥3 times in SM with 0 in Main.
-2. **Layer B (Narrative, 3-Track Load & Dual-Mode `prl_main`/`sm_appendix`):** check `structure_alerts`, `CONCEPT_DENSITY_ALERT` *(3-track: cumulative novel + active crowding + pure-English `prose_cognitive_load`, with actionable H3 `remediation`)*, `SENTENCE_LOAD_METRICS` *(>40w PRL / >55w SM; ≥2 parens/sent)*, `CORE_SYMBOL_ANCHOR_AUDIT` / `BURIED_CORE_SYMBOL`, `INTER_PARAGRAPH_COHESION_CHECK` *(`defined_then_dropped`, `unintroduced_outlook_detail`, `fragmented_concept`)*, `UNSPECIFIC_SM_CITE`, and SM alerts (`SM_PARAGRAPH_WALL`, `SM_SYMBOL_REANCHOR_REMINDER`, `SM_ORPHAN_SECTION`).
-3. **Layer C (Figures & `PDF_TEXT_VS_CAPTION_SYNC`):** check missing `\includegraphics`, non-self-contained captions, inconsistent sublabels, and PyMuPDF **`PDF_TEXT_VS_CAPTION_SYNC`** (stale PDF terms e.g. `OLD`, caption `Step N` / `L=` mismatches, legend-tax terms).
+1. **Layer A — Main + Appendix + SM:** scans all regions uniformly (treat alerts as triage leads, not blind quotas):
+   - Review `suspect_undefined_symbols`, `acronym_issues`, `ONCE_USED_SYMBOL_OR_TERM`, `ABSTRACT_SYMBOL_BUDGET`, `.asr-rules.yaml` hits, and `sm_notation_divergences` (≥3x in SM, 0 in Main).
+   - **`jargon_findings` (5 categories):** `unpackable_compound`, `vague_metaphor` *(save approved rephrases in `paper_context.json`)*, `non_academic_jargon` *(R12: `benchmark`, `pipeline`, `protocol`, `certif*`, `harness`, `ablation`, `ledger`)*, `internal_shorthand` *(R13: `Ew`, `E3`, `top4`, `run1`)*, and `coined_physics_term` *(Top-15; verify against standard literature)*.
+2. **Layer B (Narrative, 3-Track Load & Dual-Mode `prl_main`/`sm_appendix`):** inspect `structure_alerts`, `CONCEPT_DENSITY_ALERT` *(3-track: cumulative novel + active crowding + pure-English `prose_cognitive_load`, with H3 `remediation`)*, `SENTENCE_LOAD_METRICS` *(>40w PRL / >55w SM; ≥2 parens/sent)*, `CORE_SYMBOL_ANCHOR_AUDIT`, `INTER_PARAGRAPH_COHESION_CHECK`, `UNSPECIFIC_SM_CITE`, and SM alerts (`SM_PARAGRAPH_WALL`, `SM_SYMBOL_REANCHOR_REMINDER`, `SM_ORPHAN_SECTION`).
+3. **Layer C (Figures & `PDF_TEXT_VS_CAPTION_SYNC`):** check missing `\includegraphics`, caption self-containment, sublabels, and PyMuPDF `PDF_TEXT_VS_CAPTION_SYNC` (stale PDF tokens, `Step N`/`L=` mismatches, schematic legend-tax).
 
 ### 1B. Multimodal Visual Review (`stylus render-pages`, Layer V1+V2) & 1C. Macro Plan
 
@@ -129,14 +129,14 @@ Draft **one paragraph at a time** (~100–250 words), or batch multi-paragraph s
 
 ### Step 2: Fidelity-Tiered Drafting (`stylus draft`), Batch SM (`stylus draft-batch`) & Guided Redraft (`stylus redraft`)
 
-- **Single paragraph (`auto_redraft=True`, `auto_lock_premises=True` by default):**
-  - **CLI:** `stylus draft -s <prl|prb_prx> -i skeleton.txt [--original draft.tex] [--prev-paragraph "..." | --prev-file prev.tex] [--must-preserve "..."] [--forbidden-term "..."] [--max-words N] [--adaptive-waves] [--auto-redraft/--no-auto-redraft] [--mix prb_prx:2,prl:2] [--locked-term "..."] [--context paper_context.json] [--rules .asr-rules.yaml]`
-  - **MCP:** `draft_latex_paragraph(skeleton, style="prl", n=4, seed=42, original=None, prev_paragraph=None, must_preserve=None, forbidden_terms=None, max_words=None, adaptive_waves=False, auto_redraft=True, auto_lock_premises=True, context_path=..., rules_path=..., selection_mode="style_first", mix=None, locked_terms=None, top_k=None)`
-  - Providing `context_path` or `rules_path` automatically populates `forbidden_terms` from `banned_phrases` and `approved_rephrases` keys. Passing `prev_paragraph` / `--prev-file` activates Comet 4.0's native `### PREV_END` continuity (inert `<EXPR>`/`<CITE>`/`<REF>`/`<TERM>`/`<NUM>` tags prevent cross-paragraph entity pollution).
+- **Single paragraph (`auto_redraft=True`, `auto_lock_premises=True`):**
+  - **CLI:** `stylus draft -s <prl|prb_prx> -i skeleton.txt [--original draft.tex] [--prev-paragraph "..." | --prev-file prev.tex] [--must-preserve "..."] [--forbidden-term "..."] [--max-words N] [--adaptive-waves] [--mix prb_prx:2,prl:2] [--locked-term "..."] [--context ...] [--rules ...]`
+  - **MCP:** `draft_latex_paragraph(skeleton, style="prl", n=4, original=None, prev_paragraph=None, must_preserve=None, forbidden_terms=None, max_words=None, adaptive_waves=False, auto_redraft=True, auto_lock_premises=True, context_path=..., rules_path=..., ...)`
+  - `context_path`/`rules_path` auto-populate `forbidden_terms` from `banned_phrases` & `approved_rephrases`; `prev_paragraph`/`--prev-file` enables Comet 4.0 `### PREV_END` continuity (inert `<EXPR>`/`<CITE>`/`<REF>`/`<TERM>`/`<NUM>` tags).
 - **Multi-paragraph sections / SM on 8 GB GPUs (`adaptive_waves=True` default):**
-  - **CLI:** `stylus draft-batch --input items.json [--style prb_prx] [--n 4] [--concurrency 2] [--adaptive-waves] [--auto-redraft] [--out results.json] [--context ...] [--rules ...]`
+  - **CLI:** `stylus draft-batch --input items.json [--style prb_prx] [--n 4] [--concurrency N] [--adaptive-waves] [--auto-redraft] [--out results.json] [--context ...] [--rules ...]`
   - **MCP:** `draft_latex_batch(items, style="prb_prx", n=4, seed=42, concurrency=None, adaptive_waves=True, wave_size=2, auto_redraft=True, context_path=None, rules_path=None)`
-  - Uses bounded concurrency (`min(parallel_slots, 2)`), dynamic `n_predict` token caps, optional per-item `prev_paragraph`, 1-wave routing for short bridge paragraphs, and `2 -> 4` adaptive early-stop (~40–60% faster on 8 GB single GPUs).
+  - Auto-caps concurrency to `max(1, parallel_slots // wave_size)` (so 2-slot 8 GB GPUs never self-queue into timeouts), with dynamic `n_predict`, per-item `prev_paragraph`, 1-wave short-bridge routing, and `2 -> 4` early-stop.
 
 **Selection, Guided Redraft (回炉重排) & Repair Rules:**
 1. **Fidelity-Tiered Ranking `(fidelity_tier, style_penalty, ...)`:**
@@ -145,8 +145,8 @@ Draft **one paragraph at a time** (~100–250 words), or batch multi-paragraph s
    - **Tier 2 (`fidelity_tier == 2`, `needs_redraft: true`):** missing placeholder/premise/locked term, high drift, forbidden term, or `prev_bleed_overlap` / `inert_prev_token_leak` → **NEVER patch with `(...)`!**
 2. **Guided Premise-Preserving Redraft (`stylus redraft` / `redraft_latex_paragraph`):**
    - Whenever `tier0_count == 0`, `needs_redraft: true`, or `audit` flags `fidelity_passed: false` / non-empty `missing_premises`:
-     - **CLI:** `stylus redraft -i skeleton.txt --missing-premise "$N \mid L$" --missing-premise "multiplicity-free" [--original draft.tex] [--prev-file prev.tex] [--forbidden-term "bulk gap"] [--locked-term "..."] [--max-words N] [-s prl] [-n 4] [--seed 1042]`
-     - **MCP:** `redraft_latex_paragraph(skeleton, missing_premises=[...], style="prl", original=..., prev_paragraph=..., forbidden_terms=[...], locked_terms=..., max_words=..., n=4, seed=1042, mix=None, top_k=None, context_path=..., rules_path=...)`
+     - **CLI:** `stylus redraft -i skeleton.txt --missing-premise "$N \mid L$" [--original draft.tex] [--prev-file prev.tex] [--forbidden-term "..."] [--locked-term "..."] [--max-words N] [-s prl] [-n 4]`
+     - **MCP:** `redraft_latex_paragraph(skeleton, missing_premises=[...], style="prl", original=..., prev_paragraph=..., forbidden_terms=[...], locked_terms=..., ...)`
    - Inlines `missing_premises` directly into `[POINTS]` (zero OOD tokens) and re-flows natively through Comet.
 3. **Minimal-Span Surgical Repair (STRICT LIMIT):** Punctuation, ref wrappers, or typos ONLY (**≤3 words, ZERO new `(...)` parentheticals**).
 
@@ -154,11 +154,11 @@ Draft **one paragraph at a time** (~100–250 words), or batch multi-paragraph s
 
 Compare the **Phase-1.5-clean original** against the candidate (**always re-run after any repair**; MCP defaults to `strict_alerts=True`):
 - **CLI:** `stylus audit -o draft.tex -t cand.tex [-s skeleton.txt] --style <prl|prb_prx> [--locked-term "..."] [--context ...] [--rules ...] [--physanchor ...] [--strict-alerts]`
-- **MCP:** `audit_latex_rewrite(original, candidate, skeleton=..., style="prl", physanchor_toml=..., known_acronyms=..., context_path=..., rules_path=..., locked_terms=..., strict_alerts=True)`
+- **MCP:** `audit_latex_rewrite(original, candidate, skeleton=..., style="prl", context_path=..., rules_path=..., locked_terms=..., strict_alerts=True, ...)`
 
 Verify all four gates:
 1. **`hard_passed: true` & `fidelity_passed: true`** (`high_alert_count == 0`, `missing_locked_terms: []`, `missing_premises: []`).
-2. **`drift_alerts` (13 classes; 9 high-risk hard-blockers):** `NEGATION_SHIFT`, `QUANTIFIER_SHIFT`, `DROPPED_CONDITION`, `CERTAINTY_INFLATION` *(negation-aware)*, `SIGN_OR_BOUND_SHIFT`, `MISSING_LOCKED_TERM`, **`MISSING_MATH_QUALIFIER`** *(`$\tau$-invariant`)*, **`CONCEPT_SUBSTITUTION`** *(bound → gap; multiplet → minima)*, **`ENTITY_BINDING_SHIFT`** *(cross-sentence swap)*; plus medium `MISSING_TERMS`, `DEPRECATED_TERM_RETAINED`, **`PAREN_PATCH_REGRESSION`**, and **`DENSITY_REGRESSION`** *(with `density_comparison`)*.
+2. **`drift_alerts` (14 classes; 9 high-risk hard-blockers):** `NEGATION_SHIFT`, `QUANTIFIER_SHIFT`, `DROPPED_CONDITION`, `CERTAINTY_INFLATION` *(negation-aware)*, `SIGN_OR_BOUND_SHIFT`, `MISSING_LOCKED_TERM`, **`MISSING_MATH_QUALIFIER`** *(`$\tau$-invariant`)*, **`CONCEPT_SUBSTITUTION`**, **`ENTITY_BINDING_SHIFT`**; plus medium `MISSING_TERMS`, `DEPRECATED_TERM_RETAINED`, **`PAREN_PATCH_REGRESSION`**, **`DENSITY_REGRESSION`** *(advisory)*, and **`INERT_PREV_TOKEN_LEAK`**.
 3. **`claim_checklist` (`S1..Sk` + `P1..Pm`):** classify every item; accept **ONLY** at **100% `ENTAILED`**.
 4. **Advisory `mentor_lint`:** review readability (including R12/R13) + `.asr-rules.yaml`.
 

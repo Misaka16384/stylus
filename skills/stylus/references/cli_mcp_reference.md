@@ -58,6 +58,9 @@ When running `stylus setup` or `stylus install-agent`, Stylus checks for existin
 
 ## 2. Extended Phase 1 Checklists (Layers A + B + C, Visual Review) & Phase 1.5 Gate
 
+> [!IMPORTANT]
+> **Diagnostic Aids vs. Hard Gates:** Every numeric readability metric in Phase 1 / Phase 1.5 (`CONCEPT_DENSITY_ALERT`, `SENTENCE_LOAD_METRICS`, `SM_PARAGRAPH_WALL`, `ONCE_USED_SYMBOL_OR_TERM`, `COINED_PHYSICS_TERM`, `density_assessment`, `remediation` split suggestions, and `DENSITY_REGRESSION`) is a **diagnostic lens to help locate real friction**, NOT a hard quota to force down to zero. Always judge against actual physical clarity, causal coherence, and manuscript conventions—never break a clear derivation, delete necessary notation, or game word counts just to clear an advisory flag. Hard gates apply strictly to mathematical/LaTeX entity conservation (`<MATH_k>`/`<REF_k>` including `\extref`, `<CITE_k>`), `hard_passed` / `fidelity_passed`, 100% `ENTAILED` claims, and compile-clean TeX.
+
 ### Layer A — Main + Appendix + SM Notation, Definitions, Acronyms, Jargon & Shorthand (`scan-paper`)
 
 In Stylus v5.1.1, Layer A scans **Abstract, Main Text, Appendix, AND Supplemental Material (`--sm`)** uniformly (closing the SM/Appendix blind spot) and supports `--profile auto|prl_main|sm_appendix`:
@@ -257,7 +260,7 @@ Under Stylus v5.1.1, candidates are sorted by **`(fidelity_tier, style_penalty, 
     "max_words": 180
   }
   ```
-  Defaults concurrency to `min(parallel_slots, 2)` (saturating 8 GB GPUs without KV-cache OOM), routes short bridge paragraphs (<50 prose words) to 1 wave, and records per-item results without aborting the batch on single-item failures.
+  Defaults concurrency to `max(1, parallel_slots // wave_size)` (so 2-slot 8 GB GPUs never self-queue 4 requests into `ReadTimeout`, with an event-loop `Semaphore(parallel_slots)` and dynamic `>= 240s` local read timeout), routes short bridge paragraphs (<50 prose words) to 1 wave, and records per-item results without aborting the batch on single-item failures.
 
 ### Multi-Adapter Serving (No Retraining Required)
 
@@ -277,22 +280,23 @@ Under Stylus v5.1.1, candidates are sorted by **`(fidelity_tier, style_penalty, 
 
 ## 4. Cross-Step Audit (`stylus audit`) & Build Gate (`stylus check-build`)
 
-### All 13 Deterministic `drift_alerts` (9 High-Risk Hard-Blockers + 4 Medium Advisories)
+### All 14 Deterministic `drift_alerts` (9 High-Risk Hard-Blockers + 5 Medium Advisories)
 
 | Alert | Severity | Trigger / Action |
 |---|---|---|
-| `NEGATION_SHIFT` | **high** *(hard-block)* | Polarity or negation flipped between original and candidate *(dynamically exempts closed-up `non<stem>` ↔ `non-<stem>` spelling variants)* |
+| `NEGATION_SHIFT` | **high** *(hard-block)* | Polarity or negation flipped between original and candidate *(dynamically exempts closed-up `non<stem>` ↔ `non-<stem>` and single-negation `non-<adj>` ↔ `not <adj>` equivalences while still blocking true polarity flips and double-negation drops)* |
 | `QUANTIFIER_SHIFT` | **high** *(hard-block)* | Count-aware quantifier drop or mismatch (`all`, `every`, `each`, `some`, `unique`, `only`, `sufficient`, `necessary`; `each other` exempted) |
 | `DROPPED_CONDITION` | **high** *(hard-block)* | Regime, limit, divisibility (`divides`/`modulo`), `whenever`/`iff`, variational bound, or spectral qualifier (`multiplicity-free`, `frustration-free`, etc.) omitted |
 | `CERTAINTY_INFLATION` | **high** *(hard-block)* | Unnegated epistemic inflation (negation-aware: `"suggests---but does not prove---that"` produces **zero** false alarms) |
-| `SIGN_OR_BOUND_SHIFT` | **high** *(hard-block)* | Sign, inequality direction, or bound qualifier changed |
+| `SIGN_OR_BOUND_SHIFT` | **high** *(hard-block)* | Sign, inequality direction, or bound qualifier changed *(strips inert `<EXPR>`/`<CITE>` tags before counting `<`/`>`)* |
 | `MISSING_LOCKED_TERM` | **high** *(hard-block)* | A `[[...]]` / `[LOCKED_TERMS]` / `--locked-term` term is absent |
 | `MISSING_MATH_QUALIFIER` | **high** *(hard-block)* | Math-prefixed hyphen compound (e.g. `$\tau$-invariant`, `$G$-symmetric`, `$\mathbb{Z}_2$-odd`) dropped and not unpacked nearby |
 | `CONCEPT_SUBSTITUTION` | **high** *(hard-block)* | High-precision physical object swapped for a conflicting concept (variational bound → bulk gap; multiplet → minima; obstruction → existence; sufficiency ↔ necessity) |
 | `ENTITY_BINDING_SHIFT` | **high** *(hard-block)* | Exclusive parameter/value anchors cross-wired across sentences (e.g., `$\chi=128$` paired with `$E_2$` instead of `$E_1$`) |
 | `PAREN_PATCH_REGRESSION` | medium | Candidate adds more long/conditional parentheticals `(...)` than original — use `stylus redraft` instead |
-| `DENSITY_REGRESSION` | medium | Candidate crosses readability caps relative to original (merged `>cap` sentence with `+8w` jump, `>=2` parens/sent, Track 1 `+2` load & `+1.5/100w`, or Track 3 `+2` prose load & `+2/100w`; PRL prose tightening with conserved symbols never false-triggers). Reported alongside `density_comparison` (`original`, `candidate`, `delta`, `verdict: improved \| neutral \| regressed`). |
-| `MISSING_TERMS` | medium | Significant technical term dropped *(automatically exempts `approved_rephrases` in `paper_context.json`)* |
+| `DENSITY_REGRESSION` | medium | Advisory diagnostic when candidate crosses readability caps relative to original (merged `>cap` sentence with `+8w` jump, `>=2` parens/sent, Track 1 `+2` load & `+1.5/100w`, or Track 3 `+2` prose load & `+2/100w`; PRL prose tightening with conserved symbols never false-triggers). Reported alongside `density_comparison` (`original`, `candidate`, `delta`, `verdict: improved \| neutral \| regressed`). |
+| `INERT_PREV_TOKEN_LEAK` | medium *(also sets `hard_passed=False`)* | Candidate leaked inert `### PREV_END` continuity tags (`<EXPR>`, `<CITE>`, `<REF>`, `<TERM>`, `<NUM>`) |
+| `MISSING_TERMS` | medium | Significant technical term dropped *(automatically exempts `approved_rephrases` in `paper_context.json` and `non-<stem>` ↔ `not <stem>`)* |
 | `DEPRECATED_TERM_RETAINED` | medium | An `approved_rephrases` source phrase was still retained in the candidate |
 
 ### `fidelity_passed`, `missing_premises` & `claim_checklist` Verification
