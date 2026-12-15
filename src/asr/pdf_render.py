@@ -197,17 +197,60 @@ LAYER_V2_CHECKLIST: list[dict[str, str]] = [
             "identical semantics across all subpanels of the figure and manuscript."
         ),
     },
+    {
+        "id": "FLOWCHART_GRAMMAR_AND_CLUTTER",
+        "title": "Flowchart Grammar & Clutter",
+        "check": (
+            "Observe whether decision nodes use standard diamond shapes rather than plain rectangles "
+            "or heavy double black borders, and spot figure clutter such as embedded author-year "
+            "citations or ambiguous 'SM Sx' tags."
+        ),
+    },
+    {
+        "id": "SLOT_VALUE_AND_INLINE_FIT",
+        "title": "Slot Value & Inline Fit",
+        "check": (
+            "Observe whether two-column figure slots depict core mechanisms or primary data rather than "
+            "formula-level table/ladder repetition, and whether compact examples fit unnumbered "
+            "single-column inline diagrams."
+        ),
+    },
+    {
+        "id": "AXIS_AND_CALLOUT_ALIGNMENT",
+        "title": "Axis & Callout Alignment",
+        "check": (
+            "Observe whether top phase-bar x-axes align pixel-for-pixel with the main panel, "
+            "single-point callouts anchor cleanly to true plotted coordinates, and floating scatter "
+            "banners are properly calibrated."
+        ),
+    },
+    {
+        "id": "FIRST_PAGE_ANCHOR_CHECK",
+        "title": "First-Page Anchor Check",
+        "check": (
+            "Observe whether a key definition or overview inline figure slipped off page 1 onto "
+            "page 2 by a few lines."
+        ),
+    },
 ]
 
 VISUAL_REVIEW_PROTOCOL: str = (
     "Layer V1 (Typesetting & Readability): Audit equation margin overflows, clipped tables/floats, "
     "illegible small font sizes, overlapping text/legends, broken aspect ratios, and awkward page breaks. "
-    "Layer V2 (Visual Information Architecture): (1) VISUAL_HIERARCHY — top-3 core concepts/quantities "
-    "occupy primary visual focus (not footnotes/arrow tags); (2) SELF_EVIDENCE_AND_LEGEND_TAX — schematics "
-    "are self-evident without auxiliary key decoding and captions/prose avoid visual legend jargon; "
-    "(3) MINIMAL_DATA_FOCUS — numeric plots avoid crowding focal curves with near-zero flat baselines or "
-    "redundant scatter; (4) CROSS_PANEL_ENCODING_CONSISTENCY — open/filled markers and dashed/solid styles "
-    "keep identical semantics across all subpanels. NEVER police color palettes or decorative aesthetics."
+    "Layer V2 (Visual Information Architecture — diagnostic observations only): (1) VISUAL_HIERARCHY — "
+    "top-3 core concepts/quantities occupy primary visual focus (not footnotes/arrow tags); "
+    "(2) SELF_EVIDENCE_AND_LEGEND_TAX — schematics are self-evident without auxiliary key decoding and "
+    "captions/prose avoid visual legend jargon; (3) MINIMAL_DATA_FOCUS — numeric plots avoid crowding "
+    "focal curves with near-zero flat baselines or redundant scatter; (4) CROSS_PANEL_ENCODING_CONSISTENCY — "
+    "open/filled markers and dashed/solid styles keep identical semantics across all subpanels; "
+    "(5) FLOWCHART_GRAMMAR_AND_CLUTTER — decision nodes use standard diamonds (not plain rectangles or "
+    "heavy double borders) without embedded author-year citations or 'SM Sx' clutter; "
+    "(6) SLOT_VALUE_AND_INLINE_FIT — two-column slots carry core mechanisms/primary data rather than "
+    "formula-level repetition and compact examples fit single-column inline diagrams; "
+    "(7) AXIS_AND_CALLOUT_ALIGNMENT — top phase-bar x-axes align pixel-for-pixel with main panels, "
+    "single-point callouts anchor to true coordinates, and floating scatter banners are calibrated; "
+    "(8) FIRST_PAGE_ANCHOR_CHECK — key definition/overview inline figures have not slipped off page 1 "
+    "onto page 2 by a few lines. NEVER police color palettes or decorative aesthetics."
 )
 
 
@@ -590,6 +633,114 @@ _SCI_TICK_RE = re.compile(
 )
 _AXIS_INT_TICK_RE = re.compile(r"(?<![A-Za-z0-9_.])[-+]?\d+(?![A-Za-z0-9_.])")
 
+_FIGURE_AMBIGUOUS_SM_TAG_RE = re.compile(
+    r"\bSM\s+(?:S\d+(?:\.\d+)?\b|(?i:Sec|Fig|Eq|Tab)(?:\.(?!\w)(?:\s*S?\d+\b)?|\b(?:\s*S?\d+\b)?))"
+)
+_STANDARD_SCIENTIFIC_ABBRS: frozenset[str] = frozenset(
+    {
+        "approx.",
+        "eq.",
+        "eqs.",
+        "fig.",
+        "figs.",
+        "ref.",
+        "refs.",
+        "sec.",
+        "secs.",
+        "vs.",
+        "etc.",
+        "e.g.",
+        "i.e.",
+        "et al.",
+        "cf.",
+        "resp.",
+        "min.",
+        "max.",
+        "std.",
+        "vol.",
+        "no.",
+        "nos.",
+        "ch.",
+        "app.",
+        "thm.",
+        "prop.",
+        "def.",
+        "lem.",
+        "cor.",
+        "rem.",
+    }
+)
+_FIGURE_INFORMAL_TRUNCATION_RE = re.compile(
+    r"\b(?:(?:coex|err|dash)(?:\.(?!\w)|\b)|(?:rep|reps|params?|sym|diag|instab|stab|asymp|analyt|calc|meas)\.(?!\w))",
+    re.IGNORECASE,
+)
+_FIGURE_EMBEDDED_CITE_RE = re.compile(
+    r"\[[A-Z][A-Za-z\-']+(?:\s+et\s+al\.?|\s+and\s+[A-Z][A-Za-z\-']+|\s*,\s*\d{4})[^\]]*\]"
+)
+
+
+def _find_figure_abbr_clues(pdf_text: str) -> list[dict[str, str]]:
+    """Scan embedded figure PDF text for ambiguous SM tags, informal truncations, and bracket citations."""
+    if not pdf_text:
+        return []
+    clues: list[dict[str, str]] = []
+    seen: set[tuple[str, str]] = set()
+
+    for m in _FIGURE_AMBIGUOUS_SM_TAG_RE.finditer(pdf_text):
+        tok = re.sub(r"\s+", " ", m.group(0)).strip()
+        key = ("ambiguous_sm_tag", tok.lower())
+        if key in seen:
+            continue
+        seen.add(key)
+        clues.append(
+            {
+                "kind": "ambiguous_sm_tag",
+                "token": tok,
+                "detail": (
+                    f"PDF contains ambiguous SM tag '{tok}' (may read as semimetal in "
+                    "condensed-matter figures; spell out 'Supplemental Material' or move locator to caption)."
+                ),
+            }
+        )
+
+    for m in _FIGURE_INFORMAL_TRUNCATION_RE.finditer(pdf_text):
+        tok = m.group(0).strip()
+        if tok.lower() in _STANDARD_SCIENTIFIC_ABBRS:
+            continue
+        key = ("informal_truncation", tok.lower())
+        if key in seen:
+            continue
+        seen.add(key)
+        clues.append(
+            {
+                "kind": "informal_truncation",
+                "token": tok,
+                "detail": (
+                    f"PDF contains informal abbreviation/truncation '{tok}' "
+                    "(expand to standard English or notation inside figure labels)."
+                ),
+            }
+        )
+
+    for m in _FIGURE_EMBEDDED_CITE_RE.finditer(pdf_text):
+        tok = re.sub(r"\s+", " ", m.group(0)).strip()
+        key = ("embedded_bracket_citation", tok.lower())
+        if key in seen:
+            continue
+        seen.add(key)
+        clues.append(
+            {
+                "kind": "embedded_bracket_citation",
+                "token": tok,
+                "detail": (
+                    f"PDF contains embedded bracketed citation '{tok}' "
+                    "(move bibliography citation to caption/prose and keep figure labels concise)."
+                ),
+            }
+        )
+
+    return clues
+
 
 def _has_numeric_axis_ticks(pdf_text: str) -> bool:
     """Return True when embedded PDF text contains characteristic numerical plot axis ticks."""
@@ -868,6 +1019,9 @@ def check_pdf_caption_sync(
        `solid arcs`, `dashed arcs`) in `legend_tax_text` (defaults to `caption_text + body_text`
        when `legend_tax_text is None`; pass `caption_text` or figure-specific citing prose to
        avoid cross-figure contamination from unrelated manuscript paragraphs).
+    5. `FIGURE_AMBIGUOUS_OR_INFORMAL_ABBR`: ambiguous `SM Sx` tags, informal truncations
+       (`coex.`, `err`, `dash`, `param.`, `rep.`, etc., avoiding standard scientific abbreviations),
+       and embedded bracketed author citations (`[Author et al.]`) inside PDF text.
 
     Optional `body_flat` (precomputed via `flatten_latex_for_sync(body_text)`) and `pdf_info`
     (precomputed via `extract_pdf_text_info(pdf_path)`) avoid redundant regex and PDF I/O work
@@ -887,6 +1041,7 @@ def check_pdf_caption_sync(
     missing_steps: list[int] = []
     omitted_size_tags: list[str] = []
     legend_tax_terms: list[str] = []
+    ambiguous_or_informal_abbrs: list[dict[str, str]] = []
 
     if pdf_readable:
         exempt = set(COMMON_PHYSICS_ACRONYMS) | _CHART_AND_UNIT_EXEMPTIONS | set(known_acronyms or ())
@@ -941,6 +1096,13 @@ def check_pdf_caption_sync(
                     f"PDF displays multiple {var} sizes ({', '.join(tags)}) but caption omits: {', '.join(var_omitted)}."
                 )
 
+        # 3b. Ambiguous SM tags, informal truncations, and embedded bracketed citations in PDF text
+        abbr_clues = _find_figure_abbr_clues(info["full_text"])
+        if abbr_clues:
+            ambiguous_or_informal_abbrs.extend(abbr_clues)
+            for clue in abbr_clues:
+                issues.append(f"FIGURE_AMBIGUOUS_OR_INFORMAL_ABBR: {clue['detail']}")
+
     # 4. Visual legend-tax jargon in figure caption / scoped citing prose
     #    Exempt standard data-point legend conventions (`open symbols`, `hollow`) on clear numerical data plots
     #    while preserving all schematic legend-tax checks (`ringed bead`, `dashed even-d`, `solid arcs`, `dashed arcs`).
@@ -966,6 +1128,7 @@ def check_pdf_caption_sync(
         "missing_steps": missing_steps,
         "omitted_size_tags": omitted_size_tags,
         "legend_tax_terms": legend_tax_terms,
+        "ambiguous_or_informal_abbrs": ambiguous_or_informal_abbrs,
         "pdf_tokens": info["tokens"],
         "pdf_steps": info["step_numbers"],
         "pdf_size_tags": info["size_tags"],

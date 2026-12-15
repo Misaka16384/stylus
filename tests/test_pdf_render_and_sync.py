@@ -60,8 +60,14 @@ def test_render_result_layer_v2_defaults_and_serialization() -> None:
         "SELF_EVIDENCE_AND_LEGEND_TAX",
         "MINIMAL_DATA_FOCUS",
         "CROSS_PANEL_ENCODING_CONSISTENCY",
+        "FLOWCHART_GRAMMAR_AND_CLUTTER",
+        "SLOT_VALUE_AND_INLINE_FIT",
+        "AXIS_AND_CALLOUT_ALIGNMENT",
+        "FIRST_PAGE_ANCHOR_CHECK",
     ]
-    assert len(res.layer_v2_checklist) == len(LAYER_V2_CHECKLIST) == 4
+    assert len(res.layer_v2_checklist) == len(LAYER_V2_CHECKLIST) == 8
+    for item_id in ids:
+        assert item_id in res.visual_review_protocol
     assert all(isinstance(v, str) and v for item in res.layer_v2_checklist for v in item.values())
     assert res.extracted_page_texts == {}
 
@@ -71,7 +77,7 @@ def test_render_result_layer_v2_defaults_and_serialization() -> None:
 
     payload = json.loads(json.dumps(res.to_dict()))
     assert payload["extracted_page_texts"] == {}
-    assert len(payload["layer_v2_checklist"]) == 4
+    assert len(payload["layer_v2_checklist"]) == 8
 
 
 def test_latex_greek_to_unicode_and_expand_symbol_aliases() -> None:
@@ -169,7 +175,7 @@ def test_real_pymupdf_pdf_render_and_text_extraction(
     assert set(res.extracted_page_texts.keys()) == {1, 2}
     assert "OLD" in res.extracted_page_texts[1]
     assert "eSPT" in res.extracted_page_texts[2]
-    assert len(res.layer_v2_checklist) == 4
+    assert len(res.layer_v2_checklist) == 8
 
     # extract_text=False skips text extraction
     res_no_txt = render_pdf_pages(pdf_path, tmp_path / "pages_off", pages="1", dpi=120, extract_text=False)
@@ -368,4 +374,54 @@ def test_check_pdf_caption_sync_exempts_open_symbols_and_hollow_on_numerical_dat
     sync_schem = check_pdf_caption_sync(schem_pdf, schem_caption)
     assert set(sync_schem["legend_tax_terms"]) == {"open symbols", "hollow"}
     assert sync_schem["synced"] is False
+
+
+def test_check_pdf_caption_sync_figure_ambiguous_or_informal_abbr(tmp_path: Path) -> None:
+    # 1. Positive hits: SM S1, coex., err, dash, rep., [Smith et al.]
+    bad_pdf = _create_test_pdf(
+        tmp_path / "fig_abbr_hits.pdf",
+        [
+            "SM S1 details\n"
+            "Phase coex. region\n"
+            "Fitting err bound\n"
+            "Use dash line\n"
+            "Symmetry rep. sector\n"
+            "Previous fit [Smith et al.]\n"
+        ],
+    )
+    sync_bad = check_pdf_caption_sync(
+        bad_pdf,
+        "Phase diagram of the spin chain.",
+        known_acronyms={"SM"},
+    )
+    assert sync_bad["pdf_readable"] is True
+    assert sync_bad["synced"] is False
+    abbrs = sync_bad["ambiguous_or_informal_abbrs"]
+    tokens_by_kind = {(item["kind"], item["token"]) for item in abbrs}
+    assert ("ambiguous_sm_tag", "SM S1") in tokens_by_kind
+    assert ("informal_truncation", "coex.") in tokens_by_kind
+    assert ("informal_truncation", "err") in tokens_by_kind
+    assert ("informal_truncation", "dash") in tokens_by_kind
+    assert ("informal_truncation", "rep.") in tokens_by_kind
+    assert ("embedded_bracket_citation", "[Smith et al.]") in tokens_by_kind
+    assert sum(1 for iss in sync_bad["issues"] if iss.startswith("FIGURE_AMBIGUOUS_OR_INFORMAL_ABBR:")) == len(abbrs)
+
+    # 2. Negative exemptions: coexistence, coexisting, coexist, error, dashed, approx., eq., fig., ref., [1], [S1]
+    clean_pdf = _create_test_pdf(
+        tmp_path / "fig_abbr_clean.pdf",
+        [
+            "Phase coexistence and coexisting sectors coexist here\n"
+            "Relative error bar with dashed curve\n"
+            "approx. eq. (1), fig. 2, ref. [1], note [S1], sec. 3, vs. baseline, etc.\n"
+            "e.g., i.e., et al.\n"
+        ],
+    )
+    sync_clean = check_pdf_caption_sync(
+        clean_pdf,
+        "Phase coexistence with relative error bar.",
+    )
+    assert sync_clean["pdf_readable"] is True
+    assert sync_clean["ambiguous_or_informal_abbrs"] == []
+    assert sync_clean["synced"] is True
+    assert sync_clean["issues"] == []
 

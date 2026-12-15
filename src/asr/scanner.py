@@ -38,6 +38,14 @@ from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any
 
+from asr.manuscript_audits import (
+    audit_crossref_style_uniformity,
+    audit_figure_forward_spoilers,
+    audit_hygiene_observations,
+    audit_notation_ergonomics,
+    audit_progressive_disclosure,
+    audit_sm_structure,
+)
 from asr.masker import PLACEHOLDER_RE, _scan_balanced, mask_text
 from asr.mentor_lint import (
     COMMON_PHYSICS_ACRONYMS,
@@ -352,6 +360,7 @@ class FigureFinding:
     caption_issues: list[str] = field(default_factory=list)
     pdf_text_preview: str = ""
     pdf_sync_issues: list[str] = field(default_factory=list)
+    figure_abbr_clues: list[dict[str, str]] = field(default_factory=list)
 
 
 @dataclass
@@ -383,6 +392,13 @@ class PaperScanReport:
     # Layer C
     figures: list[FigureFinding] = field(default_factory=list)
     visual_review_readiness: dict[str, Any] = field(default_factory=dict)
+    figure_forward_spoilers: list[dict[str, Any]] = field(default_factory=list)
+    # v5.2.0 Visibility Lens Audits
+    progressive_disclosure_clues: dict[str, Any] = field(default_factory=dict)
+    notation_ergonomics_clues: list[dict[str, Any]] = field(default_factory=list)
+    crossref_style_inventory: dict[str, Any] = field(default_factory=dict)
+    sm_structure_clues: dict[str, Any] = field(default_factory=dict)
+    hygiene_observations: dict[str, Any] = field(default_factory=dict)
     # Summary
     total_word_counts: dict[str, int] = field(default_factory=dict)
     macro_review_protocol: str = ""
@@ -1817,12 +1833,14 @@ def _scan_figures(
 
         pdf_preview = ""
         pdf_sync_issues: list[str] = []
+        figure_abbr_clues: list[dict[str, str]] = []
         if run_pdf_sync:
             if label and label in ref_paras_by_label:
                 fig_legend_tax_text = cap_text + "\n" + "\n".join(ref_paras_by_label[label])
             else:
                 fig_legend_tax_text = cap_text
             seen_sync: set[str] = set()
+            seen_abbr_clues: set[tuple[str, str, str]] = set()
             for img_path in imgs:
                 if not img_path.lower().endswith(".pdf"):
                     continue
@@ -1843,6 +1861,23 @@ def _scan_figures(
                     if iss not in seen_sync:
                         seen_sync.add(iss)
                         pdf_sync_issues.append(iss)
+                for clue in sync_res.get("ambiguous_or_informal_abbrs", []):
+                    if not isinstance(clue, dict):
+                        continue
+                    ckey = (
+                        str(clue.get("kind", "")),
+                        str(clue.get("token", "")),
+                        str(clue.get("detail", "")),
+                    )
+                    if ckey not in seen_abbr_clues:
+                        seen_abbr_clues.add(ckey)
+                        figure_abbr_clues.append(
+                            {
+                                "kind": ckey[0],
+                                "token": ckey[1],
+                                "detail": ckey[2],
+                            }
+                        )
 
         figures.append(
             FigureFinding(
@@ -1856,6 +1891,7 @@ def _scan_figures(
                 caption_issues=cap_issues,
                 pdf_text_preview=pdf_preview,
                 pdf_sync_issues=pdf_sync_issues,
+                figure_abbr_clues=figure_abbr_clues,
             )
         )
 
@@ -3554,6 +3590,61 @@ def scan_paper(
         mask_cache=mask_cache,
     )
 
+    # v5.2.0 Visibility Lens Audits (reusing warm pdf_cache, fig_blocks, annotated_lines, mask_cache)
+    progressive_disclosure_clues = audit_progressive_disclosure(
+        lines,
+        sections,
+        caption_line_keys=caption_line_keys,
+        annotated_lines=annotated_lines,
+        mask_cache=mask_cache,
+    )
+    notation_res = audit_notation_ergonomics(
+        lines,
+        custom_macros,
+        caption_line_keys=caption_line_keys,
+        annotated_lines=annotated_lines,
+        mask_cache=mask_cache,
+    )
+    notation_ergonomics_clues = list(notation_res.get("clues", []))
+
+    all_figure_forward_spoilers = audit_figure_forward_spoilers(
+        lines,
+        sections,
+        figures,
+        custom_macros,
+        defined_symbols,
+        fig_blocks=fig_blocks,
+        caption_line_keys=caption_line_keys,
+        annotated_lines=annotated_lines,
+        pdf_cache=pdf_cache,
+    )
+    total_figure_forward_spoilers = len(all_figure_forward_spoilers)
+    figure_forward_spoilers = all_figure_forward_spoilers[:40]
+
+    crossref_style_inventory = audit_crossref_style_uniformity(
+        lines,
+        annotated_lines=annotated_lines,
+    )
+
+    has_sm_lines = any(ln.region in ("appendix", "supplement") for ln in lines)
+    sm_audit_active = has_sm_lines or effective_profile == "sm_appendix"
+    sm_audit_regions: tuple[str, ...] = (
+        ("main", "appendix", "supplement")
+        if (effective_profile == "sm_appendix" and not has_sm_lines)
+        else ("appendix", "supplement")
+    )
+    sm_structure_clues = audit_sm_structure(
+        lines,
+        sections,
+        sm_regions=sm_audit_regions,
+        active=sm_audit_active,
+        mask_cache=mask_cache,
+    )
+    hygiene_observations = audit_hygiene_observations(
+        lines,
+        sm_regions=sm_audit_regions,
+    )
+
     # Record exact full totals before priority-preserving MCP payload caps
     total_jargon_findings = len(jargon_findings)
     total_paragraph_load_alerts = len(paragraph_load_alerts)
@@ -3565,6 +3656,24 @@ def scan_paper(
     struct_summary["total_paragraph_load_alerts"] = total_paragraph_load_alerts
     struct_summary["total_sentence_load_alerts"] = total_sentence_load_alerts
     struct_summary["total_sm_readability_alerts"] = total_sm_readability_alerts
+    struct_summary["progressive_disclosure_machinery_hits"] = int(
+        progressive_disclosure_clues.get("total_abstract_machinery_sentences", 0)
+    )
+    struct_summary["total_notation_ergonomics_clues"] = int(
+        notation_res.get("total_clues", len(notation_ergonomics_clues))
+    )
+    struct_summary["notation_ergonomics_counts"] = dict(notation_res.get("counts", {}))
+    struct_summary["total_figure_forward_spoilers"] = total_figure_forward_spoilers
+    struct_summary["total_crossref_figure_minority_locations"] = int(
+        crossref_style_inventory.get("figure_style", {}).get("total_minority_locations", 0)
+    )
+    struct_summary["total_crossref_eqref_minority_locations"] = int(
+        crossref_style_inventory.get("eqref_style", {}).get("total_minority_locations", 0)
+    )
+    struct_summary["total_sm_micro_sections"] = int(sm_structure_clues.get("total_micro_sections", 0))
+    struct_summary["total_comparison_tables"] = int(sm_structure_clues.get("total_comparison_tables", 0))
+    struct_summary["total_draft_placeholders"] = int(hygiene_observations.get("total_draft_placeholders", 0))
+    struct_summary["dangling_cross_doc_refs"] = int(hygiene_observations.get("dangling_cross_doc_refs", 0))
 
     peak_concept_density = (
         max(float(a["concept_density_per_100w"]) for a in paragraph_load_alerts)
@@ -3702,6 +3811,12 @@ def scan_paper(
         sm_readability_alerts=sm_readability_alerts,
         figures=figures,
         visual_review_readiness=visual_readiness,
+        figure_forward_spoilers=figure_forward_spoilers,
+        progressive_disclosure_clues=progressive_disclosure_clues,
+        notation_ergonomics_clues=notation_ergonomics_clues,
+        crossref_style_inventory=crossref_style_inventory,
+        sm_structure_clues=sm_structure_clues,
+        hygiene_observations=hygiene_observations,
         total_word_counts=word_counts,
         macro_review_protocol=MACRO_REVIEW_PROTOCOL,
         profile=effective_profile,

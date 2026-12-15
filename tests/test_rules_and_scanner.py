@@ -1432,6 +1432,186 @@ Later we verify $W$ again and measure the ten-step drift $|\Delta E_{10}| \le 10
     assert "E_{10}" in once_syms
 
 
+def test_v52_scan_paper_figure_abbr_clues_pdf_cache_spy_and_bounded_caps(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    fitz = pytest.importorskip("pymupdf")
+    import asr.manuscript_audits as audits_mod
+    import asr.scanner as scanner_mod
+
+    def _make_pdf(path: Path, text: str) -> None:
+        import html
+
+        doc = fitz.open()
+        page = doc.new_page()
+        page.insert_htmlbox(
+            fitz.Rect(50, 50, 550, 750),
+            f"<div style='font-size:11pt'>{html.escape(text)}</div>",
+        )
+        doc.save(str(path))
+        doc.close()
+
+    # 1. Verify FigureFinding.figure_abbr_clues & single extract_pdf_text_info call per PDF across scanner + audits
+    _make_pdf(tmp_path / "fig_a.pdf", "SM S1 phase coex. with [Smith et al.] and Fig. 2 preview and \\Phi")
+    _make_pdf(tmp_path / "fig_b.pdf", "Clean error dashed curve")
+
+    pdf_calls: list[str] = []
+    orig_scanner_extract = scanner_mod.extract_pdf_text_info
+    orig_audits_extract = audits_mod.extract_pdf_text_info
+
+    def _spy_scanner_extract(path: Path | str):
+        pdf_calls.append(str(Path(path).resolve()))
+        return orig_scanner_extract(path)
+
+    def _spy_audits_extract(path: Path | str):
+        pdf_calls.append(str(Path(path).resolve()))
+        return orig_audits_extract(path)
+
+    monkeypatch.setattr(scanner_mod, "extract_pdf_text_info", _spy_scanner_extract)
+    monkeypatch.setattr(audits_mod, "extract_pdf_text_info", _spy_audits_extract)
+
+    main_tex = tmp_path / "main.tex"
+    main_tex.write_text(
+        r"""
+\documentclass[aps,prl,twocolumn]{revtex4-2}
+\begin{document}
+\section{Introduction}
+See Fig.~\ref{fig:a} for the overview.
+\begin{figure}
+\includegraphics{fig_a.pdf}
+\caption{Overview plot.}
+\label{fig:a}
+\end{figure}
+\section{Model}
+We define the flux $\Phi$ here and inspect Fig.~\ref{fig:b}.
+\begin{figure}
+\includegraphics{fig_b.pdf}
+\caption{Clean error curve.}
+\label{fig:b}
+\end{figure}
+\end{document}
+""",
+        encoding="utf-8",
+    )
+    rep_abbr, _ = scan_paper(main_tex)
+    assert len(pdf_calls) == 2
+    assert set(pdf_calls) == {
+        str((tmp_path / "fig_a.pdf").resolve()),
+        str((tmp_path / "fig_b.pdf").resolve()),
+    }
+    fig_a = next(f for f in rep_abbr.figures if f.label == "fig:a")
+    abbr_tokens = {c["token"] for c in fig_a.figure_abbr_clues}
+    assert {"SM S1", "coex.", "[Smith et al.]"} <= abbr_tokens
+    assert any("FIGURE_AMBIGUOUS_OR_INFORMAL_ABBR" in iss for iss in fig_a.pdf_sync_issues)
+    assert rep_abbr.visual_review_readiness["pdf_sync_issue_count"] >= 3
+    assert any(sp["kind"] == "later_figure_mention" and sp["item"] == "Fig. 2" for sp in rep_abbr.figure_forward_spoilers)
+
+    # 2. Verify bounded payload caps + exact pre-cap totals in structure_summary
+    abs_sents = " ".join(
+        f"Sentence {i} uses an auxiliary chain and shallow circuit." for i in range(18)
+    )
+    ne_lines = "\n".join(
+        f"We study KW duality $\\kwDual_{{{i}}}$ with $\\kwDual_{{{i}}} \\ktMap_{{{i}}}$ and $A_{{\\mathrm{{sym}}}}$."
+        for i in range(25)
+    )
+    crossref_lines = "\n".join(
+        f"See Fig.~\\ref{{fig:a}} and Figure~\\ref{{fig:a}} with Eq.~\\eqref{{eq:e{i}}} and \\eqref{{eq:e{i}}}."
+        for i in range(35)
+    )
+    # Also create >40 figure forward spoilers via >40 domain symbols in one PDF defined in later section
+    sym_names = [f"\\sym{chr(97 + (i // 26))}{chr(97 + (i % 26))}" for i in range(45)]
+    macro_defs = "\n".join(f"\\newcommand{{{s}}}{{{s[1:]}}}" for s in sym_names)
+    later_sym_uses = " ".join(f"${s}$" for s in sym_names)
+    _make_pdf(tmp_path / "fig_many.pdf", " ".join(s[1:] for s in sym_names))
+
+    capped_main = tmp_path / "capped_main.tex"
+    capped_main.write_text(
+        r"""
+\documentclass[aps,prl]{revtex4-2}
+\newcommand{\kwDual}{\mathrm{KW}}
+\newcommand{\ktMap}{\mathrm{KT}}
+"""
+        + macro_defs
+        + r"""
+\begin{document}
+\begin{abstract}
+"""
+        + abs_sents
+        + r"""
+\end{abstract}
+\section{Introduction}
+See Fig.~\ref{fig:many} for preview.
+\begin{figure}
+\includegraphics{fig_many.pdf}
+\caption{Summary.}
+\label{fig:many}
+\end{figure}
+"""
+        + ne_lines
+        + "\n"
+        + crossref_lines
+        + r"""
+\section{Method}
+Here we introduce """
+        + later_sym_uses
+        + r"""
+and TODO [Authors].
+\end{document}
+""",
+        encoding="utf-8",
+    )
+
+    sm_micros = "\n".join(f"\\subsection{{Micro {i}}}\\label{{sm:m{i}}}\nShort text." for i in range(44))
+    sm_tables = "\n".join(
+        f"\\begin{{table}}\\caption{{Comparison table {i}.}}\\label{{tab:comp{i}}}\\begin{{tabular}}{{cc}}A & B\\\\\\end{{tabular}}\\end{{table}}"
+        for i in range(24)
+    )
+    sm_hygiene = "\n".join(
+        f"Item {i}: TODO and [Authors] with Data Availability note." for i in range(34)
+    )
+    capped_sm = tmp_path / "capped_sm.tex"
+    capped_sm.write_text(
+        "\\documentclass[aps,prl]{revtex4-2}\n\\begin{document}\n\\section{SM Root}\n"
+        + sm_micros
+        + "\n\\section{SM Tables and Notes}\n"
+        + sm_tables
+        + "\n"
+        + sm_hygiene
+        + "\n\\end{document}\n",
+        encoding="utf-8",
+    )
+
+    rep_cap, _ = scan_paper(capped_main, sm_tex=capped_sm)
+    ss = rep_cap.structure_summary
+
+    assert len(rep_cap.progressive_disclosure_clues["abstract_machinery_sentences"]) == 15
+    assert rep_cap.progressive_disclosure_clues["total_abstract_machinery_sentences"] == 18
+    assert ss["progressive_disclosure_machinery_hits"] == 18
+
+    assert len(rep_cap.notation_ergonomics_clues) == 60
+    assert ss["total_notation_ergonomics_clues"] > 60
+
+    assert len(rep_cap.figure_forward_spoilers) == 40
+    assert ss["total_figure_forward_spoilers"] >= 45
+
+    assert len(rep_cap.crossref_style_inventory["figure_style"]["minority_locations"]) == 30
+    assert ss["total_crossref_figure_minority_locations"] == 35
+    assert len(rep_cap.crossref_style_inventory["eqref_style"]["minority_locations"]) == 30
+    assert ss["total_crossref_eqref_minority_locations"] == 35
+
+    assert len(rep_cap.sm_structure_clues["micro_sections"]) == 40
+    assert all(m["title"] != "SM Root" for m in rep_cap.sm_structure_clues["micro_sections"])
+    assert ss["total_sm_micro_sections"] == 44
+    assert len(rep_cap.sm_structure_clues["comparison_tables"]) == 20
+    assert ss["total_comparison_tables"] == 24
+
+    assert len(rep_cap.hygiene_observations["draft_placeholders"]) == 30
+    assert ss["total_draft_placeholders"] > 30
+    assert len(rep_cap.hygiene_observations["cross_doc_prose_refs"]) == 30
+    assert rep_cap.hygiene_observations["total_cross_doc_prose_refs"] == 34
+    assert ss["dangling_cross_doc_refs"] == 34
+
+
 
 
 

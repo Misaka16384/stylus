@@ -606,6 +606,44 @@ def _format_build_check_human(report: BuildCheckReport) -> str:
                 f"  - {item.get('bundle_file')} older than {item.get('newer_source')} "
                 f"(lag={item.get('lag_seconds')}s)"
             )
+    hyg = report.hygiene_observations
+    if isinstance(hyg, dict) and (
+        hyg.get("total_draft_placeholders", 0) or hyg.get("total_cross_doc_prose_refs", 0)
+    ):
+        lines.append(
+            f"hygiene_observations (visibility lens): "
+            f"draft_placeholders={hyg.get('total_draft_placeholders', 0)} | "
+            f"cross_doc_prose_refs={hyg.get('total_cross_doc_prose_refs', 0)} "
+            f"(dangling={hyg.get('dangling_cross_doc_refs', 0)})"
+        )
+        for ph in (hyg.get("draft_placeholders") or ())[:5]:
+            lines.append(
+                f"  - [placeholder] {ph.get('pattern', '?')} ({ph.get('location', '?')})"
+            )
+        for cr in (hyg.get("cross_doc_prose_refs") or ())[:5]:
+            state = "found" if cr.get("target_heading_found") else "dangling"
+            lines.append(
+                f"  - [cross_doc_ref:{state}] {cr.get('target_section', '?')} ({cr.get('location', '?')})"
+            )
+    nav = report.combined_pdf_navigation
+    if isinstance(nav, dict):
+        oor = nav.get("out_of_range_links") or {}
+        oor_count = int(oor.get("count", 0)) if isinstance(oor, dict) else 0
+        lines.append(
+            f"combined_pdf_navigation (visibility lens): path={nav.get('path')} | "
+            f"exists={nav.get('exists')} | pages={nav.get('page_count', 0)} | "
+            f"bookmarks={nav.get('bookmark_count', 0)} "
+            f"(max_depth={nav.get('toc_max_depth', 0)}, invalid_toc={nav.get('invalid_toc_entries', 0)}) | "
+            f"goto={nav.get('valid_goto_links', 0)} | named={nav.get('named_links', 0)} | "
+            f"uri={nav.get('uri_links', 0)} | out_of_range={oor_count}"
+        )
+        for obs in nav.get("observations") or ():
+            lines.append(f"  - {obs}")
+        if isinstance(oor, dict):
+            for samp in (oor.get("samples") or ())[:5]:
+                lines.append(
+                    f"  - [out_of_range p.{samp.get('source_page', '?')}] {samp.get('detail', '')}"
+                )
     if report.suggested_render_pages:
         pages_str = ",".join(str(p) for p in report.suggested_render_pages)
         lines.append(f"suggested_render_pages: {pages_str}")
@@ -1042,6 +1080,81 @@ def scan_paper_cmd(
             typer.echo(f"  [FIG {fig.label or fig.line_no}] {'; '.join(fig.caption_issues)}")
         if fig.pdf_sync_issues:
             typer.echo(f"  [FIG_SYNC {fig.label or fig.line_no}] {'; '.join(fig.pdf_sync_issues[:3])}")
+    if report.figure_forward_spoilers:
+        total_ffs = int(ss.get("total_figure_forward_spoilers", len(report.figure_forward_spoilers)))
+        typer.echo(f"  [VIS:FIGURE_FORWARD_SPOILERS] {total_ffs} clue(s):")
+        for sp in report.figure_forward_spoilers[:5]:
+            typer.echo(
+                f"    - {sp.get('figure_label', '?')} ({sp.get('kind', '?')}): "
+                f"{sp.get('item', '?')} (fig_ref={sp.get('fig_ref_sec', '?')}, def={sp.get('sym_def_sec', '?')})"
+            )
+    pd_clues = report.progressive_disclosure_clues
+    if isinstance(pd_clues, dict) and pd_clues:
+        total_mach = int(
+            pd_clues.get(
+                "total_abstract_machinery_sentences",
+                len(pd_clues.get("abstract_machinery_sentences") or ()),
+            )
+        )
+        ov = pd_clues.get("term_overlap") or {}
+        if total_mach or any(ov.get(k, 0) for k in ("abstract_intro_overlap_count", "intro_method_overlap_count", "abstract_method_overlap_count")):
+            typer.echo(
+                f"  [VIS:PROGRESSIVE_DISCLOSURE] abstract_machinery={total_mach}, "
+                f"overlap(abs∩intro={ov.get('abstract_intro_overlap_count', 0)}, "
+                f"intro∩method={ov.get('intro_method_overlap_count', 0)}, "
+                f"abs∩method={ov.get('abstract_method_overlap_count', 0)})"
+            )
+            for hit in (pd_clues.get("abstract_machinery_sentences") or ())[:3]:
+                cues = ", ".join(hit.get("cues") or ())
+                typer.echo(f"    - {hit.get('location', '?')} [{cues}]: {hit.get('excerpt', '')}")
+    if report.notation_ergonomics_clues:
+        total_ne = int(ss.get("total_notation_ergonomics_clues", len(report.notation_ergonomics_clues)))
+        counts_ne = ss.get("notation_ergonomics_counts") or {}
+        counts_str = ", ".join(f"{k}={v}" for k, v in sorted(counts_ne.items()) if v)
+        typer.echo(
+            f"  [VIS:NOTATION_ERGONOMICS] {total_ne} clue(s)"
+            + (f" ({counts_str})" if counts_str else "")
+        )
+        for clue in report.notation_ergonomics_clues[:5]:
+            typer.echo(
+                f"    - {clue.get('kind', '?')} at {clue.get('location', '?')}: {clue.get('snippet', '')}"
+            )
+    cs_inv = report.crossref_style_inventory
+    if isinstance(cs_inv, dict) and cs_inv:
+        fs = cs_inv.get("figure_style") or {}
+        es = cs_inv.get("eqref_style") or {}
+        si = fs.get("sentence_initial") or {}
+        ms = fs.get("mid_sentence") or {}
+        eq_counts = es.get("counts") or {}
+        if any(si.values()) or any(ms.values()) or any(eq_counts.values()):
+            typer.echo(
+                f"  [VIS:CROSSREF_STYLE] Fig(init: Figure={si.get('Figure', 0)}/Fig.={si.get('Fig.', 0)}, "
+                f"mid: Figure={ms.get('Figure', 0)}/Fig.={ms.get('Fig.', 0)}, "
+                f"minority={fs.get('total_minority_locations', 0)}) | "
+                f"eqref(dominant={es.get('dominant_variant') or 'none'}, "
+                f"minority={es.get('total_minority_locations', 0)})"
+            )
+    smc = report.sm_structure_clues
+    if isinstance(smc, dict) and smc.get("checked"):
+        typer.echo(
+            f"  [VIS:SM_STRUCTURE] subsubsections={smc.get('subsubsection_count', 0)}, "
+            f"micro_sections(<150w)={smc.get('total_micro_sections', 0)}, "
+            f"comparison_tables={smc.get('total_comparison_tables', 0)}"
+        )
+    hyg = report.hygiene_observations
+    if isinstance(hyg, dict) and (
+        hyg.get("total_draft_placeholders", 0) or hyg.get("total_cross_doc_prose_refs", 0)
+    ):
+        typer.echo(
+            f"  [VIS:HYGIENE] draft_placeholders={hyg.get('total_draft_placeholders', 0)}, "
+            f"cross_doc_prose_refs={hyg.get('total_cross_doc_prose_refs', 0)} "
+            f"(dangling={hyg.get('dangling_cross_doc_refs', 0)})"
+        )
+        for ph in (hyg.get("draft_placeholders") or ())[:3]:
+            typer.echo(f"    - placeholder {ph.get('pattern', '?')} at {ph.get('location', '?')}")
+        for cr in (hyg.get("cross_doc_prose_refs") or ())[:3]:
+            st = "found" if cr.get("target_heading_found") else "dangling"
+            typer.echo(f"    - prose_ref '{cr.get('target_section', '?')}' ({st}) at {cr.get('location', '?')}")
     if exported_path:
         typer.echo(f"exported context: {exported_path}")
 
@@ -1143,6 +1256,13 @@ def check_build_cmd(
             help="Maximum compilation timeout in seconds when --run-build is set.",
         ),
     ] = 120,
+    combined_pdf: Annotated[
+        Optional[Path],
+        typer.Option(
+            "--combined-pdf",
+            help="Optional path to a combined Main+SM PDF to inspect bookmarks and internal links (Visibility Lens only).",
+        ),
+    ] = None,
     as_json: Annotated[
         bool,
         typer.Option(
@@ -1180,6 +1300,7 @@ def check_build_cmd(
             overfull_threshold_pt=overfull_pt,
             page_limit=page_limit,
             timeout_seconds=timeout,
+            combined_pdf=combined_pdf,
         )
     except ValueError as exc:
         typer.echo(f"Error: {exc}", err=True)

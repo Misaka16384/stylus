@@ -16,6 +16,7 @@ Designed to catch typesetting & build regressions after rewriting:
 
 from __future__ import annotations
 
+import importlib
 import platform
 import re
 import shutil
@@ -24,6 +25,7 @@ from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any
 
+from asr.manuscript_audits import audit_hygiene_for_build
 from asr.masker import _scan_balanced
 
 SUPPORTED_ENGINES: tuple[str, ...] = ("latexmk", "pdflatex", "xelatex", "lualatex")
@@ -117,6 +119,8 @@ class BuildCheckReport:
     suggested_render_pages: list[int] = field(default_factory=list)
     external_ref_issues: list[dict[str, Any]] = field(default_factory=list)
     stale_submission_bundles: list[dict[str, Any]] = field(default_factory=list)
+    hygiene_observations: dict[str, Any] | None = None
+    combined_pdf_navigation: dict[str, Any] | None = None
     status: str = "ok"  # "ok" | "warnings" | "failed" | "log_missing" | "engine_missing"
 
     def to_dict(self) -> dict[str, Any]:
@@ -1030,16 +1034,191 @@ def _check_submission_freshness(tex_path: Path) -> list[dict[str, Any]]:
     return stale
 
 
-def _attach_project_checks(report: BuildCheckReport, tex: Path) -> BuildCheckReport:
-    """Populate external-ref and submission-freshness checks on `report` when `tex` exists."""
-    if not tex.is_file():
-        return report
-    report.external_ref_issues = _check_external_refs(tex)
-    report.stale_submission_bundles = _check_submission_freshness(tex)
-    if report.status == "ok" and (
-        report.external_ref_issues or report.stale_submission_bundles
-    ):
-        report.status = "warnings"
+def _import_pymupdf() -> Any | None:
+    """Lazily import `pymupdf` (preferred, warning-free) with `fitz` fallback."""
+    for mod_name in ("pymupdf", "fitz"):
+        try:
+            return importlib.import_module(mod_name)
+        except Exception:
+            continue
+    return None
+
+
+def _is_strict_int(val: Any) -> bool:
+    return isinstance(val, int) and not isinstance(val, bool)
+
+
+def inspect_combined_pdf_navigation(pdf_path: str | Path) -> dict[str, Any]:
+    """Inspect a combined PDF's TOC bookmarks and internal/external links (Visibility Lens only).
+
+    Gracefully handles missing files, directories, missing PyMuPDF, and corrupt PDFs without raising.
+    Never emits pass/fail verdicts.
+    """
+    p = Path(pdf_path)
+    base: dict[str, Any] = {
+        "path": str(p),
+        "exists": False,
+        "page_count": 0,
+        "bookmark_count": 0,
+        "toc_max_depth": 0,
+        "invalid_toc_entries": 0,
+        "valid_goto_links": 0,
+        "named_links": 0,
+        "uri_links": 0,
+        "out_of_range_links": {
+            "count": 0,
+            "samples": [],
+        },
+        "observations": [],
+    }
+    if not p.is_file():
+        base["observations"] = [f"Combined PDF file not found: {p}"]
+        return base
+
+    base["exists"] = True
+    pymupdf_mod = _import_pymupdf()
+    if pymupdf_mod is None:
+        base["observations"] = [
+            "PyMuPDF (`pymupdf` / `fitz`) is not installed; combined PDF navigation check skipped."
+        ]
+        return base
+
+    doc = None
+    try:
+        doc = pymupdf_mod.open(str(p))
+        page_count = len(doc)
+        base["page_count"] = page_count
+
+        toc_raw = doc.get_toc(simple=True)
+        toc = toc_raw if isinstance(toc_raw, list) else []
+        bookmark_count = len(toc)
+        toc_max_depth = 0
+        invalid_toc_entries = 0
+
+        for entry in toc:
+            if not isinstance(entry, (list, tuple)):
+                invalid_toc_entries += 1
+                continue
+            if len(entry) >= 1 and _is_strict_int(entry[0]) and entry[0] > toc_max_depth:
+                toc_max_depth = entry[0]
+            if len(entry) < 3:
+                invalid_toc_entries += 1
+                continue
+            toc_pg = entry[2]
+            if not _is_strict_int(toc_pg) or not (1 <= toc_pg <= page_count):
+                invalid_toc_entries += 1
+
+        link_goto = getattr(pymupdf_mod, "LINK_GOTO", 1)
+        link_uri = getattr(pymupdf_mod, "LINK_URI", 2)
+        link_named = getattr(pymupdf_mod, "LINK_NAMED", 4)
+
+        valid_goto_links = 0
+        named_links = 0
+        uri_links = 0
+        out_of_range_count = 0
+        out_of_range_samples: list[dict[str, Any]] = []
+
+        for page_idx in range(1, page_count + 1):
+            page = doc[page_idx - 1]
+            links_raw = page.get_links()
+            links = links_raw if isinstance(links_raw, list) else []
+            for lnk in links:
+                if not isinstance(lnk, dict):
+                    continue
+                kind = lnk.get("kind")
+                if kind == link_goto:
+                    pg = lnk.get("page")
+                    if _is_strict_int(pg) and 0 <= pg < page_count:
+                        valid_goto_links += 1
+                    else:
+                        out_of_range_count += 1
+                        if len(out_of_range_samples) < 10:
+                            target_page = (pg + 1) if _is_strict_int(pg) else None
+                            detail = (
+                                f"LINK_GOTO target page {target_page} out of bounds for 1..{page_count}."
+                                if target_page is not None
+                                else f"LINK_GOTO missing/non-integer target page ({pg!r})."
+                            )
+                            out_of_range_samples.append(
+                                {
+                                    "source_page": page_idx,
+                                    "kind": "LINK_GOTO",
+                                    "target_page": target_page,
+                                    "detail": detail,
+                                }
+                            )
+                elif kind == link_named:
+                    named_links += 1
+                elif kind == link_uri:
+                    uri_links += 1
+
+        observations: list[str] = []
+        if bookmark_count == 0:
+            observations.append(
+                "Combined PDF has 0 bookmarks/outline entries (characteristic of naive insert_pdf() "
+                "concatenation stripping the document outline)."
+            )
+        if invalid_toc_entries > 0:
+            observations.append(
+                f"Combined PDF has {invalid_toc_entries} invalid/out-of-range TOC bookmark entry(ies)."
+            )
+        if valid_goto_links == 0:
+            observations.append(
+                "Combined PDF has 0 valid internal LINK_GOTO links (internal cross-references/hyperlinks "
+                "may have been stripped or flattened)."
+            )
+        if out_of_range_count > 0:
+            observations.append(
+                f"Combined PDF has {out_of_range_count} out-of-range LINK_GOTO link(s)."
+            )
+        if not observations:
+            observations.append(
+                f"Combined PDF navigation intact: {page_count} page(s), {bookmark_count} bookmark(s) "
+                f"(max depth {toc_max_depth}), {valid_goto_links} valid LINK_GOTO link(s)."
+            )
+
+        base["bookmark_count"] = bookmark_count
+        base["toc_max_depth"] = toc_max_depth
+        base["invalid_toc_entries"] = invalid_toc_entries
+        base["valid_goto_links"] = valid_goto_links
+        base["named_links"] = named_links
+        base["uri_links"] = uri_links
+        base["out_of_range_links"] = {
+            "count": out_of_range_count,
+            "samples": out_of_range_samples,
+        }
+        base["observations"] = observations
+        return base
+    except Exception as exc:
+        base["observations"] = [f"Failed to inspect combined PDF navigation: {exc}"]
+        return base
+    finally:
+        if doc is not None:
+            try:
+                doc.close()
+            except Exception:
+                pass
+
+
+def _attach_project_checks(
+    report: BuildCheckReport,
+    tex: Path,
+    *,
+    combined_pdf: str | Path | None = None,
+) -> BuildCheckReport:
+    """Populate external-ref, submission-freshness, hygiene, and combined PDF navigation checks."""
+    if tex.is_file():
+        report.external_ref_issues = _check_external_refs(tex)
+        report.stale_submission_bundles = _check_submission_freshness(tex)
+        if report.status == "ok" and (
+            report.external_ref_issues or report.stale_submission_bundles
+        ):
+            report.status = "warnings"
+        # Visibility Lens only: NEVER degrades `compiled_ok` or `status`.
+        report.hygiene_observations = audit_hygiene_for_build(tex)
+    if combined_pdf is not None:
+        # Visibility Lens only: NEVER degrades `compiled_ok` or `status`.
+        report.combined_pdf_navigation = inspect_combined_pdf_navigation(combined_pdf)
     return report
 
 
@@ -1051,6 +1230,7 @@ def check_latex_build(
     overfull_threshold_pt: float = 5.0,
     page_limit: int | None = None,
     timeout_seconds: int = 120,
+    combined_pdf: str | Path | None = None,
 ) -> BuildCheckReport:
     """Check a LaTeX `.log` file directly or compile `tex_path` first and analyze its `.log`."""
     tex = Path(tex_path).resolve()
@@ -1072,6 +1252,7 @@ def check_latex_build(
                     status="log_missing",
                 ),
                 tex,
+                combined_pdf=combined_pdf,
             )
         log_text = _read_log_text(log)
         return _attach_project_checks(
@@ -1085,6 +1266,7 @@ def check_latex_build(
                 return_code=None,
             ),
             tex,
+            combined_pdf=combined_pdf,
         )
 
     selected_engine = detect_latex_engine(engine)
@@ -1103,6 +1285,7 @@ def check_latex_build(
                 status="engine_missing",
             ),
             tex,
+            combined_pdf=combined_pdf,
         )
 
     cmd = _build_engine_command(selected_engine, tex.name)
@@ -1135,7 +1318,7 @@ def check_latex_build(
                 report.errors.append(timeout_msg)
             report.compiled_ok = False
             report.status = "failed"
-            return _attach_project_checks(report, tex)
+            return _attach_project_checks(report, tex, combined_pdf=combined_pdf)
         return _attach_project_checks(
             BuildCheckReport(
                 tex_path=str(tex),
@@ -1151,6 +1334,7 @@ def check_latex_build(
                 status="failed",
             ),
             tex,
+            combined_pdf=combined_pdf,
         )
     except OSError as exc:
         return _attach_project_checks(
@@ -1168,6 +1352,7 @@ def check_latex_build(
                 status="failed",
             ),
             tex,
+            combined_pdf=combined_pdf,
         )
 
     if log.is_file():
@@ -1182,6 +1367,7 @@ def check_latex_build(
                 return_code=proc.returncode,
             ),
             tex,
+            combined_pdf=combined_pdf,
         )
 
     if proc.returncode == 0:
@@ -1199,6 +1385,7 @@ def check_latex_build(
                 status="log_missing",
             ),
             tex,
+            combined_pdf=combined_pdf,
         )
 
     combined_output = "\n".join(part for part in (proc.stdout, proc.stderr) if part).strip()
@@ -1220,7 +1407,7 @@ def check_latex_build(
             report.errors.append(last_line)
         report.compiled_ok = False
         report.status = "failed"
-        return _attach_project_checks(report, tex)
+        return _attach_project_checks(report, tex, combined_pdf=combined_pdf)
 
     return _attach_project_checks(
         BuildCheckReport(
@@ -1237,4 +1424,5 @@ def check_latex_build(
             status="failed",
         ),
         tex,
+        combined_pdf=combined_pdf,
     )

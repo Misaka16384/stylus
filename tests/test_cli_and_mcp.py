@@ -1670,7 +1670,7 @@ def test_cli_version_help_panels_and_mcp_help() -> None:
 
     from asr import __version__
 
-    assert __version__ == "5.1.2"
+    assert __version__ == "5.2.0"
     expected_version = f"Stylus {__version__} (Comet-4.0-L-12B / Comet-4.0-B-12B)"
 
     for flag in ("--version", "-V"):
@@ -2868,6 +2868,9 @@ async def test_mcp_wave2c_yaml_tool_error_context_symbols_and_13_tool_signatures
     assert skel_params["strict_density"].default is False
     audit_params = inspect.signature(server.tools["audit_latex_rewrite"]).parameters
     assert audit_params["profile"].default == "auto"
+    build_params = inspect.signature(server.tools["check_latex_build"]).parameters
+    assert "combined_pdf" in build_params
+    assert build_params["combined_pdf"].default is None
 
     # 2) Malformed `.asr-rules.yaml` converts cleanly into `ToolError` (not raw yaml.YAMLError)
     bad_rules = tmp_path / "bad_rules.yaml"
@@ -2986,5 +2989,169 @@ async def test_mcp_wave2c_yaml_tool_error_context_symbols_and_13_tool_signatures
         await server.tools["audit_latex_rewrite"](
             original=orig_split, candidate=cand_merged, profile="bogus"
         )
+
+
+def test_cli_v52_scan_paper_no_json_and_check_build_combined_pdf(tmp_path: Path) -> None:
+    fitz = pytest.importorskip("pymupdf")
+
+    fig1_pdf = tmp_path / "fig1.pdf"
+    d1 = fitz.open()
+    d1.new_page().insert_text((72, 72), "Fig. 2 preview with SM S1 and \\Phi")
+    d1.save(str(fig1_pdf))
+    d1.close()
+
+    fig2_pdf = tmp_path / "fig2.pdf"
+    d2 = fitz.open()
+    d2.new_page().insert_text((72, 72), "Clean panel")
+    d2.save(str(fig2_pdf))
+    d2.close()
+
+    main_tex = tmp_path / "main.tex"
+    main_tex.write_text(
+        r"""
+\documentclass[aps,prl,twocolumn]{revtex4-2}
+\newcommand{\kwDual}{\mathrm{KW}}
+\begin{document}
+\begin{abstract}
+We construct the duality using an auxiliary chain and shallow circuit.
+\end{abstract}
+\maketitle
+\section{Introduction}
+We introduce KW duality $\kwDual$ and Figure~\ref{fig:one} shows the flow, while Fig.~\ref{fig:two} is later.
+Also consider Eq.~\eqref{eq:a} and [Eq.~\eqref{eq:a}] in the setup.
+\begin{figure}
+\includegraphics{fig1.pdf}
+\caption{Overview panel.}
+\label{fig:one}
+\end{figure}
+\section{Method}
+Here we define the flux $\Phi$ and present the explicit auxiliary chain construction.
+\begin{figure}
+\includegraphics{fig2.pdf}
+\caption{Second panel.}
+\label{fig:two}
+\end{figure}
+\end{document}
+""",
+        encoding="utf-8",
+    )
+    sm_tex = tmp_path / "supplement.tex"
+    sm_tex.write_text(
+        r"""
+\documentclass[aps,prl,onecolumn]{revtex4-2}
+\begin{document}
+\section{SM Micro}\label{sm:micro}
+\subsection{Sub}\label{sm:sub}
+\subsubsection{Deep}\label{sm:deep}
+Short text TODO here. See Data Availability in the main text.
+\begin{table}
+\caption{Comparison with prior work.}
+\label{tab:comp}
+\begin{tabular}{cc}
+A & B \\
+1 & 2 \\
+\end{tabular}
+\end{table}
+\end{document}
+""",
+        encoding="utf-8",
+    )
+
+    res_scan = runner.invoke(app, ["scan-paper", str(main_tex), "--sm", str(sm_tex), "--no-json"])
+    assert res_scan.exit_code == 0, res_scan.output
+    for marker in (
+        "[VIS:FIGURE_FORWARD_SPOILERS]",
+        "[VIS:PROGRESSIVE_DISCLOSURE]",
+        "[VIS:NOTATION_ERGONOMICS]",
+        "[VIS:CROSSREF_STYLE]",
+        "[VIS:SM_STRUCTURE]",
+        "[VIS:HYGIENE]",
+    ):
+        assert marker in res_scan.output, f"Missing {marker!r} in scan-paper --no-json output"
+
+    # Build a bookmarked+linked PDF and a stripped insert_pdf() PDF
+    good_pdf = tmp_path / "combined_good.pdf"
+    src = fitz.open()
+    p1 = src.new_page()
+    p1.insert_text((72, 72), "Main")
+    p2 = src.new_page()
+    p2.insert_text((72, 72), "SM")
+    src[0].insert_link({"kind": fitz.LINK_GOTO, "from": fitz.Rect(72, 80, 140, 100), "page": 1})
+    src[0].insert_link({"kind": fitz.LINK_URI, "from": fitz.Rect(72, 110, 180, 130), "uri": "https://example.org"})
+    src.set_toc([[1, "Main", 1], [1, "Supplement", 2]])
+    src.save(str(good_pdf))
+
+    stripped_pdf = tmp_path / "combined_stripped.pdf"
+    dst = fitz.open()
+    dst.insert_pdf(src)
+    dst.save(str(stripped_pdf))
+    dst.close()
+    src.close()
+
+    (tmp_path / "main.log").write_text(
+        "[1]\n[2]\nOutput written on main.pdf (2 pages, 50000 bytes).\n",
+        encoding="utf-8",
+    )
+
+    res_good_json = runner.invoke(
+        app,
+        ["check-build", str(main_tex), "--combined-pdf", str(good_pdf), "--json"],
+    )
+    assert res_good_json.exit_code == 0, res_good_json.output
+    d_good = json.loads(res_good_json.output)
+    assert d_good["status"] == "ok"
+    assert d_good["compiled_ok"] is True
+    assert d_good["combined_pdf_navigation"]["bookmark_count"] == 2
+    assert d_good["combined_pdf_navigation"]["valid_goto_links"] == 1
+    assert d_good["combined_pdf_navigation"]["uri_links"] == 1
+    assert d_good["hygiene_observations"]["total_draft_placeholders"] >= 1
+
+    res_stripped_human = runner.invoke(
+        app,
+        ["check-build", str(main_tex), "--combined-pdf", str(stripped_pdf), "--no-json"],
+    )
+    assert res_stripped_human.exit_code == 0, res_stripped_human.output
+    assert "status: ok" in res_stripped_human.output
+    assert "hygiene_observations (visibility lens):" in res_stripped_human.output
+    assert "combined_pdf_navigation (visibility lens):" in res_stripped_human.output
+    assert "bookmarks=0" in res_stripped_human.output
+
+
+@pytest.mark.asyncio
+async def test_mcp_check_latex_build_combined_pdf_and_non_downgrade(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    fitz = pytest.importorskip("pymupdf")
+    _install_fake_mcp_modules(monkeypatch, variant="v2")
+    server = build_mcp_server()
+    assert len(server.tools) == 13
+    assert set(server.tools.keys()) == EXPECTED_MCP_TOOLS
+
+    tex_file = tmp_path / "paper.tex"
+    tex_file.write_text(
+        "\\documentclass{revtex4-2}\\begin{document}Draft TODO [Authors]\\end{document}\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "paper.log").write_text(
+        "[1]\nOutput written on paper.pdf (1 page, 24000 bytes).\n",
+        encoding="utf-8",
+    )
+    stripped_pdf = tmp_path / "merged.pdf"
+    doc = fitz.open()
+    doc.new_page().insert_text((72, 72), "Merged page without bookmarks")
+    doc.save(str(stripped_pdf))
+    doc.close()
+
+    raw = await server.tools["check_latex_build"](
+        tex_path=str(tex_file),
+        run_build=False,
+        combined_pdf=str(stripped_pdf),
+    )
+    data = json.loads(raw)
+    assert data["status"] == "ok"
+    assert data["compiled_ok"] is True
+    assert data["hygiene_observations"]["total_draft_placeholders"] == 2
+    assert data["combined_pdf_navigation"]["exists"] is True
+    assert data["combined_pdf_navigation"]["bookmark_count"] == 0
 
 

@@ -15,6 +15,7 @@ from asr.build_check import (
     OverfullBox,
     check_latex_build,
     detect_latex_engine,
+    inspect_combined_pdf_navigation,
     parse_latex_log,
 )
 
@@ -793,3 +794,178 @@ def test_stale_submission_bundles_detected_with_utime(tmp_path: Path) -> None:
     assert by_bundle["submission/figures/fig1.pdf"]["newer_source"] == "figures/fig1.pdf"
     assert by_bundle["submission/figures/fig2.pdf"]["newer_source"] == "figures/fig2.pdf"
     assert by_bundle["submission/figures/fig2.pdf"]["lag_seconds"] == pytest.approx(90.0, abs=0.1)
+
+
+def test_inspect_combined_pdf_navigation_good_vs_stripped_directory_missing_corrupt_and_out_of_range(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    fitz = pytest.importorskip("pymupdf")
+
+    # 1. Synthetic PDF WITH multi-level bookmarks + LINK_GOTO + LINK_URI
+    good_pdf = tmp_path / "good_combined.pdf"
+    src = fitz.open()
+    p1 = src.new_page()
+    p1.insert_text((72, 72), "Main Text")
+    p2 = src.new_page()
+    p2.insert_text((72, 72), "Supplemental Material")
+    src[0].insert_link({"kind": fitz.LINK_GOTO, "from": fitz.Rect(72, 90, 160, 110), "page": 1})
+    src[0].insert_link({"kind": fitz.LINK_URI, "from": fitz.Rect(72, 120, 200, 140), "uri": "https://example.org"})
+    src.set_toc([[1, "Main", 1], [2, "Section I", 1], [1, "Supplement", 2]])
+    src.save(str(good_pdf))
+
+    nav_good = inspect_combined_pdf_navigation(good_pdf)
+    assert nav_good["exists"] is True
+    assert nav_good["page_count"] == 2
+    assert nav_good["bookmark_count"] == 3
+    assert nav_good["toc_max_depth"] == 2
+    assert nav_good["invalid_toc_entries"] == 0
+    assert nav_good["valid_goto_links"] == 1
+    assert nav_good["uri_links"] == 1
+    assert nav_good["out_of_range_links"] == {"count": 0, "samples": []}
+    assert any("intact" in obs.lower() for obs in nav_good["observations"])
+
+    # 2. Synthetic stripped PDF produced via naive PyMuPDF `insert_pdf()` concatenation
+    stripped_pdf = tmp_path / "stripped_combined.pdf"
+    dst = fitz.open()
+    dst.insert_pdf(src)
+    dst.save(str(stripped_pdf))
+    dst.close()
+    src.close()
+
+    nav_stripped = inspect_combined_pdf_navigation(stripped_pdf)
+    assert nav_stripped["exists"] is True
+    assert nav_stripped["page_count"] == 2
+    assert nav_stripped["bookmark_count"] == 0
+    assert nav_stripped["toc_max_depth"] == 0
+    assert any("0 bookmarks" in obs for obs in nav_stripped["observations"])
+
+    # 3. Directory path (`is_file()` false -> exists: False), missing file, corrupt bytes
+    dir_path = tmp_path / "pdf_dir"
+    dir_path.mkdir()
+    nav_dir = inspect_combined_pdf_navigation(dir_path)
+    assert nav_dir["exists"] is False
+    assert nav_dir["page_count"] == 0
+    assert any("not found" in obs.lower() for obs in nav_dir["observations"])
+
+    nav_missing = inspect_combined_pdf_navigation(tmp_path / "absent.pdf")
+    assert nav_missing["exists"] is False
+    assert nav_missing["page_count"] == 0
+
+    corrupt_pdf = tmp_path / "corrupt.pdf"
+    corrupt_pdf.write_bytes(b"%PDF-1.4\n%%EOF\n")
+    nav_corrupt = inspect_combined_pdf_navigation(corrupt_pdf)
+    assert nav_corrupt["exists"] is True
+    assert nav_corrupt["page_count"] == 0
+    assert any("failed" in obs.lower() for obs in nav_corrupt["observations"])
+
+    # 4. Out-of-range LINK_GOTO links & invalid TOC entries (guarding bool/None/OOB values)
+    dummy_pdf = tmp_path / "oob.pdf"
+    dummy_pdf.write_bytes(b"%PDF-1.4\n")
+
+    class _FakePage:
+        def __init__(self, links: list[dict[str, Any]]) -> None:
+            self._links = links
+
+        def get_links(self) -> list[dict[str, Any]]:
+            return self._links
+
+    class _FakeDoc:
+        def __len__(self) -> int:
+            return 2
+
+        def get_toc(self, simple: bool = True) -> list[Any]:
+            assert simple is True
+            return [
+                [1, "Valid", 1],
+                [2, "Out of range", 99],
+                [True, "Bool page", True],  # bool is subclass of int -> must be rejected
+                ["bad"],
+            ]
+
+        def __getitem__(self, idx: int) -> _FakePage:
+            if idx == 0:
+                return _FakePage(
+                    [
+                        {"kind": 1, "page": 1},        # valid (0-indexed page 1)
+                        {"kind": 1, "page": 5},        # out-of-range -> target_page 6
+                        {"kind": 1, "page": None},     # missing target page
+                        {"kind": 1, "page": True},     # bool target page -> rejected
+                        {"kind": 4, "name": "NextPage"},
+                        {"kind": 2, "uri": "https://example.org"},
+                    ]
+                )
+            return _FakePage([])
+
+        def close(self) -> None:
+            pass
+
+    class _FakePyMuPDF:
+        LINK_GOTO = 1
+        LINK_URI = 2
+        LINK_NAMED = 4
+
+        @staticmethod
+        def open(_path: str) -> _FakeDoc:
+            return _FakeDoc()
+
+    monkeypatch.setattr("asr.build_check._import_pymupdf", lambda: _FakePyMuPDF())
+    nav_oob = inspect_combined_pdf_navigation(dummy_pdf)
+    assert nav_oob["page_count"] == 2
+    assert nav_oob["bookmark_count"] == 4
+    assert nav_oob["toc_max_depth"] == 2
+    assert nav_oob["invalid_toc_entries"] == 3
+    assert nav_oob["valid_goto_links"] == 1
+    assert nav_oob["named_links"] == 1
+    assert nav_oob["uri_links"] == 1
+    assert nav_oob["out_of_range_links"]["count"] == 3
+    assert [s["target_page"] for s in nav_oob["out_of_range_links"]["samples"]] == [6, None, None]
+
+
+def test_check_latex_build_visibility_lens_never_downgrades_ok_status(tmp_path: Path) -> None:
+    fitz = pytest.importorskip("pymupdf")
+
+    main_tex = tmp_path / "main.tex"
+    main_tex.write_text(
+        r"""
+\documentclass[aps,prl]{revtex4-2}
+\begin{document}
+\section{Introduction}
+Draft by [Authors] with TODO item and [Grant] placeholder.
+% Commented out TODO should be ignored
+\end{document}
+""",
+        encoding="utf-8",
+    )
+    (tmp_path / "supplement.tex").write_text(
+        r"""
+\documentclass[aps,prl]{revtex4-2}
+\begin{document}
+\section{Details}
+See Data Availability in the main text.
+\end{document}
+""",
+        encoding="utf-8",
+    )
+    (tmp_path / "main.log").write_text(CLEAN_PRL_LOG, encoding="utf-8")
+
+    # 0-bookmark, 0-LINK_GOTO combined PDF
+    stripped_pdf = tmp_path / "combined_no_toc.pdf"
+    doc = fitz.open()
+    doc.new_page().insert_text((72, 72), "Page 1")
+    doc.save(str(stripped_pdf))
+    doc.close()
+
+    report = check_latex_build(
+        main_tex,
+        run_build=False,
+        page_limit=4,
+        combined_pdf=stripped_pdf,
+    )
+    assert report.compiled_ok is True
+    assert report.status == "ok"
+    assert report.hygiene_observations is not None
+    assert report.hygiene_observations["total_draft_placeholders"] == 3
+    assert report.hygiene_observations["dangling_cross_doc_refs"] == 1
+    assert report.combined_pdf_navigation is not None
+    assert report.combined_pdf_navigation["bookmark_count"] == 0
+    assert report.combined_pdf_navigation["valid_goto_links"] == 0

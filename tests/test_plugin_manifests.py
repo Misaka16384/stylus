@@ -132,7 +132,7 @@ def test_all_manifest_json_files_exist_and_parse(rel_path: str) -> None:
 
 def test_all_manifest_versions_match_package_and_pyproject() -> None:
     expected_version = asr.__version__
-    assert expected_version == "5.1.2"
+    assert expected_version == "5.2.0"
 
     pyproject = tomllib.loads((REPO_ROOT / "pyproject.toml").read_text(encoding="utf-8"))
     assert pyproject["project"]["version"] == expected_version
@@ -500,8 +500,11 @@ def test_readme_and_skill_relative_links_resolve() -> None:
 
 def test_stylus_skill_contains_phase15_focus_weight_and_boundary_protocol() -> None:
     skill_md = REPO_ROOT / "skills" / "stylus" / "SKILL.md"
+    ref_md = REPO_ROOT / "skills" / "stylus" / "references" / "cli_mcp_reference.md"
     body = _extract_skill_body(skill_md)
-    assert len(body.encode("utf-8")) <= 22_000
+    body_lf = body.replace("\r\n", "\n")
+    assert len(body_lf.encode("utf-8")) <= 22_000
+    ref_text = ref_md.read_text(encoding="utf-8")
 
     for tool_name in (
         "redraft_latex_paragraph",
@@ -521,8 +524,34 @@ def test_stylus_skill_contains_phase15_focus_weight_and_boundary_protocol() -> N
         "PDF_TEXT_VS_CAPTION_SYNC",
         "Layer V2",
         "PhysAnchor",
+        "PROGRESSIVE_DISCLOSURE_AUDIT",
+        "NOTATION_ERGONOMICS_CHECK",
+        "FIGURE_FORWARD_SPOILER",
+        "THEOREM_SELF_CONTAINMENT",
+        "MOTIVATION_BRIDGE_AND_RECIPE",
+        "CROSSREF_STYLE_UNIFORMITY",
+        "SM_HEADING_FRAGMENTATION",
+        "COMPARISON_TABLE_REVIEW",
+        "PLACEHOLDER_AND_DANGLING_PROSE_REF",
+        "--combined-pdf",
     )
     for marker in required_protocol_markers:
         assert marker in body, f"Protocol marker {marker!r} missing from skills/stylus/SKILL.md"
+
+    for v52_marker in (
+        "PROGRESSIVE_DISCLOSURE_AUDIT",
+        "NOTATION_ERGONOMICS_CHECK",
+        "FIGURE_FORWARD_SPOILER",
+        "THEOREM_SELF_CONTAINMENT",
+        "MOTIVATION_BRIDGE_AND_RECIPE",
+        "CROSSREF_STYLE_UNIFORMITY",
+        "SM_HEADING_FRAGMENTATION",
+        "COMPARISON_TABLE_REVIEW",
+        "PLACEHOLDER_AND_DANGLING_PROSE_REF",
+        "--combined-pdf",
+    ):
+        assert v52_marker in ref_text, (
+            f"v5.2.0 marker {v52_marker!r} missing from skills/stylus/references/cli_mcp_reference.md"
+        )
 
 

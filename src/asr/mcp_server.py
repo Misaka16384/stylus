@@ -792,8 +792,9 @@ def build_mcp_server(config_path: Path | None = None):
         overfull_threshold_pt: float = 5.0,
         page_limit: int | None = None,
         timeout_seconds: int = 120,
+        combined_pdf: str | None = None,
     ) -> str:
-        """Inspect a LaTeX `.log` file (or compile `tex_path` when `run_build=True`) for build errors, undefined refs/citations, multiply-defined labels, overfull hboxes, and page-limit regressions."""
+        """Inspect a LaTeX `.log` file (or compile `tex_path` when `run_build=True`) for build errors, undefined refs/citations, multiply-defined labels, overfull hboxes, page-limit regressions, hygiene observations, and optional `combined_pdf` bookmarks/links."""
         p_tex = Path(tex_path)
         if p_tex.is_dir():
             _fail(f"Expected a LaTeX file path but got a directory: {tex_path}")
@@ -818,6 +819,7 @@ def build_mcp_server(config_path: Path | None = None):
                 overfull_threshold_pt=overfull_threshold_pt,
                 page_limit=page_limit,
                 timeout_seconds=timeout_seconds,
+                combined_pdf=combined_pdf,
             )
         except (FileNotFoundError, OSError, ValueError, RuntimeError) as exc:
             _fail(f"Failed to check LaTeX build: {exc}")
