@@ -501,3 +501,79 @@ def test_strip_completion_markers_truncates_prev_end_skeleton_and_style_restarts
     clean = "We establish <MATH_1> in Sec.~II following <CITE_1>."
     assert strip_completion_markers(clean) == clean
 
+
+@pytest.mark.asyncio
+async def test_v512_strip_trailing_prev_end_echo_recovers_tier0_and_auto_redraft_drops_toxic_prev_end() -> None:
+    cfg = load_config()
+    prev_para = (
+        "Specifically, the exact entanglement spectrum exhibits robust twofold degeneracy "
+        "across every spatial cut of the cylinder geometry in Ref.~\\cite{prev2025}."
+    )
+    skeleton = "- Derive the correlation length bound $\\xi < 4$ for the edge modes in Ref.~\\cite{edge2026}."
+
+    # 1. Trailing verbatim/inert echo sentence appended AFTER completing all skeleton placeholders
+    #    is stripped deterministically -> immediate Tier-0 with zero redraft!
+    cand_with_tail_echo = (
+        "Building on this spectrum, we derive the correlation length bound <MATH_1> for the edge modes~<CITE_1>. "
+        "Specifically, the exact entanglement spectrum exhibits robust twofold degeneracy across every spatial cut in <CITE>."
+    )
+    backend1 = _CapturingBackend([cand_with_tail_echo])
+    resp1 = await draft_paragraph(
+        skeleton,
+        "prl",
+        cfg,
+        backend=backend1,
+        n=1,
+        prev_paragraph=prev_para,
+        auto_redraft=True,
+    )
+    assert resp1.tier0_count == 1
+    assert resp1.redraft_rounds_run == 0
+    assert resp1.candidates[0].fidelity_tier == 0
+    assert "stripped_prev_end_echo" in resp1.candidates[0].auto_repairs_applied
+    assert "<CITE>" not in resp1.candidates[0].unmasked_text
+    assert "\\xi < 4" in resp1.candidates[0].unmasked_text
+    assert "\\cite{edge2026}" in resp1.candidates[0].unmasked_text
+
+    # 2. When Round 1 still fails Tier-0 due to inline <EXPR> leak (cannot be tail-stripped),
+    #    auto-redraft automatically drops `### PREV_END` in Round 2 instead of looping!
+    class _TwoRoundBackend(InferenceBackend):
+        def __init__(self) -> None:
+            self.prompts: list[str] = []
+
+        async def generate_candidates(self, prompt, style, *, n=None, base_seed=42, max_tokens_override=None):
+            self.prompts.append(prompt)
+            if "### PREV_END\n" in prompt:
+                text = "Following <EXPR>, we derive the correlation length bound <MATH_1> for the edge modes~<CITE_1>."
+            else:
+                text = "We derive the correlation length bound <MATH_1> for the edge modes~<CITE_1>."
+            return [
+                RawCandidate(
+                    index=0,
+                    seed=base_seed,
+                    raw_text=text,
+                    cleaned_text=text,
+                    adapter_label=style.display_name,
+                )
+            ]
+
+    b2 = _TwoRoundBackend()
+    resp2 = await draft_paragraph(
+        skeleton,
+        "prl",
+        cfg,
+        backend=b2,
+        n=1,
+        prev_paragraph=prev_para,
+        auto_redraft=True,
+        max_redraft_rounds=1,
+    )
+    assert len(b2.prompts) == 2
+    assert "### PREV_END\n" in b2.prompts[0]
+    assert "### PREV_END\n" not in b2.prompts[1]
+    assert "prev_end_dropped" in (resp2.redraft_reason or "")
+    assert resp2.redraft_rounds_run == 1
+    assert resp2.tier0_count == 1
+    assert resp2.candidates[0].fidelity_tier == 0
+
+

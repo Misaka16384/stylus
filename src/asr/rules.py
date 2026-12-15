@@ -1256,6 +1256,14 @@ def extract_local_symbol_tokens(
         # 2. Greek letters with optional accent/subscript/superscript (\rho_*, \tilde{\alpha}_R)
         for gm in _LOCAL_GREEK_SUB_RE.finditer(inner):
             tok = re.sub(r"\s+", "", gm.group(1))
+            # Skip bare difference-operator `\Delta` directly prefixing another symbol (e.g. `\Delta E_{10}`, `\Delta S`)
+            if tok == "\\Delta":
+                after_delta = inner[gm.end() :].lstrip()
+                if re.match(
+                    r"^(?:[A-Za-z](?:_|\^|\b)|\\(?:mathcal|mathfrak|tilde|widetilde|hat|widehat|bar|overline)\b)",
+                    after_delta,
+                ):
+                    continue
             if tok not in known_exact:
                 tokens.append(tok)
 

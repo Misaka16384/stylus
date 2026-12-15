@@ -3,7 +3,7 @@
 > **Whole-Manuscript LaTeX Readability Reviewer & Fidelity-Tiered Style-First Drafting Engine for Theoretical Physics**
 > Powered by **Comet 4.0** (*COndensed Matter Exposition Transformer*) — **`Comet-4.0-L-12B`** (PRL) & **`Comet-4.0-B-12B`** (PRB/PRX)
 
-[![Release](https://img.shields.io/badge/release-v5.1.1-blue)](https://github.com/Misaka16384/stylus/releases)
+[![Release](https://img.shields.io/badge/release-v5.1.2-blue)](https://github.com/Misaka16384/stylus/releases)
 [![License](https://img.shields.io/badge/license-Apache--2.0-green)](LICENSE)
 [![Python](https://img.shields.io/badge/python-%3E%3D3.11-blue)](#installation--agent-plugin-setup)
 [![Platforms](https://img.shields.io/badge/platform-Windows%20%7C%20macOS%20%7C%20Linux-lightgrey)](#local-serving-quickstart-llama-server-multi-lora)
@@ -133,7 +133,7 @@ Install globally as a `uv` tool (works from any manuscript directory out of the 
 
 ```bash
 uv tool install git+https://github.com/Misaka16384/stylus.git
-stylus --version   # Stylus 5.1.1 (Comet-4.0-L-12B / Comet-4.0-B-12B)
+stylus --version   # Stylus 5.1.2 (Comet-4.0-L-12B / Comet-4.0-B-12B)
 stylus --help
 ```
 

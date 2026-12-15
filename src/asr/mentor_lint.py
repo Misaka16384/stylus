@@ -517,6 +517,11 @@ def extract_prose_parentheticals(masked_prose: str) -> list[str]:
             continue
         if _ACRONYM_DEF_PAREN_RE.match(inner):
             continue
+        # Exclude pure math/number placeholder parentheticals like `(<MATH_3>)` or `(<MATH_1>, <MATH_2>)`
+        if PLACEHOLDER_RE.search(inner):
+            non_ph = PLACEHOLDER_RE.sub(" ", inner)
+            if not re.search(r"[A-Za-z]{2,}", non_ph):
+                continue
         kept.append(inner)
     return kept
 

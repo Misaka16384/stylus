@@ -691,13 +691,87 @@ def _repair_latex_quote_balance(text: str) -> tuple[str, bool]:
     return ("".join(out) if changed else text), changed
 
 
+def strip_trailing_prev_end_echo(
+    masked_candidate: str,
+    masked_skeleton: str,
+    prev_end: str | None,
+) -> tuple[str, bool]:
+    """Safely strip trailing sentence(s) that verbatim-echo ``prev_end`` or leak inert ``### PREV_END`` tags.
+
+    Applies ONLY when:
+    - ``prev_end`` is non-empty and the candidate has >= 2 sentences;
+    - the trailing sentence contains ZERO numbered skeleton placeholders (``<MATH_k>``, etc.);
+    - the trailing sentence either contains an inert ``### PREV_END`` token (``<EXPR>``/``<CITE>``/...)
+      or shows strong verbatim overlap with ``prev_end`` (``count_prev_5gram_overlap >= 3``, or
+      >= 2 when >= 60% of its alphabetic content words come from ``prev_end``);
+    - the remaining prefix still preserves the exact skeleton placeholder multiset and is non-empty.
+    """
+    if not prev_end or not prev_end.strip() or not masked_candidate or not masked_candidate.strip():
+        return masked_candidate, False
+
+    from collections import Counter as _Counter
+    from asr.masker import extract_placeholders
+
+    skel_ph = _Counter(extract_placeholders(masked_skeleton))
+    prev_words = {w for w in _extract_alpha_words(prev_end) if len(w) >= 3}
+
+    work = masked_candidate.rstrip()
+    stripped_any = False
+
+    for _ in range(3):
+        # Find sentence boundaries while respecting abbreviations (Eq., Fig., Ref., Sec., etc.)
+        protected = ABBR_DOT_RE.sub(lambda m: m.group(0).replace(".", "\x00"), work)
+        splits = list(
+            re.finditer(
+                r"((?<=[.!?])(?:''|\"|\)|~?<CITE_[1-9]\d*>|~?<REF_[1-9]\d*>)*)\s+(?=[A-Z0-9(\[_`\"\\<])",
+                protected,
+            )
+        )
+        if not splits:
+            break
+        cut_pos = splits[-1].end(1)
+        prefix = work[:cut_pos].rstrip()
+        tail = work[splits[-1].end() :].strip()
+        if not prefix or not tail:
+            break
+        # Never strip any trailing sentence that carries a real skeleton placeholder
+        if PLACEHOLDER_RE.search(tail):
+            break
+
+        has_inert = INERT_PREV_TOKEN_RE.search(tail) is not None
+        ov5 = count_prev_5gram_overlap(tail, prev_end, masked_skeleton)
+        tail_words = [w for w in _extract_alpha_words(tail) if len(w) >= 3]
+        word_overlap_ratio = (
+            sum(1 for w in tail_words if w in prev_words) / len(tail_words)
+            if tail_words
+            else 0.0
+        )
+        is_verbatim_echo = ov5 >= 3 or (
+            ov5 >= 2 and len(tail_words) <= 25 and word_overlap_ratio >= 0.60
+        )
+        if not (has_inert or is_verbatim_echo):
+            break
+
+        if _Counter(extract_placeholders(prefix)) != skel_ph:
+            break
+
+        work = prefix
+        stripped_any = True
+
+    return (work if stripped_any else masked_candidate), stripped_any
+
+
 def apply_safe_auto_repairs(
     masked_candidate: str,
     masked_skeleton: str,
+    *,
+    prev_end: str | None = None,
 ) -> tuple[str, list[str]]:
     """Apply 100% deterministic, zero-risk repairs on a masked candidate before unmasking.
 
     Repairs applied (when triggered):
+    - ``stripped_prev_end_echo``: removes trailing sentence(s) that echo ``### PREV_END`` or
+      leak inert ``<EXPR>``/``<CITE>`` tokens while preserving 100% of skeleton placeholders.
     - ``dmath_spacing``: inserts a space between ``<DMATH_k>`` and an adjacent alphanumeric
       word while leaving punctuation (``,``, ``.``, ``;``, ``:``, ``)``) untouched.
     - ``latex_quote_balance``: closes mismatched `` ``...\" `` quotes with ``''`` while
@@ -709,6 +783,13 @@ def apply_safe_auto_repairs(
     """
     repaired = masked_candidate
     applied_tags: list[str] = []
+
+    # 0. stripped_prev_end_echo (only when `prev_end` is supplied and tail carries 0 skeleton placeholders)
+    if prev_end:
+        after_echo, echo_stripped = strip_trailing_prev_end_echo(repaired, masked_skeleton, prev_end)
+        if echo_stripped:
+            repaired = after_echo
+            applied_tags.append("stripped_prev_end_echo")
 
     # 1. dmath_spacing
     after_left = _DMATH_LEFT_GLUE_RE.sub(r"\1 \2", repaired)

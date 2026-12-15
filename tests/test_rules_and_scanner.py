@@ -1372,5 +1372,66 @@ across finite chains to summarize the main physical findings of our calculation 
     assert result_alerts[0]["novel_symbols_count"] == 5
 
 
+def test_v512_coined_priority_above_unpackable_delta_operator_and_unitary_role_noun(tmp_path: Path) -> None:
+    # 1. Even with 90 unpackable compounds across Main+SM, Top-15 coined_physics_term survives [:80] cap
+    #    and matches `structure_summary["emitted_coined_physics_terms"]`.
+    # 2. `via a unitary $W$` is recognized as a role-noun definition (zero suspect_undefined_symbols on W).
+    # 3. `|\Delta E_{10}|` does NOT split bare difference operator `\Delta` into a false once-used `\Delta`.
+    alpha_tags = [f"k{chr(97 + (i // 26))}{chr(97 + (i % 26))}" for i in range(90)]
+    sm_compounds = "\n".join(
+        f"In this step we apply a {tag}-twisted coupling." for tag in alpha_tags
+    )
+    main_tex = tmp_path / "main.tex"
+    main_tex.write_text(
+        r"""
+\documentclass[aps,prl,twocolumn]{revtex4-2}
+\begin{document}
+\section{Mechanism}
+We map the sector via a unitary $W$ and introduce \emph{braid-sector slicing} and \emph{edge-charge parity}.
+Later we check $W$ again and measure the energy drift $|\Delta E_{10}| \le 10^{-7}$ alongside the gap bound $\Delta > 0$? No, only $|\Delta E_{10}|$ appears once here.
+\end{document}
+""",
+        encoding="utf-8",
+    )
+    # Remove the extra standalone \Delta so only |\Delta E_{10}| appears
+    main_tex.write_text(
+        r"""
+\documentclass[aps,prl,twocolumn]{revtex4-2}
+\begin{document}
+\section{Mechanism}
+We map the sector via a unitary $W$ and introduce \emph{braid-sector slicing} and \emph{edge-charge parity}.
+Later we verify $W$ again and measure the ten-step drift $|\Delta E_{10}| \le 10^{-7}$ in our numerics.
+\end{document}
+""",
+        encoding="utf-8",
+    )
+    sm_tex = tmp_path / "supplement.tex"
+    sm_tex.write_text(
+        r"""
+\documentclass[aps,prl,onecolumn]{revtex4-2}
+\renewcommand{\thesection}{S\arabic{section}}
+\begin{document}
+\section{Auxiliary List}\label{sm:aux}
+"""
+        + sm_compounds
+        + "\n\\end{document}\n",
+        encoding="utf-8",
+    )
+
+    rep, _ = scan_paper(main_tex, sm_tex=sm_tex)
+    emitted_coined = [j for j in rep.jargon_findings if j.category == "coined_physics_term"]
+    assert len(emitted_coined) >= 2
+    assert rep.structure_summary["emitted_coined_physics_terms"] == len(emitted_coined)
+    assert len(rep.jargon_findings) <= 80
+
+    suspect_syms = {s.symbol for s in rep.suspect_undefined_symbols}
+    assert "W" not in suspect_syms
+
+    once_syms = {x.term for x in rep.once_used_symbols_or_terms if x.kind == "symbol"}
+    assert "\\Delta" not in once_syms
+    assert "E_{10}" in once_syms
+
+
+
 
 

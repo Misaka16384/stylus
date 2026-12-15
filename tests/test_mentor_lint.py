@@ -778,6 +778,31 @@ def test_concept_density_prl_setup_definition_stratification_and_std_math_ignore
     assert "prose_cognitive_load" in d_prose_setup["trigger_reasons"]
 
 
+def test_v512_pure_math_parentheticals_excluded_from_prose_parens_and_remediation() -> None:
+    from asr.density_remediation import build_density_remediation
+    from asr.mentor_lint import compute_concept_density, extract_prose_parentheticals
+    from asr.masker import mask_text
+
+    sample = (
+        r"We compare the bulk gap ($\Delta_0$) and correlation length ($\xi_1$, $\xi_2$) "
+        r"alongside the local coupling ($J_0$) with a real prose aside (chosen to keep open ends gapped) "
+        r"across the periodic spin chain."
+    )
+    mres = mask_text(sample, mask_numbers=True, preserve_comments=False)
+    prose_parens = extract_prose_parentheticals(mres.masked)
+    assert len(prose_parens) == 1
+    assert "chosen to keep open ends gapped" in prose_parens[0]
+
+    dens = compute_concept_density(sample, is_raw_latex=True, profile="prl_main")
+    assert dens["prose_paren_pairs"] == 1
+
+    rem = build_density_remediation(sample, is_raw_latex=True, profile="prl_main")
+    unpacked = rem.get("unpack_parentheticals") or []
+    assert len(unpacked) == 1
+    assert "chosen to keep open ends gapped" in unpacked[0]["snippet"]
+
+
+
 
 
 

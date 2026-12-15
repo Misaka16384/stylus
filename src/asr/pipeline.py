@@ -41,7 +41,7 @@ from asr.postprocess import (
     extract_skeleton_weights,
     inline_missing_premises_into_skeleton,
 )
-from asr.prompting import extract_prev_end, format_completion_prompt
+from asr.prompting import INERT_PREV_TOKEN_RE, extract_prev_end, format_completion_prompt
 from asr.validator import ValidationReport, prose_word_count, validate_candidate
 
 _VALID_SELECTION_MODES: frozenset[str] = frozenset({"style_first", "clean_first"})
@@ -364,7 +364,7 @@ def _evaluate_raw_candidates(
         cand_idx = index_offset + rc.index
         adapter_label = rc.adapter_label or style
         repaired_masked, auto_repairs = apply_safe_auto_repairs(
-            rc.cleaned_text, mask_res.masked
+            rc.cleaned_text, mask_res.masked, prev_end=prev_end or None
         )
         report: ValidationReport = validate_candidate(
             mask_res.masked,
@@ -892,6 +892,23 @@ async def draft_paragraph(
         else:
             redraft_reason = "tier0_count=0 (all candidates rejected)"
 
+        has_prev_bleed_or_leak = bool(prev_end) and (
+            any(
+                any(
+                    tag.startswith(("inert_prev_token_leak:", "prev_bleed_overlap:"))
+                    for tag in c.repair_needed
+                )
+                for c in passed
+            )
+            or any(
+                INERT_PREV_TOKEN_RE.search(r.raw_text) is not None
+                for r in rejected
+            )
+        )
+        redraft_prev_end = "" if has_prev_bleed_or_leak else prev_end
+        if has_prev_bleed_or_leak and "prev_end_dropped" not in redraft_reason:
+            redraft_reason = f"{redraft_reason}; prev_end_dropped"
+
         for round_num in range(2, 2 + max_redraft_rounds):
             active_mapping, active_skeleton = _resolve_active_round_context()
             missing_for_round = _extract_missing_premises_summary(
@@ -929,7 +946,7 @@ async def draft_paragraph(
                 max_words=max_words,
                 selection_mode=selection_mode,
                 mask_numbers=mask_numbers,
-                prev_end=prev_end,
+                prev_end=redraft_prev_end,
                 round_index=round_num,
                 index_offset=next_index_offset,
                 max_concurrent_candidates=max_concurrent_candidates,

@@ -177,13 +177,18 @@ _EXPLICIT_DEF_CUE_RE = re.compile(
     re.IGNORECASE,
 )
 
-# Role noun immediately preceding a math placeholder (e.g. `Hamiltonian $H$`, `length $L$`, `prime $p$`)
+# Role noun immediately preceding a math placeholder (e.g. `Hamiltonian $H$`, `unitary $W$`, `length $L$`, `prime $p$`)
 _ROLE_NOUN_BEFORE_RE = re.compile(
     r"\b(?:dimension|length|size|span|group|ring|algebra|hamiltonian|polynomial|"
     r"symmetry|duality|state|matrix|chain|lattice|space|index|invariant|parameter|"
     r"variable|exponent|prime|integer|field|gap|defect|sector|charge|phase|"
     r"bond|flux|string|circuit|map|action|profile|rule|order|temperature|energy|"
-    r"projector|subspace|manifold|torus|cylinder|ring|generator|charge|constant)\s*$",
+    r"projector|subspace|manifold|torus|cylinder|generator|constant|"
+    r"unitary|operator|isometry|involution|automorphism|homomorphism|isomorphism|"
+    r"observable|correlator|tensor|vector|functional|transformation|representation|"
+    r"gate|channel|eigenstate|eigenvalue|eigenvector|wavefunction|potential|"
+    r"coupling|interaction|density|entropy|fidelity|metric|measure|bound|scale|"
+    r"period|momentum|current|spin|qudit|qubit|twist|shift|module|ideal|kernel)\s*$",
     re.IGNORECASE,
 )
 
@@ -3573,10 +3578,10 @@ def scan_paper(
         "non_academic_jargon": 2,
         "internal_shorthand": 3,
         "vague_metaphor": 4,
-        "unpackable_compound": 5,
-        "coined_physics_term": 6,
+        "coined_physics_term": 5,
+        "unpackable_compound": 6,
     }
-    # Preserve confidence-ordered Top-15 ranking within `coined_physics_term`
+    # Preserve confidence-ordered Top-15 ranking within `coined_physics_term` ahead of bulk `unpackable_compound`
     jargon_findings = [
         item
         for _idx, item in sorted(
@@ -3589,6 +3594,9 @@ def scan_paper(
         )
     ]
     jargon_findings = jargon_findings[:80]
+    struct_summary["emitted_coined_physics_terms"] = sum(
+        1 for item in jargon_findings if item.category == "coined_physics_term"
+    )
 
     paragraph_load_alerts.sort(
         key=lambda a: (
