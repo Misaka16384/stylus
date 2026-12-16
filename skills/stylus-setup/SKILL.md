@@ -1,7 +1,7 @@
 ---
 name: stylus-setup
 description: >-
-  First-time onboarding and hardware triage for Stylus (v5.2.0): detect OS,
+  First-time onboarding and hardware triage for Stylus (v5.2.1): detect OS,
   GPU vendor/VRAM (NVIDIA CUDA, AMD/Intel Vulkan) or Apple Silicon RAM, llama-server
   devices & persistent calibrated config, Colab CLI, and installed coding agents; clarify
   that Phase 1 whole-manuscript review needs zero GPU; and guide the user step-by-step to
@@ -10,7 +10,7 @@ description: >-
 license: Apache-2.0
 compatibility: Requires Python >=3.11 and uv (or pip) for stylus CLI / stylus-mcp.
 ---
-# Stylus Setup (v5.2.0) — First-Time Onboarding & Hardware Triage
+# Stylus Setup (v5.2.1) — First-Time Onboarding & Hardware Triage
 
 Guide a first-time Stylus user from zero to productive in under a minute. Always detect the local environment first, lead with zero-GPU immediate value, and recommend the single best compute path for their hardware without dumping every backend at once.
 
@@ -69,7 +69,7 @@ Best when `gpu_vram_gb >= 8` (`gpu_vendor`: `nvidia` CUDA, or `amd` / `intel` Vu
    # Or download weights standalone:
    stylus download-models --quant auto
    ```
-   - Automatically selects `recommended_quant` (`IQ4_XS` for 8 GB GPU / 16 GB Apple Silicon, `Q4_K_M` for `>= 12 GB` GPU / `>= 24 GB` Mac), downloads & SHA-256-verifies **`Comet-4.0-L-12B`** & **`Comet-4.0-B-12B`** from GitHub Releases `v5.0.0` + **`google/gemma-4-12B` Base** GGUF (**CRITICAL: Base ONLY — never `gemma-4-12B-it`!**).
+   - Automatically selects `recommended_quant` (`IQ4_XS` for 8 GB GPU / 16 GB Apple Silicon, `Q4_K_M` for `>= 12 GB` GPU / `>= 24 GB` Mac), downloads & SHA-256-verifies **`Comet-4.0-L-12B`** & **`Comet-4.0-B-12B`** from the `v5.0.0` weights archive + **`google/gemma-4-12B` Base** GGUF (**CRITICAL: Base ONLY — never `gemma-4-12B-it`!**).
    - **Dual-GPU & 8 GB WDDM Safety:** Active calibration pins discrete `--device Vulkan0`/`CUDA0` on dual-GPU laptops and picks a safe `--n-gpu-layers` (default `36` on 8 GB Windows GPUs with 2 × 125 MiB LoRAs + 2-slot `q8_0` KV to avoid the 7.6× WDDM shared-memory swap cliff), saving absolute paths & profile to persistent config (`$STYLUS_CONFIG_DIR/config.json`, Antigravity `PLUGIN_DATA`, `%APPDATA%\stylus\config.json`, or `~/.config/stylus/config.json`).
 3. **Launch `llama-server` in 1 Command From Any Workspace:**
    ```bash
@@ -93,7 +93,7 @@ Best when the user has no qualifying local GPU and has a **Google AI Pro / Ultra
    ```bash
    stylus colab-serve start --gpu T4 --no-json   # or --gpu L4
    ```
-   - Defaults to fast datacenter download of SHA-256-verified **`Comet-4.0-L-12B`** & **`Comet-4.0-B-12B`** from GitHub Releases `v5.0.0` + **`google/gemma-4-12B` Base** GGUF directly onto Colab (no slow local upload unless `--prl-lora`/`--prb-lora` explicitly passed).
+   - Defaults to fast datacenter download of SHA-256-verified **`Comet-4.0-L-12B`** & **`Comet-4.0-B-12B`** from the `v5.0.0` weights archive + **`google/gemma-4-12B` Base** GGUF directly onto Colab (no slow local upload unless `--prl-lora`/`--prb-lora` explicitly passed).
 3. **Open Private Loopback Tunnel (second terminal):**
    ```bash
    stylus colab-serve tunnel [--transport auto|ssh|exec_bridge]
@@ -124,7 +124,7 @@ Best when the user has no qualifying local GPU and has a **Google AI Pro / Ultra
 - **Claude Code:** `claude plugin marketplace add Misaka16384/stylus && claude plugin install stylus@stylus-plugins`
 - **OpenAI Codex:** `codex plugin marketplace add Misaka16384/stylus`
 - **Gemini CLI:** `gemini extensions install https://github.com/Misaka16384/stylus`
-- **Cursor, GitHub Copilot, Windsurf, OpenCode or All Detected Agents (zero Node.js):** `stylus setup` or `stylus install-agent --agent auto --with-mcp` *(or via `uvx --from "git+https://github.com/Misaka16384/stylus.git" stylus setup`; native plugin installs report `managed_by_native_plugin` and skip duplicate loose files unless `--force` is passed)*.
+- **Cursor, GitHub Copilot, Windsurf, OpenCode or All Detected Agents (zero Node.js):** `stylus setup` or `stylus install-agent --agent auto --with-mcp` *(or via `uvx --refresh --from "git+https://github.com/Misaka16384/stylus.git" stylus setup`; pass `--native-plugin` to invoke `agy`/`claude`/`codex` directly when present, and existing native plugins report `managed_by_native_plugin` to avoid duplicate loose files)*.
 
 ---
 

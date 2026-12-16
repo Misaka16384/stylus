@@ -3000,6 +3000,13 @@ def setup_cmd(
             help="Install loose skill and MCP files even when a native plugin installation is already detected.",
         ),
     ] = False,
+    native_plugin: Annotated[
+        Optional[bool],
+        typer.Option(
+            "--native-plugin/--no-native-plugin",
+            help="Invoke available native plugin CLIs (`agy`, `claude`, `codex`) directly for user-scope installs instead of writing loose skill/MCP files (interactive mode prompts by default when available).",
+        ),
+    ] = None,
     calibrate: Annotated[
         bool,
         typer.Option(
@@ -3077,6 +3084,7 @@ def setup_cmd(
             download=download,
             dry_run=dry_run,
             force=force,
+            prefer_native_plugin=native_plugin,
             calibrate=calibrate,
             models_dir=models_dir,
             base_repo=base_repo,

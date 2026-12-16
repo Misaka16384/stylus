@@ -3,7 +3,7 @@
 > **Whole-Manuscript LaTeX Readability Reviewer & Fidelity-Tiered Style-First Drafting Engine for Theoretical Physics**
 > Powered by **Comet 4.0** (*COndensed Matter Exposition Transformer*) — **`Comet-4.0-L-12B`** (PRL) & **`Comet-4.0-B-12B`** (PRB/PRX)
 
-[![Release](https://img.shields.io/badge/release-v5.2.0-blue)](https://github.com/Misaka16384/stylus/releases)
+[![Release](https://img.shields.io/badge/release-v5.2.1-blue)](https://github.com/Misaka16384/stylus/releases/latest)
 [![License](https://img.shields.io/badge/license-Apache--2.0-green)](LICENSE)
 [![Python](https://img.shields.io/badge/python-%3E%3D3.11-blue)](#installation--agent-plugin-setup)
 [![Platforms](https://img.shields.io/badge/platform-Windows%20%7C%20macOS%20%7C%20Linux-lightgrey)](#local-serving-quickstart-llama-server-multi-lora)
@@ -17,36 +17,45 @@
 
 ## 30-Second Quickstart (First-Time Setup)
 
-**Option 0 (Easiest — Interactive First-Time Setup Wizard on Windows / macOS / Linux):**
+### Step 1 — Install as a Native Plugin (Recommended — 1 Command)
 
-```bash
-uvx --from "git+https://github.com/Misaka16384/stylus.git" stylus setup
-```
-
-Auto-detects your installed coding agents (respecting existing native plugins via `managed_by_native_plugin`), probes your GPU/VRAM (**NVIDIA CUDA**, **AMD/Intel Vulkan** via Windows DXGI / `vulkaninfo` / Linux DRM, or **Apple Silicon** unified memory) & `llama-server` / Colab CLI, actively enumerates `llama-server --list-devices` + runs a fast 10–15s `llama-bench` micro-calibration (pinning discrete `--device Vulkan0`/`CUDA0` on dual-GPU laptops and setting a safe `--n-gpu-layers`, e.g. `36` on 8 GB Windows GPUs to avoid the 7.6× WDDM swap cliff), downloads & SHA-256-verifies **`Comet-4.0-L-12B`** + **`Comet-4.0-B-12B`** + **`google/gemma-4-12B` Base** GGUF, and saves your absolute model paths & calibrated profile to persistent config so **`stylus serve`** works in 1 command from any paper workspace.
-
-Or follow the **2-Step Decision Matrix**:
-
-### Step 1 — Pick your Agent
-
-| Coding Agent | 1-Command Setup (Skill + MCP) |
+| Coding Agent | 1-Command Native Plugin Install (Skill + 13-Tool MCP) |
 |---|---|
 | **Google Antigravity** | `agy plugin install https://github.com/Misaka16384/stylus` |
 | **Claude Code** | `claude plugin marketplace add Misaka16384/stylus && claude plugin install stylus@stylus-plugins` |
 | **OpenAI Codex** | `codex plugin marketplace add Misaka16384/stylus` |
 | **Gemini CLI** | `gemini extensions install https://github.com/Misaka16384/stylus` |
-| **Cursor, GitHub Copilot, Windsurf, OpenCode & Any Agent** | `uvx --from "git+https://github.com/Misaka16384/stylus.git" stylus install-agent --agent auto --with-mcp` *(or `npx skills add Misaka16384/stylus`)* |
+| **Cursor, GitHub Copilot, Windsurf, OpenCode & Any Agent** | `uvx --refresh --from "git+https://github.com/Misaka16384/stylus.git" stylus install-agent --agent auto --with-mcp` *(or `npx skills add Misaka16384/stylus`)* |
 
-*(Inside your agent, invoke **`/stylus-setup`** for guided first-run hardware & model triage, or **`/stylus`** to review or draft immediately.)*
+After installing the plugin (reload/restart the Antigravity App once so **Stylus** appears under **Customizations -> Installed**), simply open your agent chat and run:
+- **`/stylus-setup`** — guided first-run hardware probe, GPU calibration, and Comet 4.0 model download; or
+- **`/stylus`** — immediate zero-GPU Phase 1 whole-manuscript LaTeX review.
+
+> [!IMPORTANT]
+> **Installing via an AI Coding Agent / Subagent?** Follow these 4 rules so you always install the latest plugin release (not old cached code or the weights-only tag):
+> 1. **Prefer the host agent's native plugin command above** (e.g., in Antigravity run `agy plugin install https://github.com/Misaka16384/stylus`) rather than running interactive `stylus setup` (which prompts on stdin and writes loose `skills/` + `mcp_config.json` files unless `--native-plugin` is passed).
+> 2. **Always install Stylus CODE from `main` or the latest release (`v5.2.1`) — NEVER `git checkout v5.0.0`!** GitHub Release `v5.0.0` is strictly the **shared Comet 4.0 weights archive** (`.gguf` LoRAs have not changed since `v5.0.0`, so newer `v5.1.x` / `v5.2.x` code releases intentionally attach 0 duplicate GGUF binaries).
+> 3. **Bypass stale `uv` caches on upgrades:** use `uvx --refresh --from "git+https://github.com/Misaka16384/stylus.git" ...` or `uv tool install --force --reinstall "git+https://github.com/Misaka16384/stylus.git"`.
+> 4. **Verify version before finishing:** confirm `agy plugin list` reports `stylus (enabled, 5.2.1)` and/or `stylus --version` reports `Stylus 5.2.1`.
 
 ### Step 2 — Pick your Compute Path
 
 | Your Hardware / Setup | How to Run | What You Get |
 |---|---|---|
 | **No GPU right now (Phase 1 Only)** | Ready immediately — run `/stylus` or `stylus scan-paper main.tex` | Whole-manuscript scan (Main + Appendix + SM), notation/acronym/jargon audit, figure legibility & `check-build` need **0 GPU**. |
-| **Local GPU (`>= 8 GB` NVIDIA CUDA or AMD/Intel Vulkan) or Apple Silicon Mac (`>= 16 GB`)** | `stylus setup` *(or `stylus download-models --quant auto` + `stylus serve`)* | Auto-detects discrete GPUs (`--device Vulkan0`/`CUDA0`), runs fast `llama-bench` micro-calibration (safe `--n-gpu-layers`, e.g. `36` on 8 GB Windows GPUs), downloads & SHA-256-verifies Comet 4.0 LoRAs + Base GGUF, and saves persistent config for 1-command **`stylus serve`** from any workspace. |
-| **No local GPU + Google AI Pro / Colab** | `stylus colab-serve start --gpu T4` → `stylus colab-serve tunnel` | Works on `google-colab-cli` `0.7.5` & `0.8.1+` (`colab new` + `colab exec`), defaults to fast datacenter download of `v5.0.0` Comet 4.0 LoRAs, and auto-falls back to a private loopback **`exec_bridge`** forwarder if SSH returns HTTP 403; stop with `stylus colab-serve stop` (`0.00 CU/hr`). |
+| **Local GPU (`>= 8 GB` NVIDIA CUDA or AMD/Intel Vulkan) or Apple Silicon Mac (`>= 16 GB`)** | `/stylus-setup` or `stylus setup` *(or `stylus download-models --quant auto` + `stylus serve`)* | Auto-detects discrete GPUs (`--device Vulkan0`/`CUDA0`), runs fast `llama-bench` micro-calibration (safe `--n-gpu-layers`, e.g. `36` on 8 GB Windows GPUs), downloads & SHA-256-verifies Comet 4.0 LoRAs + Base GGUF, and saves persistent config for 1-command **`stylus serve`** from any workspace. |
+| **No local GPU + Google AI Pro / Colab** | `stylus colab-serve start --gpu T4` → `stylus colab-serve tunnel` | Works on `google-colab-cli` `0.7.5` & `0.8.1+` (`colab new` + `colab exec`), defaults to fast datacenter download of Comet 4.0 LoRAs (hosted on the `v5.0.0` weights archive), and auto-falls back to a private loopback **`exec_bridge`** forwarder if SSH returns HTTP 403; stop with `stylus colab-serve stop` (`0.00 CU/hr`). |
 | **No local GPU + Free Hosted** | Hugging Face Spaces ZeroGPU ([`deploy/hf_space/README.md`](deploy/hf_space/README.md)) | Local masking keeps equations private as `<MATH_k>` (`stylus draft --backend hf_space --base-url ...`). |
+
+**Alternative — Interactive Terminal Setup Wizard (Windows / macOS / Linux):**
+
+```bash
+uvx --refresh --from "git+https://github.com/Misaka16384/stylus.git" stylus setup
+# Scripted non-interactive mode (automatically uses `agy`/`claude`/`codex` native plugin CLI when present):
+uvx --refresh --from "git+https://github.com/Misaka16384/stylus.git" stylus setup --non-interactive --native-plugin --backend phase1_only
+```
+
+Probes installed agents & native plugin CLIs (offering 1-command native plugin installation when `agy` / `claude` / `codex` is on `PATH`, and respecting existing native plugins via `managed_by_native_plugin`), detects GPU/VRAM (**NVIDIA CUDA**, **AMD/Intel Vulkan** via Windows DXGI / `vulkaninfo` / Linux DRM, or **Apple Silicon** unified memory) & `llama-server` / Colab CLI, runs active `llama-server --list-devices` + 10–15s `llama-bench` micro-calibration (pinning discrete `--device Vulkan0`/`CUDA0` and safe `--n-gpu-layers`, e.g. `36` on 8 GB Windows GPUs), optionally downloads & SHA-256-verifies **`Comet-4.0-L-12B`** + **`Comet-4.0-B-12B`** + **`google/gemma-4-12B` Base** GGUF, and saves persistent config so **`stylus serve`** works in 1 command from any paper workspace.
 
 ---
 
@@ -119,21 +128,21 @@ Choose either zero-clone one-command installer:
 2. **Via Built-In Python Setup Wizard or Agent Installer (zero Node.js, cross-platform Windows / macOS / Linux):**
 
    ```bash
-   # Guided first-time setup wizard (agents + GPU/Colab check + active calibration + optional model download):
-   uvx --from "git+https://github.com/Misaka16384/stylus.git" stylus setup
+   # Guided first-time setup wizard (agents + native plugin option + GPU/Colab check + active calibration + optional model download):
+   uvx --refresh --from "git+https://github.com/Misaka16384/stylus.git" stylus setup
 
    # Direct Skill (`/stylus` + `/stylus-setup`) + MCP installation:
-   uvx --from "git+https://github.com/Misaka16384/stylus.git" stylus install-agent --agent auto --with-mcp
+   uvx --refresh --from "git+https://github.com/Misaka16384/stylus.git" stylus install-agent --agent auto --with-mcp
    # Or target specific agents: --agent claude,antigravity,codex,cursor,copilot,windsurf,opencode,generic,all
    ```
 
 ### 2. Python CLI (`stylus` & legacy alias `asr`)
 
-Install globally as a `uv` tool (works from any manuscript directory out of the box):
+Install (or force-upgrade) globally as a `uv` tool from `main` (works from any manuscript directory out of the box):
 
 ```bash
-uv tool install git+https://github.com/Misaka16384/stylus.git
-stylus --version   # Stylus 5.2.0 (Comet-4.0-L-12B / Comet-4.0-B-12B)
+uv tool install --force --reinstall "git+https://github.com/Misaka16384/stylus.git"
+stylus --version   # Stylus 5.2.1 (Comet-4.0-L-12B / Comet-4.0-B-12B)
 stylus --help
 ```
 
@@ -204,7 +213,9 @@ Zero-clone MCP JSON config (paste into **Claude Code, Cursor, Antigravity, Codex
 
 ---
 
-## Comet 4.0 Model Weights (GitHub Releases `v5.0.0`)
+## Comet 4.0 Model Weights (Weights Archive on `v5.0.0`)
+
+> **Code vs. Weights Versioning:** Always install Stylus **code/plugin** from `main` or the [latest release (`v5.2.1`)](https://github.com/Misaka16384/stylus/releases/latest) — **never** check out tag `v5.0.0` for the CLI/plugin. The Comet 4.0 LoRA `.gguf` binaries have not changed since `v5.0.0` and stay hosted on `v5.0.0` as the shared weights archive.
 
 **Comet 4.0** (*COndensed Matter Exposition Transformer*) consists of lightweight `r=16` `f16` GGUF LoRA adapters trained on **`google/gemma-4-12B` Base** (**Apache-2.0 — Base ONLY, never `-it`!**) with Dimension-0 premise-fidelity RLAIF, prose-only punctuation alignment, and native `### PREV_END` cross-paragraph continuity, verified across 270 strict double-blind A/B items against `Comet-3.7-L` / `Comet-3.6-B`:
 
@@ -472,7 +483,8 @@ All CLI commands normalize UTF-8 and LF/CRLF line endings automatically across W
 stylus --version
 stylus --help
 stylus setup [--non-interactive] [--agent auto|...] [--backend auto|local|colab|hf_space|phase1_only] \
-  [--quant auto|Q4_K_M|IQ4_XS|Q3_K_M] [--with-mcp | --no-mcp] [--download | --no-download] [--force] [--dry-run] [--json]
+  [--quant auto|Q4_K_M|IQ4_XS|Q3_K_M] [--with-mcp | --no-mcp] [--native-plugin | --no-native-plugin] \
+  [--download | --no-download] [--force] [--dry-run] [--json]
 stylus download-models [--quant auto|Q4_K_M|IQ4_XS|Q3_K_M] [--dry-run] [--json]
 stylus serve [--preset default|12gb|8gb|apple-16gb|cpu] [--device Vulkan0] [--n-gpu-layers 36] [--model PATH] [--port 8080] [--dry-run]
 stylus serve-cmd [--preset default|12gb|8gb|apple-16gb|cpu] [--device Vulkan0] [--n-gpu-layers 36] [--shell auto|posix|powershell] [--model PATH]

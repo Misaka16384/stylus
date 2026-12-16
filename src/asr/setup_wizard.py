@@ -1,4 +1,4 @@
-"""Interactive and non-interactive first-time setup wizard for Stylus v5.0.0 (`stylus setup`).
+"""Interactive and non-interactive first-time setup wizard for Stylus (`stylus setup`).
 
 Guides users across Windows, macOS, and Linux to:
 1. Inspect detected hardware (GPU/VRAM or Apple Silicon RAM, `llama-server`, `colab` CLI,
@@ -15,6 +15,7 @@ Guides users across Windows, macOS, and Linux to:
 from __future__ import annotations
 
 import shutil
+import subprocess
 import sys
 from collections.abc import Callable
 from dataclasses import asdict, dataclass, field
@@ -62,6 +63,25 @@ NATIVE_PLUGIN_CLIS: tuple[str, ...] = ("agy", "claude", "codex", "gemini")
 
 PromptFn = Callable[[str], str]
 EchoFn = Callable[[str], None]
+NativeCmdRunner = Callable[[list[str]], tuple[int, str, str]]
+
+_NATIVE_PLUGIN_INSTALL_SPECS: dict[str, tuple[str, list[list[str]]]] = {
+    "antigravity": (
+        "agy",
+        [["agy", "plugin", "install", "https://github.com/Misaka16384/stylus"]],
+    ),
+    "claude": (
+        "claude",
+        [
+            ["claude", "plugin", "marketplace", "add", "Misaka16384/stylus"],
+            ["claude", "plugin", "install", "stylus@stylus-plugins"],
+        ],
+    ),
+    "codex": (
+        "codex",
+        [["codex", "plugin", "marketplace", "add", "Misaka16384/stylus"]],
+    ),
+}
 
 
 @dataclass
@@ -79,6 +99,7 @@ class SetupReport:
     resolved_quant: str
     recommended_preset: str
     agent_install: dict[str, Any] | None = None
+    native_plugin_installs: list[dict[str, Any]] = field(default_factory=list)
     model_download: dict[str, Any] | None = None
     native_plugin_commands: dict[str, str] = field(default_factory=dict)
     next_steps: list[str] = field(default_factory=list)
@@ -94,6 +115,91 @@ class SetupReport:
 def detect_native_plugin_clis() -> dict[str, str | None]:
     """Probe PATH for native plugin manager CLIs (`agy`, `claude`, `codex`, `gemini`)."""
     return {cli: shutil.which(cli) for cli in NATIVE_PLUGIN_CLIS}
+
+
+def _default_run_native_cmd(argv: list[str]) -> tuple[int, str, str]:
+    """Execute a native plugin CLI command safely without interactive stdin."""
+    exe = shutil.which(argv[0]) or argv[0]
+    try:
+        proc = subprocess.run(
+            [exe, *argv[1:]],
+            capture_output=True,
+            text=True,
+            timeout=180,
+            stdin=subprocess.DEVNULL,
+            check=False,
+        )
+        return proc.returncode, proc.stdout or "", proc.stderr or ""
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        return 1, "", str(exc)
+
+
+def _eligible_native_plugin_agents(
+    selected_agents: list[str],
+    available_clis: dict[str, str | None],
+    *,
+    scope: str,
+    home_dir: Path,
+    workspace: Path,
+    force: bool,
+) -> list[str]:
+    """Return user-scope selected agents that can be installed via an available native plugin CLI."""
+    if scope != "user" or force:
+        return []
+    eligible: list[str] = []
+    for ag in selected_agents:
+        spec = _NATIVE_PLUGIN_INSTALL_SPECS.get(ag)
+        if spec is None:
+            continue
+        cli_name = spec[0]
+        if not available_clis.get(cli_name):
+            continue
+        if detect_native_plugin_install(ag, home_dir=home_dir, workspace=workspace, scope=scope) is not None:
+            continue
+        eligible.append(ag)
+    return eligible
+
+
+def _install_via_native_plugin_cli(
+    agent: str,
+    *,
+    dry_run: bool,
+    runner: NativeCmdRunner,
+) -> dict[str, Any]:
+    """Run (or preview) the native plugin install command(s) for a single agent."""
+    cli_name, cmd_list = _NATIVE_PLUGIN_INSTALL_SPECS[agent]
+    rendered = [" ".join(cmd) for cmd in cmd_list]
+    if dry_run:
+        return {
+            "agent": agent,
+            "cli": cli_name,
+            "commands": rendered,
+            "status": "dry_run",
+            "detail": "Dry run — native plugin CLI not executed.",
+        }
+    for argv in cmd_list:
+        rc, stdout, stderr = runner(argv)
+        if rc != 0:
+            err_msg = (stderr or stdout).strip()[:300] or f"exit code {rc}"
+            return {
+                "agent": agent,
+                "cli": cli_name,
+                "commands": rendered,
+                "status": "failed",
+                "detail": f"Command failed ({' '.join(argv)}): {err_msg}",
+            }
+    detail = (
+        "Installed via native plugin manager (reload/restart Antigravity once for sidebar visibility)."
+        if agent == "antigravity"
+        else "Installed via native plugin manager."
+    )
+    return {
+        "agent": agent,
+        "cli": cli_name,
+        "commands": rendered,
+        "status": "installed",
+        "detail": detail,
+    }
 
 
 def _default_backend_from_env(env_report: EnvReport) -> str:
@@ -261,7 +367,7 @@ def _build_next_steps(
         elif colab_preflight is not None and not colab_preflight.get("authenticated"):
             steps.append("Authenticate Colab CLI once (0 CU billed): colab login")
         steps.append(
-            f"Boot Colab GPU server (auto-fetches v5.0.0 Comet 4.0 GGUFs): stylus colab-serve start --gpu T4 --quant {resolved_quant}"
+            f"Boot Colab GPU server (auto-fetches Comet 4.0 GGUFs from v5.0.0 weights archive): stylus colab-serve start --gpu T4 --quant {resolved_quant}"
         )
         steps.append("Open private tunnel (auto SSH / exec_bridge): stylus colab-serve tunnel")
         steps.append("Stop Colab GPU when done (0.00 CU/hr): stylus colab-serve stop")
@@ -328,6 +434,7 @@ def run_setup_wizard(
     download: bool = False,
     dry_run: bool = False,
     force: bool = False,
+    prefer_native_plugin: bool | None = None,
     calibrate: bool = True,
     fetch_llama_release: bool | None = None,
     models_dir: Path | str = Path("models"),
@@ -339,6 +446,7 @@ def run_setup_wizard(
     echo_fn: EchoFn | None = None,
     progress_cb: ProgressCallback | None = None,
     transport: httpx.BaseTransport | None = None,
+    run_native_cmd: NativeCmdRunner | None = None,
 ) -> SetupReport:
     """Run Stylus interactive or non-interactive first-time setup wizard."""
     scope_norm = scope.strip().lower()
@@ -377,6 +485,8 @@ def run_setup_wizard(
     chosen_mcp = with_mcp
     chosen_backend = default_backend if backend_norm == "auto" else backend_norm
     should_download = download
+    use_native_plugin = bool(prefer_native_plugin) if prefer_native_plugin is not None else False
+    native_candidates: list[str] = []
     colab_preflight: dict[str, Any] | None = None
 
     if interactive:
@@ -459,6 +569,22 @@ def run_setup_wizard(
                 say("Native 1-command plugin installs for your selected/detected agents:")
                 for k, cmd in native_cmds_preview.items():
                     say(f"  - {k}: {cmd}")
+
+            native_candidates = _eligible_native_plugin_agents(
+                selected_agents,
+                available_clis,
+                scope=chosen_scope,
+                home_dir=home,
+                workspace=ws,
+                force=force,
+            )
+            if native_candidates and prefer_native_plugin is None:
+                raw_native = _safe_prompt(
+                    ask,
+                    f"Install via native plugin manager ({', '.join(native_candidates)}) instead of loose skill/MCP files? [Y/n]: ",
+                    default="",
+                )
+                use_native_plugin = _parse_yes_no(raw_native, default=True)
         say("")
 
         # Step 2: Choose Phase-2 Compute Backend
@@ -476,7 +602,7 @@ def run_setup_wizard(
             f"(quant={resolved_quant}, --preset {recommended_preset}{accel_suffix}){rec_local}"
         )
         say(
-            f"  2. colab       — Google Colab T4/L4 (0 local GPU; auto-fetches v5.0.0 Comet 4.0 GGUFs){rec_colab}"
+            f"  2. colab       — Google Colab T4/L4 (0 local GPU; auto-fetches Comet 4.0 GGUFs from v5.0.0 weights archive){rec_colab}"
         )
         say("  3. hf_space    — Hugging Face Spaces ZeroGPU (0 local GPU; free hosted, local LaTeX masking)")
         say("  4. phase1_only — Zero GPU right now (whole-manuscript review, audit & build-check immediately)")
@@ -526,7 +652,7 @@ def run_setup_wizard(
                 elif colab_preflight.get("error"):
                     say(f"  Colab preflight (0 CU billed): {colab_preflight['error']}")
             say(
-                f"  Start on Colab (auto-fetches v5.0.0 Comet 4.0 GGUFs from GitHub Releases): "
+                f"  Start on Colab (auto-fetches Comet 4.0 GGUFs from v5.0.0 weights archive): "
                 f"stylus colab-serve start --gpu T4 --quant {resolved_quant}"
             )
         elif chosen_backend == "hf_space":
@@ -548,12 +674,31 @@ def run_setup_wizard(
             _, selected_agents = parse_agent_selection(
                 agent, home_dir=home, workspace=ws, scope=chosen_scope
             )
+            native_candidates = _eligible_native_plugin_agents(
+                selected_agents,
+                available_clis,
+                scope=chosen_scope,
+                home_dir=home,
+                workspace=ws,
+                force=force,
+            )
 
     # Step 3: Execute, Calibrate, Persist UserConfig & Recap
     agent_install_dict: dict[str, Any] | None = None
-    if selected_agents:
+    native_plugin_installs: list[dict[str, Any]] = []
+    loose_agents = list(selected_agents)
+    if use_native_plugin and native_candidates:
+        native_runner = run_native_cmd or _default_run_native_cmd
+        for ag in native_candidates:
+            native_plugin_installs.append(
+                _install_via_native_plugin_cli(ag, dry_run=dry_run, runner=native_runner)
+            )
+        native_set = set(native_candidates)
+        loose_agents = [ag for ag in selected_agents if ag not in native_set]
+
+    if loose_agents:
         install_rep = install_agent_integrations(
-            agent=",".join(selected_agents),
+            agent=",".join(loose_agents),
             scope=chosen_scope,
             workspace=ws,
             with_mcp=chosen_mcp,
@@ -712,6 +857,7 @@ def run_setup_wizard(
         resolved_quant=resolved_quant,
         recommended_preset=recommended_preset,
         agent_install=agent_install_dict,
+        native_plugin_installs=native_plugin_installs,
         model_download=model_download_dict,
         native_plugin_commands=native_plugin_commands,
         next_steps=next_steps,
@@ -731,26 +877,32 @@ def run_setup_wizard(
 def _format_recap_box(report: SetupReport) -> list[str]:
     mode_tag = " (DRY RUN)" if report.dry_run else ""
     lines = [f"--- Stylus Setup Complete{mode_tag} ---"]
-    if report.agent_install is not None:
-        actions = report.agent_install.get("actions", [])
+    if report.native_plugin_installs or report.agent_install is not None:
         lines.append(
             f"Agents configured ({report.scope}, mcp={'on' if report.with_mcp else 'off'}): "
             f"{', '.join(report.selected_agents)}"
         )
-        for act in actions:
-            if act.get("skill_status") == "managed_by_native_plugin":
-                lines.append(
-                    f"  [{act['agent']}] already managed by native plugin at "
-                    f"{act.get('native_plugin_path')} — skipping duplicate loose skill/MCP"
-                )
-                continue
-            lines.append(f"  [{act['agent']}] skill ({act['skill_status']}): {act['skill_path']}")
-            for ref in act.get("extra_reference_paths", []):
-                lines.append(f"  [{act['agent']}] ref   ({act['skill_status']}): {ref}")
-            for extra in act.get("extra_skill_paths", []):
-                lines.append(f"  [{act['agent']}] setup ({act['skill_status']}): {extra}")
-            if act.get("mcp_path"):
-                lines.append(f"  [{act['agent']}] mcp   ({act['mcp_status']}): {act['mcp_path']}")
+        for npi in report.native_plugin_installs:
+            cmd_preview = " && ".join(npi.get("commands", []))
+            lines.append(
+                f"  [{npi['agent']}] native plugin ({npi['status']}): {cmd_preview} — {npi.get('detail', '')}"
+            )
+        if report.agent_install is not None:
+            actions = report.agent_install.get("actions", [])
+            for act in actions:
+                if act.get("skill_status") == "managed_by_native_plugin":
+                    lines.append(
+                        f"  [{act['agent']}] already managed by native plugin at "
+                        f"{act.get('native_plugin_path')} — skipping duplicate loose skill/MCP"
+                    )
+                    continue
+                lines.append(f"  [{act['agent']}] skill ({act['skill_status']}): {act['skill_path']}")
+                for ref in act.get("extra_reference_paths", []):
+                    lines.append(f"  [{act['agent']}] ref   ({act['skill_status']}): {ref}")
+                for extra in act.get("extra_skill_paths", []):
+                    lines.append(f"  [{act['agent']}] setup ({act['skill_status']}): {extra}")
+                if act.get("mcp_path"):
+                    lines.append(f"  [{act['agent']}] mcp   ({act['mcp_status']}): {act['mcp_path']}")
     else:
         lines.append("Agents configured: skipped")
 

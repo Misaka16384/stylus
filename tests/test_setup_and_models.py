@@ -1220,3 +1220,136 @@ def test_dual_lora_llama_server_probe_stepdown_pass_and_guaranteed_cleanup(
     assert len(spawned_procs) == 1
     assert spawned_procs[0].terminated and spawned_procs[0].waited
 
+
+def test_setup_wizard_native_plugin_cli_install_and_failure_paths(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """`stylus setup` offers/invokes native plugin CLIs directly at user scope without writing loose duplicates."""
+    home = tmp_path / "home"
+    ws = tmp_path / "paper_ws"
+    home.mkdir()
+    ws.mkdir()
+
+    env_phase1 = EnvReport(
+        mode="draft_only",
+        workspace_dir=str(ws),
+        physanchor_toml=None,
+        physanchor_cli_installed=False,
+        physanchor_cli_path=None,
+        physanchor_version=None,
+        server_url="http://127.0.0.1:8080",
+        server_reachable=False,
+        platform_os="Windows",
+        arch="AMD64",
+        llama_server_path=None,
+        colab_cli_path=None,
+        system_ram_gb=32.0,
+        local_models={"base_gguf": False, "prl_lora": False, "prb_lora": False},
+        phase1_ready=True,
+        recommended_backend="colab_or_hf_space",
+        recommended_quant="IQ4_XS",
+        recommended_preset="cpu",
+    )
+
+    monkeypatch.setattr(
+        "asr.setup_wizard.detect_native_plugin_clis",
+        lambda: {"agy": "/usr/bin/agy", "claude": None, "codex": None, "gemini": None},
+    )
+
+    # 1. Interactive user-scope install accepts native plugin manager (default Y) and skips loose files
+    called_cmds: list[list[str]] = []
+
+    def _ok_runner(argv: list[str]) -> tuple[int, str, str]:
+        called_cmds.append(list(argv))
+        return 0, "Installed stylus\n", ""
+
+    # Prompts: agents="antigravity", scope="user", mcp="y", native_plugin="" (default Y), backend="4" (phase1_only)
+    answers = iter(["antigravity", "user", "y", "", "4"])
+    echoed: list[str] = []
+    rep_int = run_setup_wizard(
+        interactive=True,
+        workspace=ws,
+        home_dir=home,
+        env_report=env_phase1,
+        prompt_fn=lambda _p: next(answers),
+        echo_fn=echoed.append,
+        run_native_cmd=_ok_runner,
+    )
+    assert called_cmds == [["agy", "plugin", "install", "https://github.com/Misaka16384/stylus"]]
+    assert len(rep_int.native_plugin_installs) == 1
+    assert rep_int.native_plugin_installs[0]["status"] == "installed"
+    assert rep_int.native_plugin_installs[0]["agent"] == "antigravity"
+    assert rep_int.agent_install is None
+    assert not (home / ".gemini" / "config" / "skills" / "stylus" / "SKILL.md").exists()
+    assert not (home / ".gemini" / "config" / "mcp_config.json").exists()
+    assert "native plugin (installed)" in "\n".join(echoed)
+
+    # 2. Non-interactive `--native-plugin --dry-run` previews without executing or writing loose files
+    called_cmds.clear()
+    rep_dry = run_setup_wizard(
+        interactive=False,
+        agent="antigravity,cursor",
+        scope="user",
+        workspace=ws,
+        backend="phase1_only",
+        prefer_native_plugin=True,
+        dry_run=True,
+        home_dir=home,
+        env_report=env_phase1,
+        run_native_cmd=_ok_runner,
+    )
+    assert called_cmds == []
+    assert len(rep_dry.native_plugin_installs) == 1
+    assert rep_dry.native_plugin_installs[0]["status"] == "dry_run"
+    assert rep_dry.agent_install is not None
+    assert rep_dry.agent_install["resolved_agents"] == ["cursor"]
+
+    # 3. Failed native plugin CLI reports clean failure without writing duplicate loose files
+    def _fail_runner(argv: list[str]) -> tuple[int, str, str]:
+        return 1, "", "rename failed: Access is denied"
+
+    rep_fail = run_setup_wizard(
+        interactive=False,
+        agent="antigravity",
+        scope="user",
+        workspace=ws,
+        backend="phase1_only",
+        prefer_native_plugin=True,
+        home_dir=home,
+        env_report=env_phase1,
+        run_native_cmd=_fail_runner,
+    )
+    assert len(rep_fail.native_plugin_installs) == 1
+    assert rep_fail.native_plugin_installs[0]["status"] == "failed"
+    assert "Access is denied" in rep_fail.native_plugin_installs[0]["detail"]
+    assert rep_fail.agent_install is None
+    assert not (home / ".gemini" / "config" / "skills" / "stylus" / "SKILL.md").exists()
+
+    # 4. CLI `--native-plugin --dry-run --json` round-trip
+    runner = CliRunner()
+    monkeypatch.setattr("asr.setup_wizard.detect_environment", lambda *_a, **_kw: env_phase1)
+    monkeypatch.setattr("asr.installer.Path.home", classmethod(lambda cls: home))
+    monkeypatch.setattr("asr.setup_wizard.Path.home", classmethod(lambda cls: home))
+    res_cli = runner.invoke(
+        app,
+        [
+            "setup",
+            "--non-interactive",
+            "--native-plugin",
+            "--agent",
+            "antigravity",
+            "--scope",
+            "user",
+            "--backend",
+            "phase1_only",
+            "--dry-run",
+            "--json",
+        ],
+    )
+    assert res_cli.exit_code == 0, res_cli.output
+    data = json.loads(res_cli.output)
+    assert len(data["native_plugin_installs"]) == 1
+    assert data["native_plugin_installs"][0]["agent"] == "antigravity"
+    assert data["native_plugin_installs"][0]["status"] == "dry_run"
+
+
