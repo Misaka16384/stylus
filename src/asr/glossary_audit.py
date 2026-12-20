@@ -1754,7 +1754,8 @@ SPECIALIST_TERM_LEXICON: tuple[tuple[str, str, bool, re.Pattern[str]], ...] = (
         "operator_algebras",
         False,
         re.compile(
-            r"\bweak(?:[\s-]+star|-\*)(?:\s+(?:topology|continuous|continuity|closed|compact|limit))?\b",
+            r"\bweak(?:[\s-]+star|-?\*(?![A-Za-z0-9]))"
+            r"(?:\s+(?:topology|continuous|continuity|closed|compact|limit|convergence))?(?:\b|(?<=\*))",
             re.IGNORECASE,
         ),
     ),
@@ -2283,11 +2284,17 @@ _SPEC_DEF_ENV_END_RE = re.compile(
 )
 _SPEC_AUTHOR_CITE_AFTER_RE = re.compile(
     r"^(?:\s+et\s+al\.|\s+and\s+[A-Z][a-z]+|\s*(?:~|\s)*<CITE_[1-9]\d*>|"
-    r"\s+(?:proved|showed|introduced|established|proposed|constructed|demonstrated|formulated)\b)"
+    r"\s*\((?:19|20)\d{2}[a-z]?(?:,\s*(?:19|20)\d{2}[a-z]?)*\)|"
+    r"\s+in\s+(?:Refs?\.?[\s~]*)?<CITE_[1-9]\d*>|"
+    r"\s+(?:proved|showed|introduced|established|proposed|constructed|demonstrated|formulated|observed|studied)\b)"
 )
 _SPEC_AUTHOR_CITE_BEFORE_RE = re.compile(
-    r"\b(?:by|due\s+to|of|following)\s+$",
+    r"(?:\b(?:by|due\s+to|of|following)\s+$|"
+    r"(?:^|[\s,(;])(?:[A-Z]\.(?:-[A-Z]\.)?|[A-Z]\.\s*[A-Z]\.)\s*$)",
     re.IGNORECASE,
+)
+_SPEC_AUTHOR_INITIAL_BEFORE_RE = re.compile(
+    r"(?:^|[\s,(;])(?:[A-Z]\.(?:-[A-Z]\.)?|[A-Z]\.\s*[A-Z]\.)\s*$"
 )
 _SPEC_CITE_REF_PAREN_RE = re.compile(
     r"^(?:[\s,;:.~/-]|<(?:CITE|REF)_[1-9]\d*>|"
@@ -2296,17 +2303,27 @@ _SPEC_CITE_REF_PAREN_RE = re.compile(
     r"Reference|References|SM|Supplemental|Material)\b\.?)+$",
     re.IGNORECASE,
 )
+_SPEC_DEFER_PAREN_PREFIX_RE = re.compile(
+    r"^(?:see|cf\.?|compare|for\s+(?:details|more\s+details|a\s+review|review|proof|background)|"
+    r"(?:discussed|defined|introduced|reviewed|proved|shown|derived|summarized)\s+(?:in|below|above|later)|"
+    r"in\s+(?:the\s+)?(?:Sec\.?|Section|App\.?|Appendix|Ref\.?|Refs\.?|SM\b|Supplemental))\b",
+    re.IGNORECASE,
+)
 _SPEC_AFTER_DEF_CUE_RE = re.compile(
     r"^(?:[\s,;:~]*(?:<MATH_[1-9]\d*>)?[\s,;:~]*)"
     r"(?:"
-    r"(?:i\.e\.(?![A-Za-z])|(?:namely|that\s+is(?:\s+to\s+say)?|in\s+other\s+words|meaning\s+that)\b|equivalently\s*,)"
+    r"(?:i\.e\.(?![A-Za-z])|(?:namely|that\s+is(?:\s+to\s+say)?|in\s+other\s+words|meaning\s+(?:that\s+)?)\b|equivalently\s*,)"
     r"|(?:is|are)?\s*defined\s+(?:as|by|to\s+be)\b"
-    r"|(?:we\s+mean|stands\s+for|refers?\s+to)\b"
+    r"|(?:we\s+mean|stands\s+for|refers?\s+to|denotes?)\b"
     r"|which\s+(?:is|are)\s+(?:a|an|the)\s+[A-Za-z]"
     r"|whose\s+(?:entries|elements|matrix\s+elements|generators|rows|columns|ideals|points|center)\s+(?:are|is|satisf(?:y|ies)|have|has)\b"
-    r"|generated\s+by\s+(?:isometries|operators|elements|a\s+single)\b"
-    r"|(?:is|are)\s+(?:a|an)\s+(?:von\s+Neumann|commutative|integral|topological|unitary|discrete|algebraic|"
-    r"bounded|matrix|determinant|ring|algebra|space|operator|map|channel|state|sequence|invariant|group|category)\b"
+    r"|(?:(?:is|are)\s+)?generated\s+by\s+(?:isometries|operators|elements|a\s+single)\b"
+    r"|(?:is|are)\s+(?:a|an|the)\s+(?:(?:von\s+Neumann|commutative|integral|topological|unitary|discrete|continuous|"
+    r"algebraic|canonical|unique|generalized|linear|nonlinear|quantum|classical|dual|exact|bounded)\s+)*"
+    r"(?:analogue|analog|determinant|ratio|density|matrix|ring|algebra|space|operator|map|channel|state|"
+    r"sequence|invariant|group|category|measure|functional|representation|construction|duality|isomorphism|"
+    r"theorem|property|condition|criterion|distance|metric|norm|bound|inequality)\b"
+    r"|(?:measures?|quantif(?:y|ies)|characterizes?|relates?|encodes?|generalizes?)\s+(?:the|a|an)\s+[A-Za-z]"
     r")",
     re.IGNORECASE,
 )
@@ -2315,16 +2332,39 @@ _SPEC_BEFORE_DEF_CUE_RE = re.compile(
     r"\bby\s+(?:the\s+|a\s+|an\s+)?$)",
     re.IGNORECASE,
 )
-_SPEC_NEXT_SENT_EXPLAIN_RE = re.compile(
-    r"^\s*(?:Here|Specifically|Namely|That\s+is|In\s+other\s+words|Recall\s+that|"
-    r"By\s+[^.,;]{1,50}\s+we\s+mean|It\s+(?:is\s+defined|denotes|refers|consists|means))\b",
+_SPEC_NEXT_SENT_STRICT_ANAPHOR_RE = re.compile(
+    r"^\s*(?:Namely|That\s+is(?:\s+to\s+say)?|In\s+other\s+words|"
+    r"(?:It|This|These)\s+(?:is\s+defined|are\s+defined|denotes?|refers?\s+to|consists?\s+of|means))\b",
+    re.IGNORECASE,
+)
+_SPEC_NEXT_SENT_SOFT_OPENER_RE = re.compile(
+    r"^\s*(?:Here|Specifically|Recall\s+that|Formally|Precisely)\b",
     re.IGNORECASE,
 )
 _SPEC_NEXT_SENT_CUE_RE = re.compile(
-    r"(?:\bi\.e\.(?![A-Za-z])|\b(?:namely|that\s+is|defined\s+(?:as|by|to\s+be)|we\s+mean|stands\s+for|refers?\s+to|"
-    r"whose\s+(?:entries|elements|generators|ideals|points|center)|generated\s+by)\b)",
+    r"(?:\bi\.e\.(?![A-Za-z])|\b(?:namely|that\s+is(?:\s+to\s+say)?|defined\s+(?:as|by|to\s+be)|we\s+mean|"
+    r"stands\s+for|refers?\s+to|denotes?|means\s+that|is\s+(?:called|termed)|"
+    r"whose\s+(?:entries|elements|matrix\s+elements|generators|ideals|points|center)|generated\s+by)\b)",
     re.IGNORECASE,
 )
+_SPEC_STAR_MATH_RE = re.compile(r"^\$\s*(?:\^?\{?\s*(?:\*|\\ast)\s*\}?)\s*\$$")
+_INITIAL_DOT_SENTINEL = "\x01"
+_SPEC_INIT_PAIR_RE = re.compile(r"(?<![A-Za-z0-9])([A-Z])\.(?=\s*-\s*[A-Z]\.|\s+[A-Z]\.)")
+_SPEC_INIT_AFTER_SENTINEL_RE = re.compile(r"(?<=\x01\s)([A-Z])\.(?=\s+[A-Z][a-z])")
+_SPEC_INIT_CTX_RE = re.compile(
+    r"((?:\b(?:by|from|following|of|and|with|see)|[,;(]|-)\s*[A-Z])\.(?=\s+[A-Z][a-z])",
+    re.IGNORECASE,
+)
+
+
+def _split_sentences_for_specialist_scan(masked_text: str) -> list[str]:
+    """Split masked prose into sentences without fracturing author initials like `M.-D. Choi` or `S. Choi`."""
+    protected = _SPEC_INIT_PAIR_RE.sub(lambda m: f"{m.group(1)}{_INITIAL_DOT_SENTINEL}", masked_text)
+    protected = _SPEC_INIT_AFTER_SENTINEL_RE.sub(
+        lambda m: f"{m.group(1)}{_INITIAL_DOT_SENTINEL}", protected
+    )
+    protected = _SPEC_INIT_CTX_RE.sub(lambda m: f"{m.group(1)}{_INITIAL_DOT_SENTINEL}", protected)
+    return [s.replace(_INITIAL_DOT_SENTINEL, ".") for s in split_prose_sentences_for_lint(protected)]
 _SPEC_DEF_OP_RE = re.compile(r":=|\\coloneqq|\\equiv|\\triangleq")
 _SPEC_TRIVIAL_RHS_RE = re.compile(
     r"^[+-]?(?:\d+(?:\.\d+)?|[A-Za-z]|\\infty|\\pi|\\mathrm\{[A-Za-z]\})$"
@@ -2339,7 +2379,13 @@ _SPEC_EXPLAIN_STOPWORDS: frozenset[str] = frozenset(
 
 
 def _normalize_specialist_key(text: str) -> str:
-    s = re.sub(r"(?:--|–|-|\s)+", " ", text.strip().lower())
+    s = text.strip()
+    s = re.sub(r"\\l\{\}|\\l\s+|ł", "l", s)
+    s = re.sub(r"\\\"\{?o\}?|ö", "o", s)
+    s = re.sub(r"\\\"\{?u\}?|ü", "u", s)
+    s = re.sub(r"\\\"\{?a\}?|ä", "a", s)
+    s = re.sub(r"\\'\{?e\}?|é", "e", s)
+    s = re.sub(r"(?:--|–|-|\s)+", " ", s.lower())
     return s.strip()
 
 
@@ -2399,7 +2445,11 @@ def _math_span_is_defining_equation(raw_math: str, *, is_display: bool) -> bool:
 def _paren_explains_term(inner_masked: str, mapping: dict[str, str], *, is_acronym: bool) -> bool:
     """Return True if an inline `(...)` immediately after a specialist term explains it."""
     stripped = inner_masked.strip()
-    if not stripped or _SPEC_CITE_REF_PAREN_RE.fullmatch(stripped):
+    if (
+        not stripped
+        or _SPEC_CITE_REF_PAREN_RE.fullmatch(stripped)
+        or _SPEC_DEFER_PAREN_PREFIX_RE.match(stripped)
+    ):
         return False
     for pm in PLACEHOLDER_RE.finditer(stripped):
         tok = pm.group(0)
@@ -2414,6 +2464,66 @@ def _paren_explains_term(inner_masked: str, mapping: dict[str, str], *, is_acron
     return len(content_words) >= 2
 
 
+def _prepare_sent_for_specialist_scan(sent_masked: str, mapping: dict[str, str]) -> str:
+    """Unwrap lightweight formatting macros and tiny star-only math (`$*$` / `$^*$`) for regex matching."""
+    out = re.sub(
+        r"\\(?:emph|textbf|textit|textrm|textsl|textsc|text)\{([^{}]*)\}",
+        r"\1",
+        sent_masked,
+    )
+    if "<MATH_" in out:
+        def _repl_star(m: re.Match[str]) -> str:
+            tok = m.group(0)
+            raw = mapping.get(tok, "")
+            if raw and _SPEC_STAR_MATH_RE.fullmatch(raw.strip()):
+                return "*"
+            return tok
+
+        out = PLACEHOLDER_RE.sub(_repl_star, out)
+    return out
+
+
+def _dmath_explains_term_in_sent(
+    *,
+    is_before_term: bool,
+    between_text: str,
+) -> bool:
+    """Return True only when an adjacent display equation is syntactically tied to THIS term."""
+    clean_between = re.sub(r"\s+", " ", between_text).strip()
+    if is_before_term:
+        if len(clean_between) <= 65 and not re.search(r"[.;!?]", clean_between):
+            if re.search(
+                r"\b(?:where|which\s+defines?|defines?|denotes?|is\s+(?:called|termed|known\s+as|the|a|an))\b",
+                clean_between,
+                re.IGNORECASE,
+            ):
+                return True
+        return False
+
+    if re.search(r"[.;!?]", clean_between):
+        return False
+    short_tail = re.sub(r"<MATH_[1-9]\d*>", "", clean_between).strip(" ,:~")
+    if len(short_tail) <= 22 and not re.search(
+        r"\b(?:to\s+(?:compute|obtain|find|bound|show|prove|analyze|evaluate)|we\s+[a-z]+)\b",
+        short_tail,
+        re.IGNORECASE,
+    ):
+        if not short_tail or re.fullmatch(
+            r"(?:as|via|by|with|of|for|is|are|reads|obeying|satisfying|(?:is|are)\s+(?:given|defined)\s+(?:by|as)|"
+            r"given\s+by|defined\s+(?:as|by)|taking\s+the\s+form|takes\s+the\s+form)",
+            short_tail,
+            re.IGNORECASE,
+        ):
+            return True
+    if len(short_tail) <= 55 and re.match(
+        r"^(?:(?:is|are)\s+(?:defined|given)|reads|takes\s+the\s+form|satisf(?:y|ies)|obeys?)\b",
+        short_tail,
+        re.IGNORECASE,
+    ):
+        return True
+    return False
+
+
 def _has_local_specialist_explanation(
     sent_masked: str,
     match_start: int,
@@ -2421,11 +2531,24 @@ def _has_local_specialist_explanation(
     *,
     is_acronym: bool,
     mapping: dict[str, str],
+    term_pattern: re.Pattern[str] | None = None,
+    canonical: str = "",
+    other_specialist_patterns: list[tuple[str, re.Pattern[str]]] | None = None,
+    sent_specialist_count: int = 1,
     next_sent_masked: str | None = None,
-    adj_dmath_defining: bool = False,
+    prev_dmath_defining: bool = False,
+    next_dmath_defining: bool = False,
 ) -> bool:
     """Check whether a specialist term occurrence has an inline gloss or adjacent defining eq (~1 sentence)."""
-    if adj_dmath_defining:
+    if prev_dmath_defining and _dmath_explains_term_in_sent(
+        is_before_term=True,
+        between_text=sent_masked[:match_start],
+    ):
+        return True
+    if next_dmath_defining and _dmath_explains_term_in_sent(
+        is_before_term=False,
+        between_text=sent_masked[match_end:],
+    ):
         return True
 
     before_slice = sent_masked[max(0, match_start - 40) : match_start]
@@ -2439,6 +2562,15 @@ def _has_local_specialist_explanation(
         after_long,
         count=1,
     )
+    if sent_masked[:match_start].rstrip().endswith("(") and after_long_post_acr.lstrip().startswith(")"):
+        after_long_post_acr = re.sub(
+            r"^\s*\)"
+            r"(?:\s+(?:construction|representation|theorem|lemma|algebra|domain|ring|"
+            r"matrix|matrices|state|map|space|condition|property|form|isomorphism|duality))?",
+            "",
+            after_long_post_acr,
+            count=1,
+        )
 
     # 1. Acronym preceded by multi-word expansion: `principal ideal domain (PID)`
     if is_acronym:
@@ -2460,9 +2592,6 @@ def _has_local_specialist_explanation(
                 return True
 
     # 3. Inline appositive comma/em-dash clause immediately after term
-    # Explicit introducers (`i.e.`, `namely`, `that is`, `meaning`, `which is/are`) or em-dash appositives
-    # always qualify at >=2 content words; bare `, a/an/the ...` requires >=4 total words plus a defining
-    # structure (and NOT a comma-separated coordinate list like `the A, the B, and the C`).
     m_app_explicit = re.match(
         r"^(?:\s*,\s*(?:i\.e\.(?![A-Za-z])|(?:namely|that\s+is(?:\s+to\s+say)?|meaning|which\s+(?:is|are))\b)[,\s]*|"
         r"\s*(?:---|--|—)\s*)"
@@ -2506,63 +2635,111 @@ def _has_local_specialist_explanation(
     if _SPEC_AFTER_DEF_CUE_RE.match(after_long_post_acr):
         return True
     if _SPEC_BEFORE_DEF_CUE_RE.search(before_slice):
-        # For `"By <term> we mean ..."`, require `"we mean"` shortly after term
         if re.search(r"\bby\s+(?:the\s+|a\s+|an\s+)?$", before_slice, re.IGNORECASE):
             if re.match(r"^[^.;!?\n]{0,40}\bwe\s+mean\b", after_long, re.IGNORECASE):
                 return True
         else:
-            # `we define <term> ...` or `... called <term>`
             return True
 
-    # 5. Defining math equation locally adjacent to THIS term (or display math in same sentence)
+    # 5. Defining math equation syntactically linked to THIS term in the same sentence
     for pm in PLACEHOLDER_RE.finditer(sent_masked):
         tok = pm.group(0)
         if tok not in mapping:
             continue
         if tok.startswith("<DMATH_"):
             if _math_span_is_defining_equation(mapping[tok], is_display=True):
-                return True
+                if pm.start() >= match_end and _dmath_explains_term_in_sent(
+                    is_before_term=False,
+                    between_text=sent_masked[match_end : pm.start()],
+                ):
+                    return True
+                if pm.end() <= match_start and _dmath_explains_term_in_sent(
+                    is_before_term=True,
+                    between_text=sent_masked[pm.end() : match_start],
+                ):
+                    return True
         elif tok.startswith("<MATH_"):
-            dist = (
-                pm.start() - match_end
-                if pm.start() >= match_end
-                else match_start - pm.end()
-            )
-            if 0 <= dist <= 45:
-                between = (
-                    sent_masked[match_end : pm.start()]
-                    if pm.start() >= match_end
-                    else sent_masked[pm.end() : match_start]
-                )
-                if not re.search(r"[,.;!?]", between):
-                    if _math_span_is_defining_equation(mapping[tok], is_display=False):
+            if not _math_span_is_defining_equation(mapping[tok], is_display=False):
+                continue
+            if pm.start() >= match_end:
+                dist = pm.start() - match_end
+                if dist <= 35:
+                    between = sent_masked[match_end : pm.start()].strip()
+                    if not re.search(r"[,.;!?]", between) and (
+                        not between
+                        or re.fullmatch(
+                            r"(?::|is|are|(?:is|are)\s+(?:defined\s+(?:as|by)|given\s+by)|"
+                            r"defined\s+(?:as|by)|given\s+by|with\s+(?:entries|elements|matrix\s+elements)|"
+                            r"reads|obeying|satisfying|where)",
+                            between,
+                            re.IGNORECASE,
+                        )
+                    ):
+                        return True
+            elif pm.end() <= match_start:
+                dist = match_start - pm.end()
+                if dist <= 35:
+                    between = sent_masked[pm.end() : match_start].strip()
+                    if not re.search(r"[,.;!?]", between) and re.search(
+                        r"^(?:is|are|defines?|denotes?|gives?|called|termed)\b",
+                        between,
+                        re.IGNORECASE,
+                    ):
                         return True
 
-    # 6. Immediately following sentence (~1 sentence window) opening with an explanatory cue or defining eq
+    # 6. Immediately following sentence (~1 sentence window)
     if next_sent_masked:
-        nxt_unwrapped = re.sub(
-            r"\\(?:emph|textbf|textit|textrm|textsl|textsc|text)\{([^{}]*)\}",
-            r"\1",
-            next_sent_masked,
+        nxt_scan = _prepare_sent_for_specialist_scan(next_sent_masked, mapping)
+        # 6a. Next sentence explicitly repeats THIS specialist term and locally defines/explains it
+        if term_pattern is not None:
+            for m_next in term_pattern.finditer(nxt_scan):
+                if _has_local_specialist_explanation(
+                    nxt_scan,
+                    m_next.start(),
+                    m_next.end(),
+                    is_acronym=is_acronym,
+                    mapping=mapping,
+                    term_pattern=None,
+                    canonical=canonical,
+                    next_sent_masked=None,
+                    prev_dmath_defining=False,
+                    next_dmath_defining=False,
+                ):
+                    return True
+
+        # 6b. Anaphoric next sentence (`Namely, ...`, `That is, ...`, `It is defined as ...`,
+        # or `Specifically, i.e., ...`) — ONLY when sentence 1 did not introduce multiple competing
+        # specialist terms and sentence 2 does not explicitly target a different specialist term.
+        targets_other_term = bool(
+            other_specialist_patterns
+            and any(
+                other_canon != canonical and other_pat.search(nxt_scan)
+                for other_canon, other_pat in other_specialist_patterns
+            )
         )
-        if _SPEC_NEXT_SENT_EXPLAIN_RE.search(nxt_unwrapped) and (
-            _SPEC_NEXT_SENT_CUE_RE.search(nxt_unwrapped)
-            or any(
+        if not targets_other_term and sent_specialist_count <= 1:
+            has_next_def_eq = any(
                 tok in mapping
                 and _math_span_is_defining_equation(mapping[tok], is_display=tok.startswith("<DMATH_"))
                 for tok in PLACEHOLDER_RE.findall(next_sent_masked)
                 if tok.startswith(("<MATH_", "<DMATH_"))
             )
-            or len(
-                [
-                    w
-                    for w in re.findall(r"[A-Za-z]{3,}", PLACEHOLDER_RE.sub(" ", nxt_unwrapped))
-                    if w.lower() not in _SPEC_EXPLAIN_STOPWORDS
-                ]
-            )
-            >= 4
-        ):
-            return True
+            has_next_def_cue = bool(_SPEC_NEXT_SENT_CUE_RE.search(nxt_scan))
+            if _SPEC_NEXT_SENT_STRICT_ANAPHOR_RE.search(nxt_scan) and (
+                has_next_def_cue
+                or has_next_def_eq
+                or len(
+                    [
+                        w
+                        for w in re.findall(r"[A-Za-z]{3,}", PLACEHOLDER_RE.sub(" ", nxt_scan))
+                        if w.lower() not in _SPEC_EXPLAIN_STOPWORDS
+                    ]
+                )
+                >= 4
+            ):
+                return True
+            if _SPEC_NEXT_SENT_SOFT_OPENER_RE.search(nxt_scan) and (has_next_def_cue or has_next_def_eq):
+                return True
 
     return False
 
@@ -2679,7 +2856,7 @@ def audit_unexplained_specialist_terms(
         items = blk["lines"]
         joined = "\n".join(t for t, _loc, _def in items)
         mres = _cached_mask_text(joined, mask_numbers=False, cache=mask_cache)
-        sents = split_prose_sentences_for_lint(mres.masked)
+        sents = _split_sentences_for_specialist_scan(mres.masked)
         if not sents:
             continue
 
@@ -2705,29 +2882,33 @@ def audit_unexplained_specialist_terms(
         cursor = 0
         for s_idx, sm in enumerate(sents):
             unm_sent = _unmask_placeholders(sm, mres.mapping)
-            probe_toks = [t for t in re.split(r"\s+", unm_sent.strip()) if t][:2]
+            probe_toks = [t for t in re.split(r"\s+", unm_sent.strip()) if t][:3]
             pos = -1
-            for pt in probe_toks:
-                found_i = joined.find(pt, cursor)
-                if found_i != -1:
-                    pos = found_i
-                    break
+            if len(probe_toks) >= 2:
+                phrase = " ".join(probe_toks[:2])
+                found_p = joined.find(phrase, cursor)
+                if found_p != -1:
+                    pos = found_p
+            if pos == -1:
+                for pt in probe_toks:
+                    found_i = joined.find(pt, cursor)
+                    if found_i != -1:
+                        pos = found_i
+                        break
             if pos == -1:
                 pos = cursor
             else:
-                cursor = pos + 1
+                cursor = pos + max(1, min(len(unm_sent) // 2, 24))
             li = max(0, bisect_right(line_offsets, pos) - 1)
             _line_txt, s_loc, s_in_def = items[li]
 
-            adj_dm_def = (s_idx == 0 and prev_dm_def) or (s_idx == len(sents) - 1 and next_dm_def)
+            sent_prev_dm_def = s_idx == 0 and prev_dm_def
+            sent_next_dm_def = s_idx == len(sents) - 1 and next_dm_def
             nxt_sm = sents[s_idx + 1] if s_idx + 1 < len(sents) else None
 
-            sent_scan = re.sub(
-                r"\\(?:emph|textbf|textit|textrm|textsl|textsc|text)\{([^{}]*)\}",
-                r"\1",
-                sm,
-            )
+            sent_scan = _prepare_sent_for_specialist_scan(sm, mres.mapping)
 
+            sent_hits: list[tuple[str, str, bool, re.Pattern[str], re.Match[str], str]] = []
             for canonical, domain, is_acronym, pat in SPECIALIST_TERM_LEXICON:
                 for m in pat.finditer(sent_scan):
                     surface = m.group(0).strip()
@@ -2741,62 +2922,86 @@ def audit_unexplained_specialist_terms(
                         and surface[0].isupper()
                         and not surface.lower().endswith(("ian", "ians"))
                     ):
-                        after_m = sent_scan[m.end() : m.end() + 40]
-                        before_m = sent_scan[max(0, m.start() - 20) : m.start()]
+                        after_m = sent_scan[m.end() : m.end() + 45]
+                        before_m = sent_scan[max(0, m.start() - 25) : m.start()]
                         if _SPEC_AUTHOR_CITE_AFTER_RE.match(after_m):
                             continue
+                        if _SPEC_AUTHOR_INITIAL_BEFORE_RE.search(before_m):
+                            continue
+                        raw_pos = joined.find(surface, pos)
+                        if raw_pos != -1 and _SPEC_AUTHOR_INITIAL_BEFORE_RE.search(
+                            joined[max(0, raw_pos - 25) : raw_pos]
+                        ):
+                            continue
                         if _SPEC_AUTHOR_CITE_BEFORE_RE.search(before_m) and re.match(
-                            r"^\s*(?:,|;|\.|in\s+<CITE_|<CITE_|$)", after_m
+                            r"^\s*(?:,|;|\.|in\s+(?:Refs?\.?[\s~]*)?<CITE_|<CITE_|$)", after_m
                         ):
                             continue
 
                     if _is_specialist_whitelisted(canonical, surface, is_acronym, rules):
                         continue
+                    sent_hits.append((canonical, domain, is_acronym, pat, m, surface))
 
-                    explained_here = s_in_def or _has_local_specialist_explanation(
-                        sent_scan,
-                        m.start(),
-                        m.end(),
-                        is_acronym=is_acronym,
-                        mapping=mres.mapping,
-                        next_sent_masked=nxt_sm,
-                        adj_dmath_defining=adj_dm_def,
-                    )
+            distinct_sent_terms = [(c, p) for c, _d, _a, p, _m, _s in sent_hits]
+            distinct_sent_canon_count = len({c for c, _p in distinct_sent_terms})
 
-                    sent_key = (idx_b, s_idx)
-                    rec = records.get(canonical)
-                    if rec is None:
-                        rec = {
-                            "term": surface,
-                            "canonical": canonical,
-                            "domain": domain,
-                            "first_location": s_loc,
-                            "_first_sent_key": sent_key,
-                            "region": blk["region"],
-                            "total_count": 0,
-                            "regions": [],
-                            "_reg_set": set(),
-                            "locations": [],
-                            "_loc_set": set(),
-                            "first_explained": explained_here,
-                            "explained_later_at": None,
-                            "excerpt": _collapse_ws(unm_sent, limit=180),
-                        }
-                        records[canonical] = rec
-                    else:
-                        if not rec["first_explained"] and explained_here:
-                            if rec["_first_sent_key"] == sent_key:
-                                rec["first_explained"] = True
-                            elif rec["explained_later_at"] is None:
-                                rec["explained_later_at"] = s_loc
+            for canonical, domain, is_acronym, pat, m, surface in sent_hits:
+                m_loc = s_loc
+                m_in_def = s_in_def
+                surf_pos = joined.find(surface, pos)
+                if surf_pos != -1 and surf_pos < pos + len(unm_sent) + 80:
+                    m_li = max(0, bisect_right(line_offsets, surf_pos) - 1)
+                    _, m_loc, m_in_def = items[m_li]
 
-                    rec["total_count"] += 1
-                    if blk["region"] not in rec["_reg_set"]:
-                        rec["_reg_set"].add(blk["region"])
-                        rec["regions"].append(blk["region"])
-                    if s_loc not in rec["_loc_set"] and len(rec["locations"]) < 6:
-                        rec["_loc_set"].add(s_loc)
-                        rec["locations"].append(s_loc)
+                explained_here = m_in_def or _has_local_specialist_explanation(
+                    sent_scan,
+                    m.start(),
+                    m.end(),
+                    is_acronym=is_acronym,
+                    mapping=mres.mapping,
+                    term_pattern=pat,
+                    canonical=canonical,
+                    other_specialist_patterns=distinct_sent_terms,
+                    sent_specialist_count=distinct_sent_canon_count,
+                    next_sent_masked=nxt_sm,
+                    prev_dmath_defining=sent_prev_dm_def,
+                    next_dmath_defining=sent_next_dm_def,
+                )
+
+                sent_key = (idx_b, s_idx)
+                rec = records.get(canonical)
+                if rec is None:
+                    rec = {
+                        "term": surface,
+                        "canonical": canonical,
+                        "domain": domain,
+                        "first_location": m_loc,
+                        "_first_sent_key": sent_key,
+                        "region": blk["region"],
+                        "total_count": 0,
+                        "regions": [],
+                        "_reg_set": set(),
+                        "locations": [],
+                        "_loc_set": set(),
+                        "first_explained": explained_here,
+                        "explained_later_at": None,
+                        "excerpt": _collapse_ws(unm_sent, limit=180),
+                    }
+                    records[canonical] = rec
+                else:
+                    if not rec["first_explained"] and explained_here:
+                        if rec["_first_sent_key"] == sent_key:
+                            rec["first_explained"] = True
+                        elif rec["explained_later_at"] is None:
+                            rec["explained_later_at"] = m_loc
+
+                rec["total_count"] += 1
+                if blk["region"] not in rec["_reg_set"]:
+                    rec["_reg_set"].add(blk["region"])
+                    rec["regions"].append(blk["region"])
+                if m_loc not in rec["_loc_set"] and len(rec["locations"]) < 6:
+                    rec["_loc_set"].add(m_loc)
+                    rec["locations"].append(m_loc)
 
     _REGION_RANK = {
         "abstract": 0,

@@ -2059,11 +2059,38 @@ _NON_GLOSS_PAREN_PREFIX_RE = re.compile(
     r"for|with|at|in|on|from|by|under|over|between|through|without|"
     r"up\s+to|neglecting|ignoring|here|note\s+that|recall|remember|"
     r"respectively|similarly|conversely|moreover|however|instead|"
-    r"hereafter|henceforth|throughout|above|below|"
+    r"hereafter|henceforth|throughout|above|below|not\s+shown|colou?r\s+online|"
+    r"which\s+we|that\s+we|to\s+be\s+(?:defined|discussed|shown|derived|proved|computed)|"
+    r"first\s+(?:introduced|proposed|studied|derived|obtained|proved|discovered)|"
+    r"(?:(?:previously|recently|originally|numerically|analytically|experimentally)\s+)?"
+    r"(?:introduced|proposed|studied|derived|obtained|computed|evaluated|calculated|measured|"
+    r"chosen|selected|fixed|taken|set|used|shown|plotted|discussed|reviewed)\s+"
+    r"(?:by|in|via|using|from|for|at|with|to|numerically|analytically)|"
     r"e\.g\.?|for\s+example|for\s+instance|such\s+as|"
     r"as\s+(?:in|shown|defined|discussed|noted|proved|explained|above|below)|"
     r"and\s+similarly|or\s+vice\s+versa)\b)",
     re.IGNORECASE,
+)
+
+_PLOT_STYLE_ANCHOR_WORDS: frozenset[str] = frozenset(
+    {
+        "line", "lines", "curve", "curves", "circle", "circles", "square", "squares",
+        "triangle", "triangles", "diamond", "diamonds", "cross", "crosses", "star", "stars",
+        "dot", "dots", "marker", "markers", "symbol", "symbols", "bar", "bars", "arrow",
+        "arrows", "band", "bands", "region", "regions", "box", "boxes", "histogram",
+        "contour", "contours", "panel", "panels", "inset", "insets", "shown", "plotted",
+        "online",
+    }
+)
+_PLOT_STYLE_ALL_WORDS: frozenset[str] = _PLOT_STYLE_ANCHOR_WORDS | frozenset(
+    {
+        "red", "blue", "green", "black", "gray", "grey", "orange", "purple", "yellow",
+        "cyan", "magenta", "brown", "pink", "dark", "light", "white", "color", "colour",
+        "solid", "dashed", "dotted", "dash", "thick", "thin", "bold", "open", "filled",
+        "closed", "hollow", "empty", "shaded", "colored", "coloured", "vertical",
+        "horizontal", "top", "bottom", "left", "right", "upper", "lower", "middle",
+        "center", "centre", "main", "indicated", "marked", "data",
+    }
 )
 
 _PAREN_GLOSS_LEADIN_RE = re.compile(
@@ -2072,23 +2099,69 @@ _PAREN_GLOSS_LEADIN_RE = re.compile(
     re.IGNORECASE,
 )
 
+_APP_COMMA_STOP_WORDS = (
+    r"and|or|but|while|whereas|which|where|when|if|so|thus|hence|yet|nor|"
+    r"of|over|on|in|for|at|to|from|by|under|across|into|through|with|without|via|as|"
+    r"acting|satisfying|admitting|obeying|vanishing|holding|giving|yielding|mapping|relating|"
+    r"is|are|was|were|be|been|has|have|had|can|could|may|might|will|would|shall|should|must|"
+    r"admits?|satisf(?:y|ies)|obeys?|holds?|gives?|yields?|shows?|proves?|implies?|requires?|"
+    r"we|it|they|this|these|those|there|each|every|all|such|both|neither|either|"
+    r"states?|operators?|algebras?|spaces?|rings?|domains?|matrices|matrix|maps?|channels?|"
+    r"systems?|models?|chains?|functionals?|elements?|ideals?|points?|vectors?|functions?|"
+    r"modes?|phases?|fields?|sets?|groups?|representations?"
+)
+
 _APPOSITIVE_GLOSS_RE = re.compile(
-    r"(?:,\s*|(?:---|--|—)\s*)(?:\bi\.e\.(?![A-Za-z])|\b(?:namely|that\s+is(?:\s+to\s+say)?)\b)[,\s:]*"
-    r"([^,.;!?\n—\)]{6,220}?)(?=(?:[,;]|---|--|—|\.(?!\d)|\)|$))",
+    r"(?:,\s*|(?:---|--|—)\s*)"
+    r"(?:\bi\.e\.(?![A-Za-z])|\b(?:namely|meaning|that\s+is(?:\s+to\s+say)?)\b)[,\s:]*"
+    r"((?:[^,.;!?\n—\)]|,(?!\s*(?:(?:"
+    + _APP_COMMA_STOP_WORDS
+    + r")\b|<[A-Z]+_[1-9]\d*>|[A-Za-z-]+\s*[.;!?]))){4,220}?)"
+    r"(?=(?:,\s*(?:(?:"
+    + _APP_COMMA_STOP_WORDS
+    + r")\b|<[A-Z]+_[1-9]\d*>|[A-Za-z-]+\s*[.;!?])|;|---|--|—|\.(?!\d)|\)|$))",
+    re.IGNORECASE,
+)
+
+_EMDASH_APPOSITIVE_GLOSS_RE = re.compile(
+    r"(?:---|—)\s*((?:a|an|the)\s+[^.;!?\n—]{8,180}?)\s*(?:---|—)",
+    re.IGNORECASE,
+)
+_EMDASH_META_ASIDE_RE = re.compile(
+    r"(?:<(?:CITE|REF)_[1-9]\d*>|"
+    r"\b(?:section|sec\.?|appendix|app\.?|figure|fig\.?|panel|table|tab\.?|"
+    r"paper|work|study|result|topic|focus|consequence|discussed|shown|plotted|"
+    r"revisit|below|above|next|previous)\b)",
     re.IGNORECASE,
 )
 
 _BY_MEAN_GLOSS_RE = re.compile(
-    r"\bby\s+(?:the\s+term\s+|the\s+|a\s+|an\s+)?([A-Za-z][A-Za-z0-9\s'-]{1,45}?)"
+    r"\bby\s+(?:the\s+term\s+|the\s+|a\s+|an\s+)?"
+    r"((?:<MATH_[1-9]\d*>-[A-Za-z][A-Za-z0-9\s'-]{0,40}?|[A-Za-z][A-Za-z0-9\s'-]{1,45}?))"
     r"(?:\s*<MATH_[1-9]\d*>)?\s*,?\s*we\s+mean\s+"
     r"([^.;!?\n—]{6,220}?)(?=(?:;|---|--|—|\.(?!\d)|$))",
     re.IGNORECASE,
 )
 
 _DEFINED_AS_GLOSS_RE = re.compile(
-    r"(?:^|[.;!?]\s+|\n)\s*(?:the\s+|a\s+|an\s+)?([A-Za-z][A-Za-z0-9\s'-]{2,45}?)"
+    r"(?:^|[.;!?]\s+|\n)\s*"
+    r"(?:(?:Here|Specifically|Formally|Precisely|Recall\s+that|Note\s+that|"
+    r"In\s+this\s+(?:paper|work|section))\s*,?\s+)?"
+    r"(?:the\s+|a\s+|an\s+)?"
+    r"((?:<MATH_[1-9]\d*>-[A-Za-z][A-Za-z0-9\s'-]{0,40}?|[A-Za-z][A-Za-z0-9\s'-]{2,45}?))"
     r"(?:\s*<MATH_[1-9]\d*>)?\s+"
     r"(?:is|are)\s+defined\s+(?:as|to\s+be)\s+"
+    r"([^.;!?\n—]{6,220}?)(?=(?:,\s*(?:where|which|and\s+hence|and\s+thus|so\s+that)\b|;|---|--|—|\.(?!\d)|$))",
+    re.IGNORECASE,
+)
+
+_WE_DEFINE_GLOSS_RE = re.compile(
+    r"(?:^|[.;!?]\s+|\n)\s*"
+    r"(?:(?:Here|Specifically|Formally|Precisely)\s*,?\s+)?"
+    r"we\s+define\s+(?:the\s+|a\s+|an\s+)"
+    r"((?:<MATH_[1-9]\d*>-[A-Za-z][A-Za-z0-9\s'-]{0,40}?|[A-Za-z][A-Za-z0-9\s'-]{2,45}?))"
+    r"(?:\s*<MATH_[1-9]\d*>)?\s+"
+    r"(?:as|to\s+be)\s+"
     r"([^.;!?\n—]{6,220}?)(?=(?:,\s*(?:where|which|and\s+hence|and\s+thus|so\s+that)\b|;|---|--|—|\.(?!\d)|$))",
     re.IGNORECASE,
 )
@@ -2122,6 +2195,10 @@ _GLOSS_CANON_MAP: dict[str, str] = {
     "isometry": "isometr",
     "isometries": "isometr",
     "isometric": "isometr",
+    "topology": "topolog",
+    "topologies": "topolog",
+    "topological": "topolog",
+    "topologically": "topolog",
 }
 
 
@@ -2240,6 +2317,18 @@ def is_gloss_preserved_in_prose(
     return True
 
 
+def _is_plot_or_layout_paren(inner_masked: str) -> bool:
+    """Return True if parenthetical prose is purely a figure/plot style or panel descriptor."""
+    prose = PLACEHOLDER_RE.sub(" ", inner_masked)
+    words = [w.lower() for w in re.findall(r"[A-Za-z]{2,}", prose)]
+    content = [w for w in words if w not in _GLOSS_STOPWORDS]
+    if not content:
+        return False
+    return any(w in _PLOT_STYLE_ANCHOR_WORDS for w in content) and all(
+        w in _PLOT_STYLE_ALL_WORDS for w in content
+    )
+
+
 def _prepare_masked_for_gloss_scan(masked_text: str) -> str:
     """Strip IR headers/tags and formatting wrappers while keeping placeholders & punctuation intact."""
     s = ROLE_LINE_RE.sub(" ", masked_text)
@@ -2247,11 +2336,15 @@ def _prepare_masked_for_gloss_scan(masked_text: str) -> str:
     s = re.sub(r"(?m)^\s*[-*•]\s+", "", s)
     for _ in range(2):
         s = _FMT_MACRO_RE.sub(r"\1", s)
-    s = s.replace("``", "").replace("''", "")
+    s = s.replace("``", "").replace("''", "").replace('"', "")
     return s
 
 
-def _extract_preceding_term_phrase(prefix: str) -> str:
+def _extract_preceding_term_phrase(
+    prefix: str,
+    *,
+    mapping: dict[str, str] | None = None,
+) -> str:
     """Extract the 1-3 word term immediately preceding an inline gloss trigger, or '' if invalid."""
     trimmed = prefix.rstrip()
     if not trimmed:
@@ -2264,7 +2357,15 @@ def _extract_preceding_term_phrase(prefix: str) -> str:
         return ""
     # Stop at nearest clause boundary
     clause_tail = re.split(r"[.,;:!?(\[\n—]", trimmed)[-1].strip()
-    raw_words = re.findall(r"[A-Za-z][A-Za-z0-9'-]*", clause_tail)
+    # Preserve math-prefixed compounds like `$C^*$-algebra` without leaking `<MATH_1>` token text
+    m_mc = re.search(r"(<MATH_[1-9]\d*>)([-][A-Za-z][A-Za-z0-9'-]*)$", clause_tail)
+    if m_mc:
+        math_tok, suffix = m_mc.group(1), m_mc.group(2)
+        if mapping and math_tok in mapping:
+            return f"{mapping[math_tok]}{suffix}"
+        return suffix.lstrip("-")
+    clause_no_ph = PLACEHOLDER_RE.sub(" ", clause_tail)
+    raw_words = re.findall(r"[A-Za-z][A-Za-z0-9'-]*", clause_no_ph)
     if not raw_words:
         return ""
     last_low = raw_words[-1].lower()
@@ -2309,9 +2410,13 @@ def extract_term_glosses(
             return
         if prose_word_count(body_clean) > 35:
             return
-        term_stems = set(_extract_gloss_stems(term))
+        clean_term = unmask_text(term.strip(), m_res.mapping, strict=False).strip()
+        term_stems = set(_extract_gloss_stems(clean_term))
         core_stems = [st for st in _extract_gloss_stems(body_clean) if st not in term_stems]
-        if len(core_stems) < 2:
+        if pattern in ("appositive", "by_mean"):
+            if len(core_stems) < 1 or (len(core_stems) == 1 and len(core_stems[0]) < 5):
+                return
+        elif len(core_stems) < 2:
             return
         unmasked_gloss = unmask_text(body_clean, m_res.mapping, strict=False)
         unmasked_gloss = re.sub(r"\s+", " ", unmasked_gloss).strip(" ,;:")
@@ -2324,13 +2429,19 @@ def extract_term_glosses(
         covered_spans.append(span)
         glosses.append(
             TermGloss(
-                term=term.strip(),
+                term=clean_term,
                 gloss=unmasked_gloss,
                 pattern=pattern,
                 core_stems=core_stems,
                 span=span,
             )
         )
+
+    def _is_valid_explicit_term(raw_term: str) -> bool:
+        toks = re.findall(r"[A-Za-z][A-Za-z0-9'-]*", PLACEHOLDER_RE.sub(" ", raw_term))
+        if not toks:
+            return False
+        return toks[0].lower() not in _GLOSS_STOPWORDS and toks[-1].lower() not in _GLOSS_NON_TERM_VERBS
 
     # 1. Parenthetical glosses: `<term> (<gloss>)`
     i = 0
@@ -2346,8 +2457,12 @@ def extract_term_glosses(
                     and not re.fullmatch(r"[A-Z0-9-]{2,8}s?", inner)
                     and not re.fullmatch(r"[a-zA-Z0-9]{1,3}|[ivxIVX]{1,4}", inner)
                     and not _NON_GLOSS_PAREN_PREFIX_RE.match(inner)
+                    and not _is_plot_or_layout_paren(inner)
                 ):
-                    term = _extract_preceding_term_phrase(work[max(0, i - 90) : i])
+                    term = _extract_preceding_term_phrase(
+                        work[max(0, i - 90) : i],
+                        mapping=m_res.mapping,
+                    )
                     if term:
                         body = _PAREN_GLOSS_LEADIN_RE.sub("", inner).strip()
                         _register(term, body, "paren", (i, end))
@@ -2355,15 +2470,37 @@ def extract_term_glosses(
                 continue
         i += 1
 
-    # 2. Appositive `i.e.` / `namely` / `that is` glosses
+    # 2. Appositive `i.e.` / `namely` / `meaning` / `that is` glosses
     for m in _APPOSITIVE_GLOSS_RE.finditer(work):
         if _overlaps(m.start(), m.end()):
             continue
         body = m.group(1).strip()
-        if _NON_GLOSS_PAREN_PREFIX_RE.match(body):
+        if _NON_GLOSS_PAREN_PREFIX_RE.match(body) or _is_plot_or_layout_paren(body):
             continue
-        term = _extract_preceding_term_phrase(work[max(0, m.start() - 90) : m.start()])
-        _register(term, body, "appositive", (m.start(), m.end()))
+        term = _extract_preceding_term_phrase(
+            work[max(0, m.start() - 90) : m.start()],
+            mapping=m_res.mapping,
+        )
+        if term:
+            _register(term, body, "appositive", (m.start(), m.end()))
+
+    # 2b. Paired em-dash appositive glosses: `<term>---the/a/an <gloss>---`
+    for m in _EMDASH_APPOSITIVE_GLOSS_RE.finditer(work):
+        if _overlaps(m.start(), m.end()):
+            continue
+        body = m.group(1).strip()
+        if (
+            _NON_GLOSS_PAREN_PREFIX_RE.match(body)
+            or _is_plot_or_layout_paren(body)
+            or _EMDASH_META_ASIDE_RE.search(body)
+        ):
+            continue
+        term = _extract_preceding_term_phrase(
+            work[max(0, m.start() - 90) : m.start()],
+            mapping=m_res.mapping,
+        )
+        if term:
+            _register(term, body, "appositive", (m.start(), m.end()))
 
     # 3. `By X we mean Y`
     for m in _BY_MEAN_GLOSS_RE.finditer(work):
@@ -2371,17 +2508,23 @@ def extract_term_glosses(
             continue
         term = m.group(1).strip()
         body = m.group(2).strip()
-        _register(term, body, "by_mean", (m.start(), m.end()))
+        if _is_valid_explicit_term(term):
+            _register(term, body, "by_mean", (m.start(), m.end()))
 
-    # 4. `X is defined as Y` (prose definitions, ignoring pure-math definitions)
-    for m in _DEFINED_AS_GLOSS_RE.finditer(work):
-        if _overlaps(m.start(), m.end()):
-            continue
-        term = m.group(1).strip()
-        body = m.group(2).strip()
-        if _NON_GLOSS_PAREN_PREFIX_RE.match(body):
-            continue
-        _register(term, body, "defined_as", (m.start(), m.end()))
+    # 4. `X is defined as Y` and `We define X as Y` (prose definitions, ignoring formula-only math definitions)
+    for def_pat in (_DEFINED_AS_GLOSS_RE, _WE_DEFINE_GLOSS_RE):
+        for m in def_pat.finditer(work):
+            if _overlaps(m.start(), m.end()):
+                continue
+            term = m.group(1).strip()
+            body = m.group(2).strip()
+            if not _is_valid_explicit_term(term):
+                continue
+            if _NON_GLOSS_PAREN_PREFIX_RE.match(body):
+                continue
+            if re.match(r"^(?:the\s+)?<(?:MATH|DMATH)_[1-9]\d*>", body, re.IGNORECASE):
+                continue
+            _register(term, body, "defined_as", (m.start(), m.end()))
 
     return glosses
 
@@ -2401,26 +2544,31 @@ def _check_dropped_term_gloss(
     dropped: list[TermGloss] = []
 
     for gl in glosses:
-        # Exempt if the glossed term or gloss phrase was explicitly replaced via `approved_rephrases`
+        eff_gloss = gl.gloss
+        outside_masked = work[: gl.span[0]] + " " + work[gl.span[1] :]
+        outside_prose = _clean_prose_for_drift(outside_masked, strip_ir_tags=True)
+
+        # If the glossed TERM itself was retired via `approved_rephrases`, skip its gloss;
+        # if a phrase INSIDE the gloss was rephrased, substitute it rather than disabling the check.
         if approved_rephrases:
-            skip_rephrased = False
-            for old_key in approved_rephrases:
+            skip_retired_term = False
+            for old_key, new_val in approved_rephrases.items():
                 ok = old_key.strip()
+                nv = str(new_val).strip() if new_val is not None else ""
                 if not ok:
                     continue
                 pat_old = _phrase_pattern(ok)
-                if (pat_old.search(gl.gloss) or (gl.term and pat_old.search(gl.term))) and not pat_old.search(
-                    cand_prose
-                ):
-                    skip_rephrased = True
+                if gl.term and pat_old.search(gl.term) and not pat_old.search(cand_prose):
+                    skip_retired_term = True
                     break
-            if skip_rephrased:
+                if pat_old.search(eff_gloss) and nv:
+                    eff_gloss = pat_old.sub(nv, eff_gloss)
+                    outside_prose = pat_old.sub(nv, outside_prose)
+            if skip_retired_term:
                 continue
 
-        outside_masked = work[: gl.span[0]] + " " + work[gl.span[1] :]
-        outside_prose = _clean_prose_for_drift(outside_masked, strip_ir_tags=True)
         if not is_gloss_preserved_in_prose(
-            gl.gloss,
+            eff_gloss,
             cand_prose,
             term_text=gl.term,
             orig_outside_prose=outside_prose,

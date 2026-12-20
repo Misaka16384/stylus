@@ -748,3 +748,300 @@ async def test_adversarial_edge_cases_specialist_locator_and_gloss_conservation(
         any(a.get("code") == "DROPPED_TERM_GLOSS" for a in c.drift_alerts)
         for c in resp_skel.candidates
     )
+
+
+@pytest.mark.asyncio
+async def test_specialist_and_gloss_regression_fixes_from_review() -> None:
+    r"""Regression coverage for bugs identified during skeptical review:
+    1. Generic next sentences (`Here we...`, `Specifically, we...`, `Recall that...`) must NOT
+       excuse unexplained specialist terms, while genuine next-sentence definitions MUST.
+    2. Multi-term sentence + next sentence defining only ONE term still flags the other term.
+    3. Unrelated preceding/following display equations and unrelated inline equations must NOT
+       excuse specialist terms.
+    4. Author initials (`S. Choi`, `M.-D. Choi`), year citations (`Choi (1975)`), and
+       `in Ref.~\cite{...}` must NOT falsely trigger specialist-term hits.
+    5. `weak-*` / `weak-$*$` detection, `GNS (Gelfand--Naimark--Segal)` post-paren explanation,
+       and LaTeX-accent whitelist matching (`Choi--Jamio\l{}kowski`).
+    6. Author gloss extraction with internal coordinate commas, `meaning`, paired em-dashes,
+       straight quotes, math-prefixed terms (`$C^*$-algebra`, no `MATH` token leak),
+       `Here, X is defined as ...`, `We define X as ...`, and 1-word explicit `i.e.` glosses.
+    7. Plot/style/meta parentheticals (`blue dashed curve`, `open circles`, `which we obtain`)
+       and pure-math `is defined as $H = ...$` definitions must NOT false-trigger.
+    8. `approved_rephrases` replacing a word inside a gloss substitutes into the gloss check
+       rather than silently disabling `DROPPED_TERM_GLOSS`.
+    9. Guided `redraft_paragraph` accepts smooth rephrases of short (`<= 3` word) author glosses
+       (e.g. `ultraweakly continuous` -> `continuous in the ultraweak topology`) and math+prose
+       glosses without duplicating already-present math placeholders.
+    """
+    # 1-2. Next-sentence window precision & recall
+    lines_generic_next = [
+        SourceLine(
+            "m.tex",
+            1,
+            "We apply Kaplansky's density theorem to the local algebra. Here we focus on one-dimensional spin chains at finite temperature.",
+            "main",
+            1,
+        ),
+        SourceLine(
+            "m.tex",
+            2,
+            "We compute the Radon--Nikodym derivative of the reduced state. Specifically, we restrict attention to zero temperature.",
+            "main",
+            2,
+        ),
+        SourceLine(
+            "m.tex",
+            3,
+            "We use the Smith normal form to diagonalize the coupling matrix. Recall that the lattice has periodic boundaries.",
+            "main",
+            3,
+        ),
+    ]
+    canons_gn = {
+        x["canonical"] for x in audit_unexplained_specialist_terms(lines_generic_next)["unexplained_specialist_terms"]
+    }
+    assert {"Kaplansky", "Radon--Nikodym", "Smith normal form"} <= canons_gn
+
+    lines_multi_next = [
+        SourceLine(
+            "m.tex",
+            1,
+            "We combine Kaplansky's density theorem with the Casoratian. Specifically, the Casoratian is the discrete analogue of the Wronskian.",
+            "main",
+            1,
+        )
+    ]
+    canons_mn = {
+        x["canonical"] for x in audit_unexplained_specialist_terms(lines_multi_next)["unexplained_specialist_terms"]
+    }
+    assert canons_mn == {"Kaplansky"}
+
+    lines_valid_next = [
+        SourceLine(
+            "m.tex",
+            1,
+            "We apply the Casoratian to the recursion. The Casoratian is the discrete analogue of the Wronskian.",
+            "main",
+            1,
+        ),
+        SourceLine(
+            "m.tex",
+            2,
+            "We restrict to a Noetherian ring. A Noetherian ring is defined as a ring in which every ideal is finitely generated.",
+            "main",
+            2,
+        ),
+        SourceLine(
+            "m.tex",
+            3,
+            "We invoke the Radon--Nikodym derivative. The Radon--Nikodym derivative measures the ratio of two measures.",
+            "main",
+            3,
+        ),
+    ]
+    assert audit_unexplained_specialist_terms(lines_valid_next)["unexplained_specialist_terms"] == []
+
+    # 3. Unrelated display & inline equations must NOT excuse specialist terms
+    lines_unrel_eq = [
+        SourceLine("m.tex", 1, "We study the transverse-field Ising Hamiltonian", "main", 1),
+        SourceLine("m.tex", 2, r"\begin{equation}", "main", 1),
+        SourceLine("m.tex", 3, r"H = -J \sum_i \sigma_i^z \sigma_{i+1}^z - h \sum_i \sigma_i^x .", "main", 1),
+        SourceLine("m.tex", 4, r"\end{equation}", "main", 1),
+        SourceLine(
+            "m.tex",
+            5,
+            "By Kaplansky's density theorem and the Radon--Nikodym derivative, the ground state is unique.",
+            "main",
+            1,
+        ),
+        SourceLine("m.tex", 6, "We apply the Cuntz algebra to compute the correlation function", "main", 2),
+        SourceLine("m.tex", 7, r"\begin{equation}", "main", 2),
+        SourceLine("m.tex", 8, r"C(r) = \langle O_0 O_r \rangle .", "main", 2),
+        SourceLine("m.tex", 9, r"\end{equation}", "main", 2),
+        SourceLine(
+            "m.tex",
+            10,
+            r"For the Hamiltonian $H = -J \sum_i Z_i Z_{i+1}$ we invoke a Hausdorff space.",
+            "main",
+            3,
+        ),
+    ]
+    canons_eq = {
+        x["canonical"] for x in audit_unexplained_specialist_terms(lines_unrel_eq)["unexplained_specialist_terms"]
+    }
+    assert {"Kaplansky", "Radon--Nikodym", "Cuntz", "Hausdorff"} <= canons_eq
+
+    # 4. Author initials, year citations, and `in Ref.~\cite{...}`
+    lines_authors = [
+        SourceLine("m.tex", 1, r"Recent experiments by S. Choi, J. Choi, and M. D. Lukin observed discrete time crystals.", "main", 1),
+        SourceLine("m.tex", 2, r"As proved by Choi (1975) and by Kaplansky in Ref.~\cite{kap1951}, the bound is tight.", "main", 2),
+        SourceLine("m.tex", 3, r"Following M.-D. Choi, we evaluate the channel capacity.", "main", 3),
+        SourceLine("m.tex", 4, r"S. Choi, J. Choi, and coauthors studied Floquet dynamics.", "main", 4),
+    ]
+    assert audit_unexplained_specialist_terms(lines_authors)["unexplained_specialist_terms"] == []
+
+    # 5. weak-* / weak-$*$, GNS (Gelfand--Naimark--Segal), and accent whitelist normalization
+    lines_misc = [
+        SourceLine("m.tex", 1, r"We establish weak-* convergence and weak-$*$ continuity of the sequence.", "main", 1),
+        SourceLine(
+            "m.tex",
+            2,
+            "We apply the GNS (Gelfand--Naimark--Segal) construction, which is a canonical map from a state to a Hilbert-space representation.",
+            "main",
+            2,
+        ),
+    ]
+    misc_canons = {
+        x["canonical"] for x in audit_unexplained_specialist_terms(lines_misc)["unexplained_specialist_terms"]
+    }
+    assert misc_canons == {"weak-star"}
+
+    lines_acc = [SourceLine("m.tex", 1, r"We compute the Choi--Jamio\l{}kowski operator.", "main", 1)]
+    rules_acc = ProjectRules(allowed_jargon=["Choi--Jamiołkowski operator"])
+    assert audit_unexplained_specialist_terms(lines_acc, rules=rules_acc)["unexplained_specialist_terms"] == []
+
+    # 5b. Cross-reference / deferral parentheticals must NOT suppress unexplained specialist terms
+    lines_defer = [
+        SourceLine("m.tex", 1, r"We consider the Casoratian (see the Supplemental Material for details).", "main", 1),
+        SourceLine("m.tex", 2, r"We apply Kaplansky's density theorem (see Appendix A for a proof).", "main", 2),
+        SourceLine("m.tex", 3, r"We compute the Radon--Nikodym derivative (see Ref.~\cite{foo} for a pedagogical review).", "main", 3),
+        SourceLine("m.tex", 4, r"We use a Hausdorff space (introduced in Sec. II below).", "main", 4),
+    ]
+    canons_defer = {
+        x["canonical"] for x in audit_unexplained_specialist_terms(lines_defer)["unexplained_specialist_terms"]
+    }
+    assert {"Casoratian", "Kaplansky", "Radon--Nikodym", "Hausdorff"} <= canons_defer
+
+    # 6. Expanded gloss patterns & zero placeholder leak into `TermGloss.term`
+    g_cstar = extract_term_glosses(
+        r"The algebra is a $C^*$-algebra, i.e., a closed, self-adjoint algebra of bounded operators."
+    )
+    assert len(g_cstar) == 1
+    assert g_cstar[0].term == r"$C^*$-algebra"
+    assert "MATH" not in g_cstar[0].term
+    assert "self-adjoint algebra of bounded operators" in g_cstar[0].gloss
+
+    for sample, expected_sub in (
+        ("We work over a PID, i.e., a commutative, integral domain in which every ideal is principal.", "integral domain"),
+        ("We consider a PID, meaning an integral domain in which every ideal is principal.", "integral domain"),
+        ('By "normal" we mean ultraweakly continuous.', "ultraweakly continuous"),
+        (r"By a $C^*$-algebra we mean a norm-closed self-adjoint subalgebra of bounded operators.", "norm-closed"),
+        ("Here, a Hausdorff space is defined as a topological space separating distinct points by disjoint open sets.", "disjoint open sets"),
+        ("We define a factor as a von Neumann algebra with trivial center.", "trivial center"),
+        ("We restrict to faithful, i.e., nondegenerate, states.", "nondegenerate"),
+        ("The Casoratian---the discrete analogue of the Wronskian---vanishes identically.", "Wronskian"),
+    ):
+        gs = extract_term_glosses(sample)
+        assert gs and any(expected_sub in g.gloss for g in gs), f"Missed gloss in: {sample}"
+
+    # Verify `Recall that` is NOT polluted into term name
+    g_recall = extract_term_glosses(
+        "Recall that a Noetherian ring is defined as a ring in which every ideal is finitely generated."
+    )
+    assert len(g_recall) == 1
+    assert g_recall[0].term == "Noetherian ring"
+
+    # 7. Negative controls: plot descriptors, meta parentheticals, and pure-math `is defined as`
+    for non_gloss in (
+        r"We plot the magnetization (red solid line) and susceptibility (blue dashed curve) in Fig.~\ref{fig:1}.",
+        r"The gap (open circles) matches the exact diagonalization data (filled squares) in the lower panel.",
+        r"The ground state (which we obtain via DMRG) exhibits algebraic correlations.",
+        r"The Hamiltonian (first introduced by Kitaev) supports Majorana zero modes.",
+        r"The effective Hamiltonian is defined as $H_{\mathrm{eff}} = P H P$ in the low-energy sector.",
+        r"Here $G_{ij}$ is defined as $\langle \psi_i | \psi_j \rangle$ on the finite lattice.",
+        r"The Hamiltonian---the focus of the next section---commutes with $Q$.",
+        r"The gap---the main result of Ref.~\cite{foo}---vanishes at $g_c$.",
+    ):
+        assert extract_term_glosses(non_gloss) == [], f"False positive gloss in: {non_gloss}"
+
+    # 8. `approved_rephrases` on a minor word inside a gloss must NOT disable `DROPPED_TERM_GLOSS`
+    orig_reph = "We compute the Casoratian (the discrete analogue of the Wronskian on the chain)."
+    rep_reph_drop = audit_draft(
+        orig_reph,
+        "We compute the Casoratian on the lattice.",
+        approved_rephrases={"chain": "lattice"},
+        strict_alerts=True,
+    )
+    assert any(a.code == "DROPPED_TERM_GLOSS" for a in rep_reph_drop.drift_alerts)
+    rep_reph_keep = audit_draft(
+        orig_reph,
+        "We compute the Casoratian, the discrete analogue of the Wronskian on the lattice.",
+        approved_rephrases={"chain": "lattice"},
+        strict_alerts=True,
+    )
+    assert not any(a.code == "DROPPED_TERM_GLOSS" for a in rep_reph_keep.drift_alerts)
+
+    # 9. Guided `redraft_paragraph` accepts smooth rephrases of short (<=3 word) glosses
+    #    and math+prose glosses without duplicating existing math placeholders
+    cfg = load_config()
+    orig_short = "We consider normal (ultraweakly continuous) states on a spin chain."
+    aud_short = audit_draft(orig_short, "We consider normal states on a spin chain.")
+    assert aud_short.missing_premises == ["ultraweakly continuous"]
+    skel_short = (
+        "[ROLE] setup\n"
+        "[POINTS]\n"
+        "- [rigor: definition] Consider normal states on a spin chain.\n"
+    )
+
+    class _ShortGlossRephraseBackend:
+        async def generate_candidates(
+            self, prompt, style, *, n=None, base_seed=1042, max_tokens_override=None
+        ):
+            t = "We consider normal states, continuous in the ultraweak topology, on a spin chain."
+            return [RawCandidate(i, base_seed + i, t, t) for i in range(n or 1)]
+
+    redraft_short = await redraft_paragraph(
+        skel_short,
+        "prl",
+        cfg,
+        missing_premises=aud_short.missing_premises,
+        original=orig_short,
+        backend=_ShortGlossRephraseBackend(),
+        n=1,
+    )
+    assert redraft_short.tier0_count == 1
+    assert redraft_short.candidates[0].fidelity_tier == 0
+    assert redraft_short.candidates[0].repair_needed == []
+
+    # Math+prose gloss round-trip where math entity is already present in skeleton
+    orig_mp = (
+        r"The local algebra is a factor (a von Neumann algebra with trivial center "
+        r"$\mathcal{Z}(\mathcal{M}) = \mathbb{C} I$)."
+    )
+    skel_mp = (
+        "[ROLE] setup\n"
+        "[POINTS]\n"
+        r"- [rigor: definition] The local algebra is a factor satisfying $\mathcal{Z}(\mathcal{M}) = \mathbb{C} I$.\n"
+    )
+    aud_mp = audit_draft(
+        orig_mp,
+        r"The local algebra is a factor satisfying $\mathcal{Z}(\mathcal{M}) = \mathbb{C} I$.",
+        strict_alerts=True,
+    )
+    assert any("von Neumann algebra" in m for m in aud_mp.missing_premises)
+
+    mp_prompts: list[str] = []
+
+    class _MathProseGlossBackend:
+        async def generate_candidates(
+            self, prompt, style, *, n=None, base_seed=1042, max_tokens_override=None
+        ):
+            mp_prompts.append(prompt)
+            t = "The local algebra is a factor, a von Neumann algebra whose center <MATH_1> is trivial."
+            return [RawCandidate(0, base_seed, t, t)]
+
+    redraft_mp = await redraft_paragraph(
+        skel_mp,
+        "prl",
+        cfg,
+        missing_premises=aud_mp.missing_premises,
+        original=orig_mp,
+        backend=_MathProseGlossBackend(),
+        n=1,
+    )
+    assert len(mp_prompts) == 1
+    assert mp_prompts[0].count("<MATH_1>") == 1
+    assert "<MATH_2>" not in mp_prompts[0]
+    assert redraft_mp.tier0_count == 1
+    assert redraft_mp.candidates[0].fidelity_tier == 0
+
