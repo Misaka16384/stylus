@@ -735,7 +735,7 @@ def build_mcp_server(config_path: Path | None = None):
         strict_alerts: bool = True,
         profile: str = "auto",
     ) -> str:
-        """Run deterministic cross-step audit (Original Draft <-> Final Candidate) with entity conservation, locked-term checks, 13 drift alert classes (9 high-risk hard-blockers under default `strict_alerts=True` + medium `DENSITY_REGRESSION`), `density_comparison`, `fidelity_passed` / `missing_premises`, mentor lint, context rephrases, and claim checklist."""
+        """Run deterministic cross-step audit (Original Draft <-> Final Candidate) with entity conservation, locked-term checks, 15 drift alert classes (9 v4.3 high-risk blockers + `DROPPED_TERM_GLOSS` author term-gloss conservation under default `strict_alerts=True` + medium advisories), `density_comparison`, `fidelity_passed` / `missing_premises`, mentor lint, context rephrases, and claim checklist."""
         if (profile or "").strip().lower() not in VALID_LINT_PROFILES:
             _fail(
                 f"Invalid profile '{profile}'. Expected one of: auto, prl_main, sm_appendix."

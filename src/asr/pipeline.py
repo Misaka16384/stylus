@@ -12,9 +12,11 @@ import time
 from dataclasses import asdict, dataclass, field
 
 from asr.audit import (
+    FIDELITY_BLOCKING_ALERT_CODES,
     HIGH_RISK_ALERT_CODES,
     evaluate_candidate_drift,
     extract_mandatory_premises,
+    is_gloss_preserved_in_prose,
 )
 from asr.backend import (
     InferenceBackend,
@@ -253,13 +255,42 @@ def _check_auto_locked_prose(text: str, terms: list[str]) -> list[str]:
 
 
 def _check_structured_premises(text: str, items: list[str]) -> list[str]:
-    """Return structured/math must-preserve items absent from `text`."""
+    """Return structured/math must-preserve items absent from `text`.
+
+    Short prose qualifiers (<= 3 words) require exact matching, whereas multi-word
+    explanatory glosses (>= 4 alphabetic words) also accept smooth appositive rephrasing
+    that preserves their core defining stems (and any embedded math entities).
+    """
     missing: list[str] = []
     for item in items:
         if _is_pure_prose_term(item):
-            if not check_forbidden_terms(text, [item]):
-                missing.append(item)
-        elif not _premise_present_in_chunk(item, text):
+            if check_forbidden_terms(text, [item]):
+                continue
+            item_words = re.findall(r"[A-Za-z]{2,}", item)
+            if len(item_words) >= 4 and is_gloss_preserved_in_prose(item, text):
+                continue
+            missing.append(item)
+        else:
+            if _premise_present_in_chunk(item, text):
+                continue
+            # For glosses containing both math and multi-word prose explanation, allow
+            # natural rephrasing once all embedded math entities are conserved.
+            m_item = mask_text(item, mask_numbers=True, preserve_comments=True)
+            item_prose = re.sub(r"<[A-Z]+_[1-9]\d*>", " ", m_item.masked)
+            if len(re.findall(r"[A-Za-z]{2,}", item_prose)) >= 4:
+                m_text = mask_text(text, mask_numbers=True, preserve_comments=True)
+                item_math_vals = {
+                    raw.strip()
+                    for tok, raw in m_item.mapping.items()
+                    if tok.startswith(("<MATH_", "<DMATH_"))
+                }
+                math_ok = all(
+                    _premise_present_in_chunk(raw_m, text)
+                    for raw_m in item_math_vals
+                )
+                cand_prose = re.sub(r"<[A-Z]+_[1-9]\d*>", " ", m_text.masked)
+                if math_ok and is_gloss_preserved_in_prose(item_prose, cand_prose):
+                    continue
             missing.append(item)
     return missing
 
@@ -300,11 +331,12 @@ def _extract_missing_premises_summary(
         for alert in top.drift_alerts:
             code = str(alert.get("code", ""))
             severity = str(alert.get("severity", ""))
-            if severity != "high" or code not in HIGH_RISK_ALERT_CODES:
+            if severity != "high" or code not in FIDELITY_BLOCKING_ALERT_CODES:
                 continue
             orig_matches = alert.get("original_matches") or []
             if code in (
                 "DROPPED_CONDITION",
+                "DROPPED_TERM_GLOSS",
                 "MISSING_MATH_QUALIFIER",
                 "MISSING_LOCKED_TERM",
                 "CONCEPT_SUBSTITUTION",
@@ -406,7 +438,7 @@ def _evaluate_raw_candidates(
         high_drift_codes = [
             a.code
             for a in drift_alert_objs
-            if a.severity == "high" and a.code in HIGH_RISK_ALERT_CODES
+            if a.severity == "high" and a.code in FIDELITY_BLOCKING_ALERT_CODES
         ]
         high_drift_count = len(high_drift_codes)
         repair_drift_codes = (
@@ -1058,7 +1090,12 @@ async def redraft_paragraph(
     skeleton_no_weights, _ = extract_skeleton_weights(skeleton, drop_cut_candidates=False)
     inlined_skeleton = inline_missing_premises_into_skeleton(skeleton_no_weights, cleaned_missing)
     prose_missing, _structured_missing = _split_prose_and_structured_terms(cleaned_missing)
-    merged_locked = _merge_locked_terms(list(locked_terms or []), prose_missing)
+    # Lock short qualifiers verbatim (<= 3 words); multi-word gloss clauses stay enforced
+    # via `must_preserve` + `DROPPED_TERM_GLOSS` so Comet can weave them smoothly into prose.
+    short_prose_missing = [
+        p for p in prose_missing if len(re.findall(r"[A-Za-z]{2,}", p)) <= 3
+    ]
+    merged_locked = _merge_locked_terms(list(locked_terms or []), short_prose_missing)
 
     resp = await draft_paragraph(
         inlined_skeleton,

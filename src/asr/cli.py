@@ -1200,18 +1200,25 @@ def scan_paper_cmd(
         for cr in (hyg.get("cross_doc_prose_refs") or ())[:3]:
             st = "found" if cr.get("target_heading_found") else "dangling"
             typer.echo(f"    - prose_ref '{cr.get('target_section', '?')}' ({st}) at {cr.get('location', '?')}")
-    if "total_terminology_inventory" in ss or report.terminology_inventory or report.non_physics_domain_clues:
+    if (
+        "total_terminology_inventory" in ss
+        or report.terminology_inventory
+        or report.non_physics_domain_clues
+        or report.unexplained_specialist_terms
+    ):
         total_inv = int(ss.get("total_terminology_inventory", len(report.terminology_inventory)))
         total_srv = int(ss.get("total_symbol_role_variants", len(report.symbol_role_variants)))
         total_dups = int(ss.get("total_terminology_duplicate_clues", len(report.terminology_duplicate_clues)))
         total_ns = int(ss.get("total_non_standard_glossary", len(report.non_standard_glossary)))
         total_dom = int(ss.get("total_non_physics_domain_clues", len(report.non_physics_domain_clues)))
+        total_spec = int(ss.get("total_unexplained_specialist_terms", len(report.unexplained_specialist_terms)))
         dom_counts = ss.get("non_physics_domain_counts") or {}
         typer.echo(
             f"  [VIS:GLOSSARY] inventory={total_inv}, symbol_role_variants={total_srv}, "
             f"duplicates={total_dups}, non_standard={total_ns}, "
             f"domain_clues={total_dom} (cs_import={dom_counts.get('cs_engineering_import', 0)}, "
-            f"cs_adjacent={dom_counts.get('context_sensitive_cs_adjacent', 0)})"
+            f"cs_adjacent={dom_counts.get('context_sensitive_cs_adjacent', 0)}), "
+            f"unexplained_specialist={total_spec}"
         )
         for sv_item in report.symbol_role_variants[:3]:
             terms_str = ", ".join(str(v.get("term", "?")) for v in (sv_item.get("variants") or ())[:3])
@@ -1222,6 +1229,11 @@ def scan_paper_cmd(
             typer.echo(
                 f"    - domain [{dc.get('tier', '?')}] '{dc.get('term', '?')}' "
                 f"(stem={dc.get('matched_stem', '?')}) at {dc.get('first_location', '?')}"
+            )
+        for sp in report.unexplained_specialist_terms[:3]:
+            typer.echo(
+                f"    - specialist [{sp.get('domain', '?')}] '{sp.get('term', '?')}' "
+                f"at {sp.get('first_location', '?')} ({sp.get('region', '?')})"
             )
     rp = report.reader_path_clues
     sv_data = report.skim_view
@@ -2149,7 +2161,7 @@ def audit_cmd(
         typer.Option("--json/--no-json", help="Emit JSON report (default) or compact human-readable summary."),
     ] = True,
 ) -> None:
-    """Run deterministic cross-step audit (Original <-> Candidate) with entity conservation, locked terms, 13 drift alert classes, density comparison, fidelity_passed, mentor lint, and claim checklist."""
+    """Run deterministic cross-step audit (Original <-> Candidate) with entity conservation, locked terms, 15 drift alert classes (incl. DROPPED_TERM_GLOSS), density comparison, fidelity_passed, mentor lint, and claim checklist."""
     if profile.strip().lower() not in VALID_LINT_PROFILES:
         typer.echo(
             f"Error: invalid --profile '{profile}'. Expected one of: auto, prl_main, sm_appendix.",

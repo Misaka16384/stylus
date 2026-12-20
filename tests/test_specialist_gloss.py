@@ -1,0 +1,750 @@
+"""Black-box unit and integration tests for unexplained specialist terms, DROPPED_TERM_GLOSS, and Cold-Start Reader protocol."""
+
+from __future__ import annotations
+
+import json
+import sys
+import types
+from pathlib import Path
+
+import pytest
+from typer.testing import CliRunner
+
+from asr.audit import (
+    FIDELITY_BLOCKING_ALERT_CODES,
+    HIGH_RISK_ALERT_CODES,
+    audit_draft,
+    check_skeleton_drift,
+    evaluate_candidate_drift,
+    extract_term_glosses,
+    is_gloss_preserved_in_prose,
+)
+from asr.backend import RawCandidate
+from asr.build_check import check_latex_build
+from asr.cli import app
+from asr.config import load_config
+from asr.glossary_audit import (
+    UNEXPLAINED_SPECIALIST_TERMS_CAP,
+    audit_unexplained_specialist_terms,
+)
+from asr.mcp_server import build_mcp_server
+from asr.pipeline import draft_paragraph, redraft_paragraph
+from asr.rules import ProjectRules
+from asr.scanner import SourceLine, scan_paper
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+runner = CliRunner()
+
+
+# ---------------------------------------------------------------------------
+# 1. Visibility-Lens Locator: unexplained_specialist_terms
+# ---------------------------------------------------------------------------
+
+
+def test_unexplained_specialist_terms_detection_exemptions_and_whitelists(tmp_path: Path) -> None:
+    main_tex = tmp_path / "main.tex"
+    main_tex.write_text(
+        r"""
+\documentclass[aps,prl,twocolumn]{revtex4-2}
+\begin{document}
+\begin{abstract}
+We use the Casoratian to analyze local spin-chain modes in the Heisenberg model.
+\end{abstract}
+\maketitle
+\section{Introduction}
+We study a standard Ising Hamiltonian on a Hilbert space using Kramers--Wannier duality and Fourier transforms.
+For $N = 4$, we invoke the Radon--Nikodym derivative on the local algebra.
+We also apply Kaplansky's density theorem and the Cuntz algebra without further review.
+In addition, we construct the Choi matrix, compute the Smith normal form, and restrict to a Hausdorff space.
+Using the Casoratian (the discrete analogue of the Wronskian), we classify linear independence.
+We require a PID and the GNS representation alongside an ultraweakly continuous functional.
+
+% Explained terms that MUST NOT be flagged:
+We use a Stinespring dilation (a representation of a quantum channel as an isometry into a larger Hilbert space).
+The phases are related by Morita equivalence, i.e., having equivalent module categories.
+We take the Pontryagin dual, namely the group of continuous characters, to label charges.
+A Dedekind domain is defined as an integral domain where every nonzero proper ideal factors into prime ideals.
+By a paracompact space we mean a topological space where every open cover admits a locally finite refinement.
+We form the Gram matrix
+\begin{equation}
+G_{ij} = \langle \psi_i | \psi_j \rangle .
+\end{equation}
+\begin{definition}
+A Groebner basis generates the leading-term ideal of a polynomial ring.
+\end{definition}
+We work over a unique factorization domain (UFD) with explicit bounds.
+
+% Author surname citations MUST NOT be flagged:
+Earlier work by Choi et al.~\cite{choi2020}, Kaplansky~\cite{kap1951}, and Cuntz and Smith~\cite{cs1980} established background bounds.
+
+% Two specialist terms in one sentence: only the second is explained -> first MUST still be flagged:
+Applying a Noetherian ring, we examine a Tychonoff space (a completely regular topological space separating points and closed sets).
+\end{document}
+""",
+        encoding="utf-8",
+    )
+
+    sm_tex = tmp_path / "supplement.tex"
+    sm_tex.write_text(
+        r"""
+\documentclass[aps,prl,onecolumn]{revtex4-2}
+\begin{document}
+\section{Technical Proofs}
+In the supplement we compute the Wasserstein distance and invoke the Banach--Alaoglu theorem.
+\end{document}
+""",
+        encoding="utf-8",
+    )
+
+    (tmp_path / "main.log").write_text(
+        "[1]\n[2]\nOutput written on main.pdf (2 pages, 32000 bytes).\n",
+        encoding="utf-8",
+    )
+
+    rep, _ = scan_paper(main_tex, sm_tex=sm_tex)
+    by_canon = {item["canonical"]: item for item in rep.unexplained_specialist_terms}
+
+    # Unexplained specialist terms MUST be surfaced
+    for expected in (
+        "Casoratian",
+        "Radon--Nikodym",
+        "Kaplansky",
+        "Cuntz",
+        "Choi",
+        "Smith normal form",
+        "Hausdorff",
+        "PID",
+        "GNS",
+        "ultraweakly continuous",
+        "Noetherian",
+        "Wasserstein",
+        "Banach--Alaoglu",
+    ):
+        assert expected in by_canon, f"Expected {expected!r} in unexplained_specialist_terms"
+
+    # Casoratian appeared unexplained in abstract, then explained in main -> records explained_later_at
+    assert by_canon["Casoratian"]["region"] == "abstract"
+    assert by_canon["Casoratian"]["explained_later_at"] is not None
+    assert by_canon["Casoratian"]["total_count"] == 2
+
+    # SM-only unexplained terms carry region="supplement"
+    assert by_canon["Wasserstein"]["region"] == "supplement"
+    assert by_canon["Banach--Alaoglu"]["region"] == "supplement"
+
+    # Locally explained terms, definition env, adjacent defining eq, and UFD expansion MUST NOT be flagged
+    for explained in (
+        "Stinespring",
+        "Morita equivalence",
+        "Pontryagin dual",
+        "Dedekind domain",
+        "paracompact",
+        "Gram matrix",
+        "Groebner basis",
+        "UFD",
+        "Tychonoff",
+    ):
+        assert explained not in by_canon, f"Explained term {explained!r} was falsely flagged"
+
+    # Pre-cap count recorded cleanly
+    assert rep.structure_summary["total_unexplained_specialist_terms"] == len(rep.unexplained_specialist_terms)
+
+    # Visibility Lens Only: zero pass/fail verdicts and zero check-build downgrades
+    for item in rep.unexplained_specialist_terms:
+        assert "passed" not in item
+        assert "failed" not in item
+    build_rep = check_latex_build(main_tex, run_build=False, page_limit=4)
+    assert build_rep.status == "ok"
+    assert build_rep.compiled_ok is True
+
+    # .asr-rules.yaml whitelists (`known_acronyms`, `allowed_jargon`, `allowed_compounds`)
+    rules_path = tmp_path / ".asr-rules.yaml"
+    rules_path.write_text(
+        """
+known_acronyms:
+  - "PID"
+  - "GNS"
+allowed_jargon:
+  - "Radon-Nikodym"
+  - "ultraweakly continuous"
+allowed_compounds:
+  - "Smith normal form"
+""",
+        encoding="utf-8",
+    )
+    rep_wl, _ = scan_paper(main_tex, sm_tex=sm_tex, rules_path=rules_path)
+    wl_canons = {item["canonical"] for item in rep_wl.unexplained_specialist_terms}
+    for whitelisted in ("PID", "GNS", "Radon--Nikodym", "ultraweakly continuous", "Smith normal form"):
+        assert whitelisted not in wl_canons
+    assert "Kaplansky" in wl_canons
+    assert "Hausdorff" in wl_canons
+
+
+def test_unexplained_specialist_terms_author_citations_only_and_boundaries() -> None:
+    # Empty input -> empty output
+    empty_res = audit_unexplained_specialist_terms([])
+    assert empty_res["unexplained_specialist_terms"] == []
+    assert empty_res["total_unexplained_specialist_terms"] == 0
+    assert "passed" not in empty_res
+    assert "failed" not in empty_res
+
+    # Pure author citations without mathematical nouns -> zero hits
+    cite_lines = [
+        SourceLine("m.tex", 1, r"Choi et al.~\cite{choi2020} studied open systems.", "main", 1),
+        SourceLine("m.tex", 2, r"As proved by Kaplansky~\cite{kap1951}, the bound holds.", "main", 2),
+        SourceLine("m.tex", 3, r"Cuntz and Krieger~\cite{ck1980} introduced symbolic dynamics.", "main", 3),
+        SourceLine("m.tex", 4, r"Haagerup proved a related inequality.", "main", 4),
+    ]
+    cite_res = audit_unexplained_specialist_terms(cite_lines)
+    assert cite_res["unexplained_specialist_terms"] == []
+
+    # Cap behavior (`max_entries=3` with 6 distinct terms)
+    many_lines = [
+        SourceLine(
+            "m.tex",
+            1,
+            "We combine the Casoratian, the Gram matrix, the Choi state, a Noetherian ring, a Hausdorff space, and a martingale.",
+            "main",
+            1,
+        )
+    ]
+    capped = audit_unexplained_specialist_terms(many_lines, max_entries=3)
+    assert len(capped["unexplained_specialist_terms"]) == 3
+    assert capped["total_unexplained_specialist_terms"] == 6
+    assert UNEXPLAINED_SPECIALIST_TERMS_CAP == 50
+
+
+# ---------------------------------------------------------------------------
+# 2. Author Term-Gloss Conservation (DROPPED_TERM_GLOSS)
+# ---------------------------------------------------------------------------
+
+
+def test_dropped_term_gloss_all_patterns_smooth_unpacking_and_blocking() -> None:
+    # Backward compatibility of v4.3 HIGH_RISK_ALERT_CODES + inclusion in FIDELITY_BLOCKING_ALERT_CODES
+    assert "DROPPED_TERM_GLOSS" not in HIGH_RISK_ALERT_CODES
+    assert "DROPPED_TERM_GLOSS" in FIDELITY_BLOCKING_ALERT_CODES
+
+    # 1. Parenthetical glosses: `normal (ultraweakly continuous)` & `a factor (a von Neumann algebra with trivial center)`
+    orig_paren = (
+        r"We restrict to normal (ultraweakly continuous) states on a factor "
+        r"(a von Neumann algebra with trivial center $\mathcal{Z} = \mathbb{C} I$)."
+    )
+    glosses = extract_term_glosses(orig_paren)
+    assert len(glosses) == 2
+    assert glosses[0].gloss == "ultraweakly continuous"
+    assert "von Neumann algebra with trivial center" in glosses[1].gloss
+
+    # Smooth unpacking of parentheses into appositive clauses -> ZERO alerts!
+    cand_unpacked = (
+        r"We restrict to normal, ultraweakly continuous states on a factor, "
+        r"namely a von Neumann algebra whose center $\mathcal{Z} = \mathbb{C} I$ is trivial."
+    )
+    rep_ok = audit_draft(orig_paren, cand_unpacked, strict_alerts=True)
+    assert rep_ok.hard_passed is True
+    assert rep_ok.fidelity_passed is True
+    assert not any(a.code == "DROPPED_TERM_GLOSS" for a in rep_ok.drift_alerts)
+    assert rep_ok.missing_premises == []
+
+    # Silent dropping of the first gloss while unpacking the second -> flags ONLY the dropped gloss!
+    cand_drop_one = (
+        r"We restrict to normal states on a factor, "
+        r"namely a von Neumann algebra whose center $\mathcal{Z} = \mathbb{C} I$ is trivial."
+    )
+    rep_drop1 = audit_draft(orig_paren, cand_drop_one, strict_alerts=True)
+    assert rep_drop1.hard_passed is False
+    assert rep_drop1.fidelity_passed is False
+    assert "high_drift_alert:DROPPED_TERM_GLOSS" in rep_drop1.hard_errors
+    gloss_alert1 = next(a for a in rep_drop1.drift_alerts if a.code == "DROPPED_TERM_GLOSS")
+    assert gloss_alert1.severity == "high"
+    assert gloss_alert1.original_matches == ["ultraweakly continuous"]
+    assert "ultraweakly continuous" in rep_drop1.missing_premises
+    assert "DROPPED_TERM_GLOSS" in rep_drop1.claim_checklist[0].related_alerts
+
+    # Gutting the second gloss (dropping `von Neumann`) while keeping `algebra` & `trivial center` -> MUST STILL BLOCK!
+    cand_gutted = (
+        r"We restrict to normal, ultraweakly continuous states on a factor, "
+        r"an operator algebra with trivial center $\mathcal{Z} = \mathbb{C} I$."
+    )
+    rep_gut = audit_draft(orig_paren, cand_gutted, strict_alerts=True)
+    assert rep_gut.fidelity_passed is False
+    assert any(a.code == "DROPPED_TERM_GLOSS" for a in rep_gut.drift_alerts)
+
+    # 2. Appositive `namely` and `i.e.` glosses
+    orig_app = (
+        "We evaluate the Casoratian, namely the discrete analogue of the Wronskian, "
+        "over a PID, i.e., an integral domain in which every ideal is principal."
+    )
+    cand_app_ok = (
+        "We evaluate the Casoratian (the discrete analog of the Wronskian) "
+        "over a PID, meaning an integral domain whose ideals are all principal."
+    )
+    rep_app_ok = audit_draft(orig_app, cand_app_ok, strict_alerts=True)
+    assert rep_app_ok.fidelity_passed is True
+    assert not any(a.code == "DROPPED_TERM_GLOSS" for a in rep_app_ok.drift_alerts)
+
+    cand_app_drop = "We evaluate the Casoratian over a PID."
+    rep_app_drop = audit_draft(orig_app, cand_app_drop, strict_alerts=True)
+    assert rep_app_drop.hard_passed is False
+    assert rep_app_drop.fidelity_passed is False
+    alert_app = next(a for a in rep_app_drop.drift_alerts if a.code == "DROPPED_TERM_GLOSS")
+    assert len(alert_app.original_matches) == 2
+    assert any("Wronskian" in m for m in rep_app_drop.missing_premises)
+    assert any("integral domain" in m for m in rep_app_drop.missing_premises)
+
+    # 3. `By X we mean ...` and `X is defined as ...` (including optional math after term)
+    orig_def = (
+        r"By a \emph{Noetherian ring} $R$ we mean a ring in which every ideal is finitely generated. "
+        "A Hausdorff space is defined as a topological space in which distinct points have disjoint neighborhoods."
+    )
+    cand_def_ok = (
+        r"Every ideal in a Noetherian ring $R$ is finitely generated. "
+        "In a Hausdorff space, distinct points admit disjoint topological neighborhoods."
+    )
+    rep_def_ok = audit_draft(orig_def, cand_def_ok, strict_alerts=True)
+    assert rep_def_ok.fidelity_passed is True
+    assert not any(a.code == "DROPPED_TERM_GLOSS" for a in rep_def_ok.drift_alerts)
+
+    cand_def_drop = r"We consider a Noetherian ring $R$. We also work on a Hausdorff space."
+    rep_def_drop = audit_draft(orig_def, cand_def_drop, strict_alerts=True)
+    assert rep_def_drop.fidelity_passed is False
+    alert_def = next(a for a in rep_def_drop.drift_alerts if a.code == "DROPPED_TERM_GLOSS")
+    assert len(alert_def.original_matches) == 2
+
+
+def test_dropped_term_gloss_non_gloss_negative_controls_and_approved_rephrase_exemption() -> None:
+    # Non-gloss parentheticals & pure-math definitions MUST NOT false-trigger
+    orig = (
+        r"Using density matrix renormalization group (DMRG), the Hamiltonian is defined as "
+        r"$H = -J \sum_i Z_i Z_{i+1}$ on an $L \times L$ lattice (where $L \le 20$) "
+        r"(see Ref.~\cite{wen1990} and Eq.~\eqref{eq:1}) in panel (a)."
+    )
+    cand = (
+        r"With DMRG, we define $H = -J \sum_i Z_i Z_{i+1}$ on an $L \times L$ lattice "
+        r"with $L \le 20$ following Ref.~\cite{wen1990} and Eq.~\eqref{eq:1} in panel (a)."
+    )
+    rep = audit_draft(orig, cand, strict_alerts=True)
+    assert not any(a.code == "DROPPED_TERM_GLOSS" for a in rep.drift_alerts)
+
+    # Exempt when a glossed deprecated phrase is explicitly in `approved_rephrases`
+    orig_dep = "We inspect the parity wrapper (an auxiliary bitmask buffer) on the chain."
+    cand_dep = "We inspect the parity operator on the chain."
+    rep_dep = audit_draft(
+        orig_dep,
+        cand_dep,
+        approved_rephrases={"parity wrapper": "parity operator"},
+    )
+    assert not any(a.code == "DROPPED_TERM_GLOSS" for a in rep_dep.drift_alerts)
+
+    # Stemmer guard: `general` MUST NOT falsely satisfy `generated`
+    assert not is_gloss_preserved_in_prose(
+        "finitely generated",
+        "finite general",
+    )
+
+
+def test_check_skeleton_drift_catches_dropped_gloss_and_allows_unpacked_skeleton() -> None:
+    original = (
+        "We restrict to normal (ultraweakly continuous) states on a factor "
+        "(a von Neumann algebra with trivial center).\r\n"
+    )
+    skel_dropped = (
+        "[ROLE] setup\r\n"
+        "[POINTS]\r\n"
+        "- [rigor: definition] Restrict to normal states on a factor.\r\n"
+        "- [rigor: context] States act on local observables.\r\n"
+    )
+    rep_drop = check_skeleton_drift(original, skel_dropped)
+    assert any(a.code == "DROPPED_TERM_GLOSS" and a.severity == "high" for a in rep_drop.drift_alerts)
+
+    skel_kept = (
+        "[ROLE] setup\n"
+        "[POINTS]\n"
+        "- [rigor: definition] Restrict to normal, ultraweakly continuous states.\n"
+        "- [rigor: definition] States act on a factor, namely a von Neumann algebra whose center is trivial.\n"
+    )
+    rep_ok = check_skeleton_drift(original, skel_kept)
+    assert rep_ok.passed is True
+    assert not any(a.code == "DROPPED_TERM_GLOSS" for a in rep_ok.drift_alerts)
+
+
+# ---------------------------------------------------------------------------
+# 3. Pipeline Integration: draft_paragraph (auto_redraft) & redraft_paragraph
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_draft_and_redraft_pipeline_protect_author_term_glosses() -> None:
+    cfg = load_config()
+    original = (
+        "We restrict to normal (ultraweakly continuous) states on a factor "
+        "(a von Neumann algebra with trivial center)."
+    )
+    skeleton_with_gloss = (
+        "[ROLE] setup\n"
+        "[POINTS]\n"
+        "- [rigor: definition] Restrict to normal (ultraweakly continuous) states on a factor "
+        "(a von Neumann algebra with trivial center).\n"
+    )
+
+    # Part A: Round 1 drops gloss -> Tier 2 -> auto_redraft Round 2 unpacks smoothly -> Tier 0
+    call_count = {"n": 0}
+    seen_prompts: list[str] = []
+
+    class _AutoRedraftGlossBackend:
+        async def generate_candidates(
+            self, prompt, style, *, n=None, base_seed=42, max_tokens_override=None
+        ):
+            call_count["n"] += 1
+            seen_prompts.append(prompt)
+            if call_count["n"] == 1:
+                # Drops both glosses -> MUST be demoted to Tier 2 via DROPPED_TERM_GLOSS
+                txt = "We restrict to normal states on a factor."
+            else:
+                # Smoothly unpacks parentheses into appositive clauses -> MUST pass Tier 0!
+                txt = (
+                    "We restrict to normal, ultraweakly continuous states on a factor, "
+                    "namely a von Neumann algebra whose center is trivial."
+                )
+            return [RawCandidate(i, base_seed + i, txt, txt) for i in range(n or 2)]
+
+    # First verify without auto_redraft: Tier 2 + missing_premises_summary populated
+    resp_no_auto = await draft_paragraph(
+        skeleton_with_gloss,
+        "prl",
+        cfg,
+        backend=_AutoRedraftGlossBackend(),
+        n=2,
+        original=original,
+        auto_redraft=False,
+    )
+    assert resp_no_auto.tier0_count == 0
+    assert resp_no_auto.candidates[0].fidelity_tier == 2
+    assert resp_no_auto.candidates[0].needs_redraft is True
+    assert "drift:DROPPED_TERM_GLOSS" in resp_no_auto.candidates[0].repair_needed
+    assert "ultraweakly continuous" in resp_no_auto.missing_premises_summary
+    assert "a von Neumann algebra with trivial center" in resp_no_auto.missing_premises_summary
+
+    # Now verify with auto_redraft=True: automatically recovers Tier 0 in Round 2
+    call_count["n"] = 0
+    seen_prompts.clear()
+    resp_auto = await draft_paragraph(
+        skeleton_with_gloss,
+        "prl",
+        cfg,
+        backend=_AutoRedraftGlossBackend(),
+        n=2,
+        original=original,
+        auto_redraft=True,
+    )
+    assert resp_auto.redraft_rounds_run == 1
+    assert resp_auto.tier0_count >= 1
+    assert resp_auto.candidates[0].fidelity_tier == 0
+    assert resp_auto.candidates[0].round_index == 2
+    assert resp_auto.missing_premises_summary == []
+
+    # Part B: Guided `redraft_paragraph` fed `audit_draft.missing_premises` directly
+    audit_rep = audit_draft(original, "We restrict to normal states on a factor.")
+    assert "ultraweakly continuous" in audit_rep.missing_premises
+    assert "a von Neumann algebra with trivial center" in audit_rep.missing_premises
+
+    skeleton_missing_gloss = (
+        "[ROLE] setup\n"
+        "[POINTS]\n"
+        "- [rigor: definition] Restrict to normal states on a factor.\n"
+    )
+    redraft_prompts: list[str] = []
+
+    class _GuidedRedraftBackend:
+        async def generate_candidates(
+            self, prompt, style, *, n=None, base_seed=1042, max_tokens_override=None
+        ):
+            redraft_prompts.append(prompt)
+            c_still_dropped = "We restrict to normal states on a factor."
+            # Smooth appositive rephrase (NOT verbatim parentheses or verbatim "with trivial center")!
+            c_smooth = (
+                "We restrict to normal, ultraweakly continuous states on a factor, "
+                "namely a von Neumann algebra whose center is trivial."
+            )
+            outs = [c_still_dropped, c_smooth]
+            return [RawCandidate(i, base_seed + i, outs[i % len(outs)], outs[i % len(outs)]) for i in range(n or 2)]
+
+    redraft_resp = await redraft_paragraph(
+        skeleton_missing_gloss,
+        "prl",
+        cfg,
+        missing_premises=audit_rep.missing_premises,
+        original=original,
+        backend=_GuidedRedraftBackend(),
+        n=2,
+    )
+    assert len(redraft_prompts) == 1
+    assert "ultraweakly continuous" in redraft_prompts[0]
+    assert "von Neumann algebra with trivial center" in redraft_prompts[0]
+    assert redraft_resp.tier0_count == 1
+    assert redraft_resp.candidates[0].fidelity_tier == 0
+    assert "whose center is trivial" in redraft_resp.candidates[0].unmasked_text
+    assert redraft_resp.candidates[1].fidelity_tier == 2
+
+
+# ---------------------------------------------------------------------------
+# 4. CLI, MCP (13-tool compatibility) & Cold-Start Reader Docs Invariants
+# ---------------------------------------------------------------------------
+
+
+class _OfflineMCPServer:
+    def __init__(self, name: str, *, instructions: str = "", version: str = "") -> None:
+        self.name = name
+        self.instructions = instructions
+        self.version = version
+        self.tools: dict[str, object] = {}
+
+    def tool(self):
+        def _dec(fn):
+            self.tools[fn.__name__] = fn
+            return fn
+
+        return _dec
+
+
+@pytest.mark.asyncio
+async def test_cli_and_mcp_specialist_terms_and_dropped_gloss(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    tex = tmp_path / "paper.tex"
+    tex.write_text(
+        r"""
+\documentclass[aps,prl]{revtex4-2}
+\begin{document}
+\section{Introduction}
+We apply the Radon--Nikodym derivative and Smith normal form to a Casoratian matrix.
+\end{document}
+""",
+        encoding="utf-8",
+    )
+
+    # CLI scan-paper JSON + human-readable summary
+    res_json = runner.invoke(app, ["scan-paper", str(tex)])
+    assert res_json.exit_code == 0, res_json.output
+    data = json.loads(res_json.output)
+    canons = {item["canonical"] for item in data["unexplained_specialist_terms"]}
+    assert {"Radon--Nikodym", "Smith normal form", "Casoratian"} <= canons
+    assert data["structure_summary"]["total_unexplained_specialist_terms"] >= 3
+
+    res_human = runner.invoke(app, ["scan-paper", str(tex), "--no-json"])
+    assert res_human.exit_code == 0, res_human.output
+    assert "unexplained_specialist=" in res_human.output
+    assert "Radon--Nikodym" in res_human.output
+
+    # CLI audit --strict-alerts exits 2 when gloss dropped, 0 when unpacked
+    orig_f = tmp_path / "orig.tex"
+    drop_f = tmp_path / "drop.tex"
+    ok_f = tmp_path / "ok.tex"
+    orig_f.write_text("We study normal (ultraweakly continuous) states on a chain.", encoding="utf-8")
+    drop_f.write_text("We study normal states on a chain.", encoding="utf-8")
+    ok_f.write_text("We study normal, ultraweakly continuous states on a chain.", encoding="utf-8")
+
+    res_fail = runner.invoke(app, ["audit", "-o", str(orig_f), "-t", str(drop_f), "--strict-alerts"])
+    assert res_fail.exit_code == 2, res_fail.output
+    fail_json = json.loads(res_fail.output)
+    assert fail_json["fidelity_passed"] is False
+    assert "ultraweakly continuous" in fail_json["missing_premises"]
+
+    res_pass = runner.invoke(app, ["audit", "-o", str(orig_f), "-t", str(ok_f), "--strict-alerts"])
+    assert res_pass.exit_code == 0, res_pass.output
+
+    # MCP server stays strictly 13 backward-compatible tools and surfaces both features
+    mcp_pkg = types.ModuleType("mcp")
+    server_pkg = types.ModuleType("mcp.server")
+    mod = types.ModuleType("mcp.server.mcpserver")
+    mod.MCPServer = _OfflineMCPServer  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "mcp", mcp_pkg)
+    monkeypatch.setitem(sys.modules, "mcp.server", server_pkg)
+    monkeypatch.setitem(sys.modules, "mcp.server.mcpserver", mod)
+    monkeypatch.delitem(sys.modules, "mcp.server.fastmcp", raising=False)
+
+    srv = build_mcp_server()
+    assert len(srv.tools) == 13
+
+    scan_mcp = json.loads(await srv.tools["scan_latex_paper"](main_tex=str(tex)))
+    assert any(x["canonical"] == "Radon--Nikodym" for x in scan_mcp["unexplained_specialist_terms"])
+
+    audit_mcp = json.loads(
+        await srv.tools["audit_latex_rewrite"](
+            original=orig_f.read_text(encoding="utf-8"),
+            candidate=drop_f.read_text(encoding="utf-8"),
+        )
+    )
+    assert audit_mcp["hard_passed"] is False
+    assert audit_mcp["fidelity_passed"] is False
+    assert "ultraweakly continuous" in audit_mcp["missing_premises"]
+    assert any(a["code"] == "DROPPED_TERM_GLOSS" for a in audit_mcp["drift_alerts"])
+
+
+def test_cold_start_reader_subagent_and_specialist_gloss_docs_invariants() -> None:
+    skill_md = REPO_ROOT / "skills" / "stylus" / "SKILL.md"
+    ref_md = REPO_ROOT / "skills" / "stylus" / "references" / "cli_mcp_reference.md"
+
+    raw_skill = skill_md.read_bytes()
+    assert b"\r" not in raw_skill
+    skill_text = raw_skill.decode("utf-8")
+    body = skill_text.split("\n---\n", 1)[1]
+    assert len(body.encode("utf-8")) <= 22_000
+    assert not [ch for ch in skill_text if (ord(ch) < 32 and ch not in ("\n", "\t")) or ord(ch) == 127]
+
+    ref_text = ref_md.read_text(encoding="utf-8")
+
+    for marker in (
+        "unexplained_specialist_terms",
+        "Cold-Start Independent Reader Subagent",
+        "familiarity bias",
+        "zero-history",
+        "standard physics graduate-student baseline",
+        "DROPPED_TERM_GLOSS",
+    ):
+        assert marker in body, f"Missing {marker!r} in SKILL.md"
+        assert marker in ref_text, f"Missing {marker!r} in cli_mcp_reference.md"
+
+
+@pytest.mark.asyncio
+async def test_adversarial_edge_cases_specialist_locator_and_gloss_conservation(tmp_path: Path) -> None:
+    """Adversarial edge cases: empty/preamble inputs, acronym+appositive, LaTeX accents,
+    same-sentence second-mention gloss, caption region, math-heavy author glosses,
+    citation-led non-gloss parentheticals, skeleton-only draft, and strict_alerts."""
+    # 1. Empty & preamble/comment-only inputs produce zero specialist hits cleanly
+    empty_res = audit_unexplained_specialist_terms([])
+    assert empty_res["total_unexplained_specialist_terms"] == 0
+    assert empty_res["unexplained_specialist_terms"] == []
+
+    preamble_tex = tmp_path / "preamble_only.tex"
+    preamble_tex.write_text(
+        "\\documentclass{revtex4-2}\n"
+        "\\newcommand{\\Cuntz}{\\mathcal{O}_n}\n"
+        "\\begin{document}\n"
+        "% Kaplansky density and Casoratian in comment only\n"
+        "\\end{document}\n",
+        encoding="utf-8",
+    )
+    rep_empty, _ = scan_paper(preamble_tex)
+    assert rep_empty.unexplained_specialist_terms == []
+    assert rep_empty.structure_summary["total_unexplained_specialist_terms"] == 0
+
+    # 2. Acronym+appositive, LaTeX \l{} accent, same-sentence second-mention explanation,
+    #    next-sentence i.e., caption region, and nested inline definitions
+    edge_tex = tmp_path / "edge_paper.tex"
+    edge_tex.write_text(
+        "\\documentclass{revtex4-2}\n"
+        "\\begin{document}\n"
+        "\\section{Setup}\n"
+        "We work over a principal ideal domain (PID), i.e., an integral domain in which every ideal is generated by a single element.\n"
+        "We also apply the Gelfand--Naimark--Segal (GNS) construction, which is a canonical map from a state to a Hilbert-space representation.\n"
+        "To study the Cuntz algebra, recall that the Cuntz algebra is generated by isometries $S_i$ obeying $S_i^\\dagger S_j = \\delta_{ij}$.\n"
+        "We verify the Noetherian property. Specifically, i.e., every ascending chain of ideals stabilizes.\n"
+        "We compute the Choi--Jamio\\l{}kowski operator directly without further explanation.\n"
+        "\\begin{figure}\n"
+        "\\caption{Scaling of the Casoratian across system sizes.}\n"
+        "\\end{figure}\n"
+        "\\end{document}\n",
+        encoding="utf-8",
+    )
+    rep_edge, _ = scan_paper(edge_tex)
+    by_canon = {item["canonical"]: item for item in rep_edge.unexplained_specialist_terms}
+    assert "principal ideal domain" not in by_canon
+    assert "PID" not in by_canon
+    assert "Gelfand--Naimark--Segal" not in by_canon
+    assert "GNS" not in by_canon
+    assert "Cuntz" not in by_canon
+    assert "Noetherian" not in by_canon
+    assert "Choi" in by_canon
+    assert "Jamio" in by_canon["Choi"]["term"]
+    assert "Casoratian" in by_canon
+    assert by_canon["Casoratian"]["region"] == "caption"
+
+    # 3. Empty string & nested-paren + math-with-\mathrm gloss conservation
+    assert extract_term_glosses("") == []
+
+    orig_math_gloss = (
+        r"The local algebra is a factor (a von Neumann algebra with trivial center "
+        r"$Z(\mathcal{M}_{\mathrm{loc}}) = \mathbb{C}\mathrm{Id}$)."
+    )
+    extracted_mg = extract_term_glosses(orig_math_gloss)
+    assert len(extracted_mg) == 1
+    assert "von Neumann algebra" in extracted_mg[0].gloss
+
+    # Identical rewrite MUST NOT false-positive due to `\mathrm{loc}` inside math
+    rep_same = audit_draft(orig_math_gloss, orig_math_gloss)
+    assert "DROPPED_TERM_GLOSS" not in [a.code for a in rep_same.drift_alerts]
+    assert rep_same.fidelity_passed is True
+
+    # Smooth unpacking MUST pass
+    cand_unpacked_mg = (
+        r"The local algebra is a factor, a von Neumann algebra whose center is trivial, "
+        r"$Z(\mathcal{M}_{\mathrm{loc}}) = \mathbb{C}\mathrm{Id}$."
+    )
+    rep_unp = audit_draft(orig_math_gloss, cand_unpacked_mg)
+    assert "DROPPED_TERM_GLOSS" not in [a.code for a in rep_unp.drift_alerts]
+
+    # Dropping prose gloss while keeping math MUST block (and fail strict_alerts)
+    cand_drop_mg = (
+        r"The local algebra is a factor satisfying "
+        r"$Z(\mathcal{M}_{\mathrm{loc}}) = \mathbb{C}\mathrm{Id}$."
+    )
+    rep_drop = audit_draft(orig_math_gloss, cand_drop_mg, strict_alerts=True)
+    assert "DROPPED_TERM_GLOSS" in [a.code for a in rep_drop.drift_alerts]
+    assert rep_drop.fidelity_passed is False
+    assert rep_drop.hard_passed is False
+    assert rep_drop.passed is False
+    assert any('DROPPED_TERM_GLOSS' in e for e in rep_drop.hard_errors)
+
+    # 4. Both `i.e.,` and `namely` glosses extracted & individually protected
+    orig_both = (
+        "The map is normal, i.e., ultraweakly continuous, and the ring is a PID, "
+        "namely an integral domain whose ideals are principal."
+    )
+    both_glosses = extract_term_glosses(orig_both)
+    assert len(both_glosses) == 2
+    cand_drop_ie_only = (
+        "The map is normal, and the ring is a PID, an integral domain whose ideals are principal."
+    )
+    rep_ie = audit_draft(orig_both, cand_drop_ie_only)
+    assert "DROPPED_TERM_GLOSS" in [a.code for a in rep_ie.drift_alerts]
+
+    # 5. Citation/Ref-led parentheticals are NOT misclassified as author term glosses
+    non_gloss_cite_paren = (
+        r"We compute the entanglement entropy (Fig.~\ref{fig:1}, solid curve) "
+        r"using the transfer matrix (\cite{refA}, Theorem 2)."
+    )
+    assert extract_term_glosses(non_gloss_cite_paren) == []
+
+    # 6. Skeleton-only drafting (no `original` supplied) still protects glosses in `[POINTS]`
+    skel_only = (
+        "[ROLE] Methods\n"
+        "[POINTS]\n"
+        "- [rigor: definition] State that the local algebra is a factor (a von Neumann algebra with trivial center).\n"
+    )
+    config = load_config()
+
+    class _SkeletonOnlyGlossBackend:
+        async def generate_candidates(
+            self, prompt, style, *, n=None, base_seed=42, max_tokens_override=None
+        ):
+            texts = [
+                "The local algebra is a factor.",
+                "The local algebra is a factor, a von Neumann algebra whose center is trivial.",
+            ]
+            return [RawCandidate(i, base_seed + i, t, t) for i, t in enumerate(texts[: (n or 2)])]
+
+    resp_skel = await draft_paragraph(
+        skel_only,
+        "prb_prx",
+        config,
+        backend=_SkeletonOnlyGlossBackend(),
+        n=2,
+        original=None,
+        auto_redraft=False,
+    )
+    assert resp_skel.candidates
+    assert resp_skel.candidates[0].fidelity_tier == 0
+    assert "von Neumann" in resp_skel.candidates[0].unmasked_text
+    assert any(
+        any(a.get("code") == "DROPPED_TERM_GLOSS" for a in c.drift_alerts)
+        for c in resp_skel.candidates
+    )

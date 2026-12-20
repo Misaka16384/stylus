@@ -88,6 +88,14 @@ HIGH_RISK_ALERT_CODES: frozenset[str] = frozenset(
     }
 )
 
+# Full set of high-severity fidelity-blocking drift alerts (preserves v4.3 HIGH_RISK_ALERT_CODES contract
+# while enforcing author term-gloss conservation across check-skeleton, draft, redraft, and audit).
+FIDELITY_BLOCKING_ALERT_CODES: frozenset[str] = HIGH_RISK_ALERT_CODES | frozenset(
+    {
+        "DROPPED_TERM_GLOSS",
+    }
+)
+
 
 AGENT_AUDIT_PROTOCOL = (
     "AGENT AUDIT PROTOCOL (Mandatory before accepting any drafted paragraph):\n"
@@ -95,7 +103,7 @@ AGENT_AUDIT_PROTOCOL = (
     "(`high_alert_count > 0`), reject immediately and resolve every item in `hard_errors` "
     "and `missing_premises`.\n"
     "2. Drift Alerts: Inspect every item in `drift_alerts` (NEGATION_SHIFT, QUANTIFIER_SHIFT, "
-    "DROPPED_CONDITION, CERTAINTY_INFLATION, SIGN_OR_BOUND_SHIFT, MISSING_LOCKED_TERM, "
+    "DROPPED_CONDITION, DROPPED_TERM_GLOSS, CERTAINTY_INFLATION, SIGN_OR_BOUND_SHIFT, MISSING_LOCKED_TERM, "
     "MISSING_MATH_QUALIFIER, CONCEPT_SUBSTITUTION, ENTITY_BINDING_SHIFT, PAREN_PATCH_REGRESSION, "
     "MISSING_TERMS, DEPRECATED_TERM_RETAINED) against the original text.\n"
     "3. Claim-by-Claim Checklist: For every item in `claim_checklist` (S1..Sk and any P1..Pm), compare "
@@ -115,7 +123,7 @@ AGENT_AUDIT_PROTOCOL = (
 
 @dataclass
 class DriftAlert:
-    code: str  # NEGATION_SHIFT | QUANTIFIER_SHIFT | DROPPED_CONDITION | CERTAINTY_INFLATION | MISSING_TERMS | MISSING_LOCKED_TERM | SIGN_OR_BOUND_SHIFT | DEPRECATED_TERM_RETAINED | MISSING_MATH_QUALIFIER | CONCEPT_SUBSTITUTION | ENTITY_BINDING_SHIFT | PAREN_PATCH_REGRESSION | DENSITY_REGRESSION | INERT_PREV_TOKEN_LEAK
+    code: str  # NEGATION_SHIFT | QUANTIFIER_SHIFT | DROPPED_CONDITION | DROPPED_TERM_GLOSS | CERTAINTY_INFLATION | MISSING_TERMS | MISSING_LOCKED_TERM | SIGN_OR_BOUND_SHIFT | DEPRECATED_TERM_RETAINED | MISSING_MATH_QUALIFIER | CONCEPT_SUBSTITUTION | ENTITY_BINDING_SHIFT | PAREN_PATCH_REGRESSION | DENSITY_REGRESSION | INERT_PREV_TOKEN_LEAK
     severity: str  # "high" | "medium"
     detail: str
     original_matches: list[str] = field(default_factory=list)
@@ -1994,6 +2002,451 @@ def _check_paren_patch_regression(orig_res: MaskResult, cand_res: MaskResult) ->
     )
 
 
+# 11) DROPPED_TERM_GLOSS (Author Inline Term-Gloss Conservation)
+@dataclass
+class TermGloss:
+    """Author-written inline term definition/gloss extracted from source text."""
+
+    term: str
+    gloss: str
+    pattern: str  # "paren" | "appositive" | "by_mean" | "defined_as"
+    core_stems: list[str]
+    span: tuple[int, int]
+
+
+_GLOSS_STOPWORDS: frozenset[str] = frozenset(
+    {
+        "a", "an", "the", "of", "in", "on", "at", "to", "for", "with", "by", "from", "as",
+        "into", "onto", "upon", "over", "under", "between", "among", "through", "across",
+        "within", "without", "about", "after", "before", "during", "since", "until", "via",
+        "and", "or", "nor", "but", "yet", "so", "if", "then", "than", "that", "which",
+        "who", "whom", "whose", "where", "when", "while", "whereas", "although", "though",
+        "because", "whether", "this", "these", "those", "it", "its", "they", "their", "them",
+        "we", "our", "us", "one", "ones", "all", "every", "each", "any", "some", "no", "not",
+        "non", "such", "same", "other", "another", "both", "either", "neither", "only", "just",
+        "also", "even", "still", "very", "more", "most", "less", "least", "much", "many",
+        "be", "is", "am", "are", "was", "were", "been", "being",
+        "have", "has", "had", "having", "do", "does", "did", "done",
+        "can", "could", "may", "might", "must", "shall", "should", "will", "would",
+        "here", "there", "now", "thus", "hence", "therefore",
+        "ie", "eg", "cf", "vs", "etc", "ph",
+        "namely", "meaning", "means", "meant", "defined", "define", "defines", "defining",
+        "called", "termed", "known", "referred", "refers", "refer", "denotes", "denote",
+        "denoting", "equivalently", "roughly", "informally", "simply", "precisely",
+        "specifically", "literally", "often", "usually", "always", "having",
+    }
+)
+
+_GLOSS_NON_TERM_VERBS: frozenset[str] = frozenset(
+    {
+        "is", "are", "was", "were", "be", "been", "being", "has", "have", "had",
+        "show", "shows", "showed", "shown", "prove", "proves", "proved", "proven",
+        "find", "finds", "found", "obtain", "obtains", "obtained", "yield", "yields",
+        "yielded", "give", "gives", "gave", "given", "use", "uses", "used", "using",
+        "consider", "considers", "considered", "assume", "assumes", "assumed",
+        "suppose", "note", "notes", "noted", "see", "seen", "hold", "holds", "held",
+        "satisfy", "satisfies", "satisfied", "obey", "obeys", "obeyed", "add", "adds",
+        "require", "requires", "required", "imply", "implies", "implied",
+        "describe", "describes", "described", "write", "writes", "written",
+    }
+)
+
+_NON_GLOSS_PAREN_PREFIX_RE = re.compile(
+    r"^(?:<(?:CITE|REF)_[1-9]\d*>|"
+    r"(?:see|cf\.?|compare|ref\.?|refs\.?|eq\.?|eqs\.?|fig\.?|figs\.?|"
+    r"sec\.?|secs\.?|app\.?|appendix|table|tab\.?|sm\b|supplemental|"
+    r"where|when|if|unless|whenever|assuming|provided|subject\s+to|"
+    r"for|with|at|in|on|from|by|under|over|between|through|without|"
+    r"up\s+to|neglecting|ignoring|here|note\s+that|recall|remember|"
+    r"respectively|similarly|conversely|moreover|however|instead|"
+    r"hereafter|henceforth|throughout|above|below|"
+    r"e\.g\.?|for\s+example|for\s+instance|such\s+as|"
+    r"as\s+(?:in|shown|defined|discussed|noted|proved|explained|above|below)|"
+    r"and\s+similarly|or\s+vice\s+versa)\b)",
+    re.IGNORECASE,
+)
+
+_PAREN_GLOSS_LEADIN_RE = re.compile(
+    r"^(?:(?:or\s+)?equivalently\s*,?\s*|i\.e\.,?\s*|namely\s*,?\s*|that\s+is\s*,?\s*|"
+    r"meaning\s+(?:that\s+)?|defined\s+(?:as|to\s+be)\s+|or\s+)",
+    re.IGNORECASE,
+)
+
+_APPOSITIVE_GLOSS_RE = re.compile(
+    r"(?:,\s*|(?:---|--|—)\s*)(?:\bi\.e\.(?![A-Za-z])|\b(?:namely|that\s+is(?:\s+to\s+say)?)\b)[,\s:]*"
+    r"([^,.;!?\n—\)]{6,220}?)(?=(?:[,;]|---|--|—|\.(?!\d)|\)|$))",
+    re.IGNORECASE,
+)
+
+_BY_MEAN_GLOSS_RE = re.compile(
+    r"\bby\s+(?:the\s+term\s+|the\s+|a\s+|an\s+)?([A-Za-z][A-Za-z0-9\s'-]{1,45}?)"
+    r"(?:\s*<MATH_[1-9]\d*>)?\s*,?\s*we\s+mean\s+"
+    r"([^.;!?\n—]{6,220}?)(?=(?:;|---|--|—|\.(?!\d)|$))",
+    re.IGNORECASE,
+)
+
+_DEFINED_AS_GLOSS_RE = re.compile(
+    r"(?:^|[.;!?]\s+|\n)\s*(?:the\s+|a\s+|an\s+)?([A-Za-z][A-Za-z0-9\s'-]{2,45}?)"
+    r"(?:\s*<MATH_[1-9]\d*>)?\s+"
+    r"(?:is|are)\s+defined\s+(?:as|to\s+be)\s+"
+    r"([^.;!?\n—]{6,220}?)(?=(?:,\s*(?:where|which|and\s+hence|and\s+thus|so\s+that)\b|;|---|--|—|\.(?!\d)|$))",
+    re.IGNORECASE,
+)
+
+_GLOSS_CANON_MAP: dict[str, str] = {
+    "center": "centr",
+    "centers": "centr",
+    "centre": "centr",
+    "centres": "centr",
+    "central": "centr",
+    "centrally": "centr",
+    "analogue": "analog",
+    "analogues": "analog",
+    "analog": "analog",
+    "analogs": "analog",
+    "analogous": "analog",
+    "neighbourhood": "neighbor",
+    "neighbourhoods": "neighbor",
+    "neighborhood": "neighbor",
+    "neighborhoods": "neighbor",
+    "continuous": "continu",
+    "continuously": "continu",
+    "continuity": "continu",
+    "finite": "finit",
+    "finitely": "finit",
+    "trivial": "trivi",
+    "trivially": "trivi",
+    "algebra": "algebra",
+    "algebras": "algebra",
+    "algebraic": "algebra",
+    "isometry": "isometr",
+    "isometries": "isometr",
+    "isometric": "isometr",
+}
+
+
+def _gloss_token_stem(word: str) -> str:
+    w = word.lower().strip("'-")
+    if not w:
+        return ""
+    mapped = _GLOSS_CANON_MAP.get(w)
+    if mapped is not None:
+        return mapped
+    # Normalize common British -is- spellings
+    w = re.sub(r"is(ation|ed|ing|er|ers)$", r"iz\1", w)
+    if len(w) <= 3:
+        return w
+    for suf in (
+        "ically",
+        "ation",
+        "ition",
+        "ment",
+        "ness",
+        "ance",
+        "ence",
+        "ity",
+        "ies",
+        "ing",
+        "ied",
+        "ion",
+        "ous",
+        "ive",
+        "ant",
+        "ent",
+        "tic",
+        "ic",
+        "al",
+        "ed",
+        "es",
+        "ly",
+    ):
+        if w.endswith(suf) and len(w) - len(suf) >= 4:
+            w = w[: -len(suf)]
+            break
+    if w.endswith("s") and len(w) >= 4 and not w.endswith(("ss", "us", "is")):
+        w = w[:-1]
+    if w.endswith("e") and len(w) >= 6:
+        w = w[:-1]
+    return w
+
+
+def _extract_gloss_stems(text: str) -> list[str]:
+    """Extract ordered, deduplicated content-word stems from prose text (ignoring math, placeholders & stopwords)."""
+    work = text
+    if "$" in work or r"\(" in work or r"\[" in work or r"\begin{" in work:
+        work = mask_text(work, mask_numbers=False, preserve_comments=False).masked
+    cleaned = PLACEHOLDER_RE.sub(" ", work)
+    for _ in range(2):
+        cleaned = _FMT_MACRO_RE.sub(r"\1", cleaned)
+    cleaned = _STRAY_TEX_CMD_RE.sub(" ", cleaned)
+    stems: list[str] = []
+    seen: set[str] = set()
+    for raw_tok in re.findall(r"[A-Za-z]{3,}", cleaned):
+        low = raw_tok.lower()
+        if low in _GLOSS_STOPWORDS:
+            continue
+        st = _gloss_token_stem(low)
+        if not st or st in _GLOSS_STOPWORDS or len(st) < 3:
+            continue
+        if st not in seen:
+            seen.add(st)
+            stems.append(st)
+    return stems
+
+
+def is_gloss_preserved_in_prose(
+    gloss_text: str,
+    cand_prose: str,
+    *,
+    term_text: str = "",
+    orig_outside_prose: str = "",
+) -> bool:
+    """Return True if the core defining content of `gloss_text` survives in `cand_prose`."""
+    term_stems = set(_extract_gloss_stems(term_text))
+    core_stems = [s for s in _extract_gloss_stems(gloss_text) if s not in term_stems]
+    if not core_stems:
+        return True
+    cand_stems = set(_extract_gloss_stems(cand_prose))
+
+    def _stem_matched(st: str) -> bool:
+        if st in cand_stems:
+            return True
+        if len(st) >= 6:
+            return any(
+                (cs.startswith(st) or st.startswith(cs))
+                for cs in cand_stems
+                if len(cs) >= 6
+            )
+        return False
+
+    matched_core = sum(1 for st in core_stems if _stem_matched(st))
+    if len(core_stems) <= 2:
+        if matched_core < len(core_stems):
+            return False
+    elif matched_core / len(core_stems) < 0.65:
+        return False
+
+    if orig_outside_prose:
+        outside_stems = set(_extract_gloss_stems(orig_outside_prose))
+        unique_stems = [st for st in core_stems if st not in outside_stems]
+        if unique_stems:
+            matched_unique = sum(1 for st in unique_stems if _stem_matched(st))
+            if len(unique_stems) <= 2:
+                if matched_unique < len(unique_stems):
+                    return False
+            elif matched_unique / len(unique_stems) < 0.65:
+                return False
+
+    return True
+
+
+def _prepare_masked_for_gloss_scan(masked_text: str) -> str:
+    """Strip IR headers/tags and formatting wrappers while keeping placeholders & punctuation intact."""
+    s = ROLE_LINE_RE.sub(" ", masked_text)
+    s = IR_TAG_RE.sub(" ", s)
+    s = re.sub(r"(?m)^\s*[-*•]\s+", "", s)
+    for _ in range(2):
+        s = _FMT_MACRO_RE.sub(r"\1", s)
+    s = s.replace("``", "").replace("''", "")
+    return s
+
+
+def _extract_preceding_term_phrase(prefix: str) -> str:
+    """Extract the 1-3 word term immediately preceding an inline gloss trigger, or '' if invalid."""
+    trimmed = prefix.rstrip()
+    if not trimmed:
+        return ""
+    # Allow an optional single math symbol between term and paren, e.g. `a factor $\mathcal{M}$ (...)`
+    m_math = re.search(r"\s*<MATH_[1-9]\d*>$", trimmed)
+    if m_math:
+        trimmed = trimmed[: m_math.start()].rstrip()
+    if not trimmed or trimmed[-1] in ".;:!?([{—–-":
+        return ""
+    # Stop at nearest clause boundary
+    clause_tail = re.split(r"[.,;:!?(\[\n—]", trimmed)[-1].strip()
+    raw_words = re.findall(r"[A-Za-z][A-Za-z0-9'-]*", clause_tail)
+    if not raw_words:
+        return ""
+    last_low = raw_words[-1].lower()
+    if last_low in _GLOSS_STOPWORDS or last_low in _GLOSS_NON_TERM_VERBS or len(raw_words[-1]) < 2:
+        return ""
+    kept: list[str] = []
+    for tok in reversed(raw_words[-3:]):
+        tl = tok.lower()
+        if tl in _GLOSS_STOPWORDS or tl in _GLOSS_NON_TERM_VERBS:
+            break
+        kept.append(tok)
+    kept.reverse()
+    return " ".join(kept)
+
+
+def extract_term_glosses(
+    text: str,
+    *,
+    mask_res: MaskResult | None = None,
+    mask_numbers: bool = True,
+) -> list[TermGloss]:
+    """Extract author-written inline term definitions/glosses from raw or masked LaTeX prose."""
+    m_res = (
+        mask_res
+        if mask_res is not None
+        else mask_text(_normalize_newlines(text).strip(), mask_numbers=mask_numbers, preserve_comments=False)
+    )
+    work = _prepare_masked_for_gloss_scan(m_res.masked)
+    if not work.strip():
+        return []
+
+    glosses: list[TermGloss] = []
+    covered_spans: list[tuple[int, int]] = []
+    seen_gloss_keys: set[str] = set()
+
+    def _overlaps(s: int, e: int) -> bool:
+        return any(not (e <= cs or s >= ce) for cs, ce in covered_spans)
+
+    def _register(term: str, raw_body_masked: str, pattern: str, span: tuple[int, int]) -> None:
+        body_clean = raw_body_masked.strip(" \t\r\n,;:—–-")
+        if not body_clean or _is_cite_or_ref_paren(body_clean):
+            return
+        if prose_word_count(body_clean) > 35:
+            return
+        term_stems = set(_extract_gloss_stems(term))
+        core_stems = [st for st in _extract_gloss_stems(body_clean) if st not in term_stems]
+        if len(core_stems) < 2:
+            return
+        unmasked_gloss = unmask_text(body_clean, m_res.mapping, strict=False)
+        unmasked_gloss = re.sub(r"\s+", " ", unmasked_gloss).strip(" ,;:")
+        if not unmasked_gloss:
+            return
+        key = unmasked_gloss.lower()
+        if key in seen_gloss_keys:
+            return
+        seen_gloss_keys.add(key)
+        covered_spans.append(span)
+        glosses.append(
+            TermGloss(
+                term=term.strip(),
+                gloss=unmasked_gloss,
+                pattern=pattern,
+                core_stems=core_stems,
+                span=span,
+            )
+        )
+
+    # 1. Parenthetical glosses: `<term> (<gloss>)`
+    i = 0
+    n = len(work)
+    while i < n:
+        if work[i] == "(":
+            end = _scan_balanced(work, i, "(", ")")
+            if end is not None:
+                inner = work[i + 1 : end - 1].strip()
+                if (
+                    inner
+                    and not _is_cite_or_ref_paren(inner)
+                    and not re.fullmatch(r"[A-Z0-9-]{2,8}s?", inner)
+                    and not re.fullmatch(r"[a-zA-Z0-9]{1,3}|[ivxIVX]{1,4}", inner)
+                    and not _NON_GLOSS_PAREN_PREFIX_RE.match(inner)
+                ):
+                    term = _extract_preceding_term_phrase(work[max(0, i - 90) : i])
+                    if term:
+                        body = _PAREN_GLOSS_LEADIN_RE.sub("", inner).strip()
+                        _register(term, body, "paren", (i, end))
+                i = end
+                continue
+        i += 1
+
+    # 2. Appositive `i.e.` / `namely` / `that is` glosses
+    for m in _APPOSITIVE_GLOSS_RE.finditer(work):
+        if _overlaps(m.start(), m.end()):
+            continue
+        body = m.group(1).strip()
+        if _NON_GLOSS_PAREN_PREFIX_RE.match(body):
+            continue
+        term = _extract_preceding_term_phrase(work[max(0, m.start() - 90) : m.start()])
+        _register(term, body, "appositive", (m.start(), m.end()))
+
+    # 3. `By X we mean Y`
+    for m in _BY_MEAN_GLOSS_RE.finditer(work):
+        if _overlaps(m.start(), m.end()):
+            continue
+        term = m.group(1).strip()
+        body = m.group(2).strip()
+        _register(term, body, "by_mean", (m.start(), m.end()))
+
+    # 4. `X is defined as Y` (prose definitions, ignoring pure-math definitions)
+    for m in _DEFINED_AS_GLOSS_RE.finditer(work):
+        if _overlaps(m.start(), m.end()):
+            continue
+        term = m.group(1).strip()
+        body = m.group(2).strip()
+        if _NON_GLOSS_PAREN_PREFIX_RE.match(body):
+            continue
+        _register(term, body, "defined_as", (m.start(), m.end()))
+
+    return glosses
+
+
+def _check_dropped_term_gloss(
+    orig_res: MaskResult,
+    cand_prose: str,
+    *,
+    approved_rephrases: dict[str, str] | None = None,
+) -> DriftAlert | None:
+    """Flag when an author-written inline term gloss from original is silently dropped in candidate."""
+    glosses = extract_term_glosses("", mask_res=orig_res)
+    if not glosses:
+        return None
+
+    work = _prepare_masked_for_gloss_scan(orig_res.masked)
+    dropped: list[TermGloss] = []
+
+    for gl in glosses:
+        # Exempt if the glossed term or gloss phrase was explicitly replaced via `approved_rephrases`
+        if approved_rephrases:
+            skip_rephrased = False
+            for old_key in approved_rephrases:
+                ok = old_key.strip()
+                if not ok:
+                    continue
+                pat_old = _phrase_pattern(ok)
+                if (pat_old.search(gl.gloss) or (gl.term and pat_old.search(gl.term))) and not pat_old.search(
+                    cand_prose
+                ):
+                    skip_rephrased = True
+                    break
+            if skip_rephrased:
+                continue
+
+        outside_masked = work[: gl.span[0]] + " " + work[gl.span[1] :]
+        outside_prose = _clean_prose_for_drift(outside_masked, strip_ir_tags=True)
+        if not is_gloss_preserved_in_prose(
+            gl.gloss,
+            cand_prose,
+            term_text=gl.term,
+            orig_outside_prose=outside_prose,
+        ):
+            dropped.append(gl)
+
+    if not dropped:
+        return None
+
+    summary_parts = [
+        f"'{gl.term}': '{gl.gloss}'" if gl.term else f"'{gl.gloss}'"
+        for gl in dropped[:4]
+    ]
+    return DriftAlert(
+        code="DROPPED_TERM_GLOSS",
+        severity="high",
+        detail=(
+            f"Author inline term explanation/gloss from original silently dropped in candidate "
+            f"({'; '.join(summary_parts)}); preserve the gloss (unpacking parentheses into an "
+            f"appositive clause is allowed) or run guided redraft."
+        ),
+        original_matches=[gl.gloss for gl in dropped],
+        candidate_matches=[],
+    )
+
+
 # ---------------------------------------------------------------------------
 # Mandatory Premise Auto-Extractor & Lightweight Drift Evaluator (v4.3 Public API)
 # ---------------------------------------------------------------------------
@@ -2091,6 +2544,14 @@ def _run_drift_alerts(
     cond = _check_dropped_condition(orig_prose, cand_prose)
     if cond:
         alerts.append(cond)
+
+    dropped_gloss = _check_dropped_term_gloss(
+        orig_res,
+        cand_prose,
+        approved_rephrases=approved_rephrases,
+    )
+    if dropped_gloss:
+        alerts.append(dropped_gloss)
 
     cert = _check_certainty_inflation(
         orig_prose,
@@ -3181,7 +3642,7 @@ def _collect_missing_premises(
             _add(pq)
 
     for alert in drift_alerts:
-        if alert.code in ("DROPPED_CONDITION", "CONCEPT_SUBSTITUTION"):
+        if alert.code in ("DROPPED_CONDITION", "CONCEPT_SUBSTITUTION", "DROPPED_TERM_GLOSS"):
             for match in alert.original_matches:
                 _add(match)
 

@@ -68,7 +68,7 @@ Readability checks map to `P1`–`P6` or Fact-Hygiene below. Unbacked numeric he
 
 | Principle / Gate | Visibility Locators (`scan-paper`, `render-pages`, `check-build`) |
 |---|---|
-| **`P1` Progressive Disclosure** | `PROGRESSIVE_DISCLOSURE_AUDIT`, `main_symbol_decay_clues` (250w/2-sec), `sm_notation_divergences`, `UNSPECIFIC_SM_CITE`, `SM_SYMBOL_REANCHOR_REMINDER` (500w SM), `SM_ORPHAN_SECTION`, `SM_HEADING_FRAGMENTATION`, `COMPARISON_TABLE_REVIEW`, `core_symbol_audit`, `cohesion_alerts` |
+| **`P1` Progressive Disclosure** | `PROGRESSIVE_DISCLOSURE_AUDIT`, `unexplained_specialist_terms`, `main_symbol_decay_clues` (250w/2-sec), `sm_notation_divergences`, `UNSPECIFIC_SM_CITE`, `SM_SYMBOL_REANCHOR_REMINDER` (500w SM), `SM_ORPHAN_SECTION`, `SM_HEADING_FRAGMENTATION`, `COMPARISON_TABLE_REVIEW`, `core_symbol_audit`, `cohesion_alerts` |
 | **`P2` Purpose & Pivots** | `skim_view` (leads + captions), `narrative_and_lexical_clues` (`flat_pivot`, `dangling_this`), `MOTIVATION_BRIDGE_AND_RECIPE`, `ANALOGY_OBJECT_CHECK` |
 | **`P3` Bandwidth Hierarchy** | `symbol_heavy_stretches`, `PDF_TEXT_VS_CAPTION_SYNC` (`figure_abbr_clues`), `FIGURE_FORWARD_SPOILER`, **Layer V1** & **Layer V2** (`render-pages`) |
 | **`P4` Result & Intuition** | `main_theorem_arrival`, `structure_alerts` (`BURIED_MAIN_RESULT`, `FORMALISM_WALL`), `THEOREM_SELF_CONTAINMENT` |
@@ -89,7 +89,8 @@ Readability checks map to `P1`–`P6` or Fact-Hygiene below. Unbacked numeric he
 Run **two author-confirmed steps** before Phase 2 skeleton locking:
 
 ### A. Reader-Path & Simulated Human-Reader Confirmation Table
-Read sequentially as a **time-constrained adjacent-subfield physicist** (finite working memory, no backward flipping). Confirm this table with the author before Phase 2; place each paragraph's confirmed purpose in the **first `[POINTS]` bullet** (no new Comet skeleton header):
+- **Cold-Start Independent Reader Subagent (Anti-Familiarity-Bias):** Never self-grade manuscript self-containment inside a long derivation/drafting session (familiarity bias hides undefined jargon). Launch a **fresh, zero-history, read-only Reader Subagent** given **only the `.tex` manuscript** (zero chat history/notes) to read sequentially from a **standard physics graduate-student baseline** and flag undefined cross-disciplinary/eponymous specialist terms (cross-checking `unexplained_specialist_terms`) and implicit prerequisite leaps (`⑧`); protocol & prompt template in [references/cli_mcp_reference.md](references/cli_mcp_reference.md).
+- Read sequentially as a **time-constrained adjacent-subfield physicist** (finite working memory, no backward flipping). Confirm this table with the author before Phase 2; place each paragraph's confirmed purpose in the **first `[POINTS]` bullet** (no new Comet skeleton header):
 
 | Para | ① Purpose & why here | ② Must know now | ③ Can wait / SM | ④ Figure instead? | ⑤ 1 word/sym for 2 things? | ⑥ Recall distance | ⑦ Bandwidth channel | ⑧ Implicit prerequisite stack |
 |---|---|---|---|---|---|---|---|---|
@@ -136,7 +137,7 @@ Audit and prune the raw source paragraph **before** Skeleton IR locking:
    [LOCKED_TERMS]
    - (optional supplement to inline [[...]] markers)
    ```
-   - Wrap exact proper nouns/qualifiers outside `$...$` in `[[...]]` or `[LOCKED_TERMS]`; `--auto-lock-premises` (`True`) locks mandatory premises (`multiplicity-free`, `variational`, `upper bound`, `whenever`, etc.); `canonical_glossary` / `approved_rephrases` keys feed `forbidden_terms`.
+   - Wrap exact proper nouns/qualifiers outside `$...$` in `[[...]]` or `[LOCKED_TERMS]`; preserve author inline term glosses (`normal (ultraweakly continuous)`, `i.e.`, `namely`, `by X we mean` — unpacking `(...)` into appositive clauses is allowed, silent dropping triggers `DROPPED_TERM_GLOSS` -> `missing_premises`); `--auto-lock-premises` (`True`) locks mandatory premises; `canonical_glossary` / `approved_rephrases` keys feed `forbidden_terms`.
    - *(Optional PhysAnchor)* `stylus from-physanchor path/to/physanchor.toml [--eval-json frontier.json] --nodes <IDS> --role <role>` (exit `4` blocks `REFUTED` nodes).
 3. **MANDATORY Step-1 Gate:** `stylus check-skeleton -o draft.tex -s skeleton.txt` / `check_skeleton_draft(...)` *(exit `2` on fail; returns `density_assessment` + `suggested_split`)*.
 
@@ -150,7 +151,7 @@ Audit and prune the raw source paragraph **before** Skeleton IR locking:
 
 Compare **Phase-1.5-clean original** vs candidate (**re-run after any repair**; MCP defaults `strict_alerts=True`):
 - `stylus audit -o draft.tex -t cand.tex [-s skeleton.txt] --style <prl|prb_prx> [--strict-alerts]` / `audit_latex_rewrite(...)`.
-- **Accept ONLY when:** `hard_passed: true` & `fidelity_passed: true`, zero high-risk `drift_alerts` (14 classes in [references/cli_mcp_reference.md](references/cli_mcp_reference.md)), `claim_checklist` **100% `ENTAILED`**, and advisory `mentor_lint` (`mentor_lint_draft`) reviewed. *(In `physanchor_full` mode, run `physanchor lint && physanchor coverage`.)*
+- **Accept ONLY when:** `hard_passed: true` & `fidelity_passed: true`, zero high-risk `drift_alerts` (15 classes incl. `DROPPED_TERM_GLOSS` in [references/cli_mcp_reference.md](references/cli_mcp_reference.md)), `claim_checklist` **100% `ENTAILED`**, and advisory `mentor_lint` (`mentor_lint_draft`) reviewed. *(In `physanchor_full` mode, run `physanchor lint && physanchor coverage`.)*
 
 ### Step 4: Post-Draft Context Refresh, Glossary Deduplication, `skim_view` & Compile Gate
 

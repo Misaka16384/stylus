@@ -67,7 +67,7 @@ CLI: stylus upgrade [--check] [--dry-run] [--channel stable|main] [--agent auto|
 ## 2. Extended Phase 1 Checklists (Layers A + B + C, Visual Review) & Phase 1.5 Gate
 
 > [!IMPORTANT]
-> **Visibility Lens Only — Scripts Surface Clues, Brain Judges Physics, Principles Win:** Every readability metric and whole-manuscript inspection block (`PROGRESSIVE_DISCLOSURE_AUDIT`, `notation_ergonomics_clues`, `figure_forward_spoilers`, `crossref_style_inventory`, `sm_structure_clues`, `hygiene_observations`, `combined_pdf_navigation`, `terminology_inventory`, `symbol_role_variants`, `terminology_duplicate_clues`, `non_standard_glossary`, `non_physics_domain_clues`, `skim_view`, `reader_path_clues`, `CONCEPT_DENSITY_ALERT`, `SENTENCE_LOAD_METRICS`, `SM_PARAGRAPH_WALL`, `ONCE_USED_SYMBOL_OR_TERM`, `COINED_PHYSICS_TERM`, `density_assessment`, `remediation`, and `DENSITY_REGRESSION`) operates strictly as a **diagnostic visibility lens** reporting factual `observations`, `inventory`, `clues`, counts, `file:line` locations, and short excerpts—with **zero soft `passed`/`failed` verdicts, zero soft `error` blockers, and zero `check-build` `status` downgrades**. Whenever a soft readability alert conflicts with [`principles.md`](principles.md) (`P1`–`P6`), **the principle wins**. Never break a clear derivation, delete necessary notation, or game counts just to clear an advisory clue. Hard gates apply strictly to mathematical/LaTeX entity conservation (`<MATH_k>`/`<REF_k>` including `\extref`, `<CITE_k>`), `hard_passed` / `fidelity_passed`, 100% `ENTAILED` claims, `page_limit_exceeded`, and compile-clean TeX.
+> **Visibility Lens Only — Scripts Surface Clues, Brain Judges Physics, Principles Win:** Every readability metric and whole-manuscript inspection block (`PROGRESSIVE_DISCLOSURE_AUDIT`, `notation_ergonomics_clues`, `figure_forward_spoilers`, `crossref_style_inventory`, `sm_structure_clues`, `hygiene_observations`, `combined_pdf_navigation`, `terminology_inventory`, `symbol_role_variants`, `terminology_duplicate_clues`, `non_standard_glossary`, `non_physics_domain_clues`, `unexplained_specialist_terms`, `skim_view`, `reader_path_clues`, `CONCEPT_DENSITY_ALERT`, `SENTENCE_LOAD_METRICS`, `SM_PARAGRAPH_WALL`, `ONCE_USED_SYMBOL_OR_TERM`, `COINED_PHYSICS_TERM`, `density_assessment`, `remediation`, and `DENSITY_REGRESSION`) operates strictly as a **diagnostic visibility lens** reporting factual `observations`, `inventory`, `clues`, counts, `file:line` locations, and short excerpts—with **zero soft `passed`/`failed` verdicts, zero soft `error` blockers, and zero `check-build` `status` downgrades**. Whenever a soft readability alert conflicts with [`principles.md`](principles.md) (`P1`–`P6`), **the principle wins**. Never break a clear derivation, delete necessary notation, or game counts just to clear an advisory clue. Hard gates apply strictly to mathematical/LaTeX entity conservation (`<MATH_k>`/`<REF_k>` including `\extref`, `<CITE_k>`), `hard_passed` / `fidelity_passed`, 100% `ENTAILED` claims, `page_limit_exceeded`, and compile-clean TeX.
 
 ### Layer A — Main + Appendix + SM Notation, Definitions, Acronyms, Jargon & Ergonomics (`scan-paper`)
 
@@ -137,7 +137,7 @@ In Stylus v5.3.0, Layer A scans **Abstract, Main Text, Appendix, AND Supplementa
 
 ### Layer D (v5.3.0) — Standalone Glossary, Domain-Register & Reader-Path Visibility Locators
 
-All 7 top-level fields on `PaperScanReport` below are strictly **Visibility Lens Only** (factual inventories, counts, and `file:line` excerpts—zero soft verdicts or blockers):
+All 8 top-level fields on `PaperScanReport` below are strictly **Visibility Lens Only** (factual inventories, counts, and `file:line` excerpts—zero soft verdicts or blockers):
 
 1. **`terminology_inventory`** *(cap `80`; exact pre-cap count in `structure_summary["total_terminology_inventory"]`)*: scans 6 regions (`abstract`, `main`, `caption`, `figure_pdf`, `appendix`, `supplement`) for explicitly introduced terms (`\emph{...}`, `` ``...'' ``, `called/termed/referred to as/known as/denoted as/named ...`) and recurring multi-word physics noun phrases (`>= 2` occurrences).
    - Item schema: `{"term", "normalized", "kind" ("explicit_emph"|"explicit_quote"|"explicit_def"|"recurring_phrase"), "total_count", "region_counts": {"abstract", "main", "caption", "figure_pdf", "appendix", "supplement"}, "first_location", "locations" (<=6), "paired_symbols" (<=6)}`.
@@ -160,6 +160,29 @@ All 7 top-level fields on `PaperScanReport` below are strictly **Visibility Lens
    - `narrative_and_lexical_clues` *(cap `60`)*: factual locators for `flat_pivot` (`"To answer this question, we show/prove/demonstrate..."`), `dangling_this` (sentence-initial bare `"This <finite verb>..."`), `vague_abstract_noun` (undefined bare `structure`, `pattern`, `architecture`, exempting standard physical collocations such as `band structure`, `crystal structure`, `lattice structure`, `electronic structure`, `fine structure`, `hyperfine structure`, `multiplet structure`, `causal structure`, `interference pattern`, `diffraction pattern`), `physics_overloaded_verb` (`propagate*` outside explicit dynamics/propagator/wave/light-cone/excitation-spread context, plus `set aside`), and `bare_overloaded_qualifier` (bare `symmetric` when `>= 2` distinct symmetry types coexist).
    - `subscript_proliferation_clues` *(cap `40`)*: base symbols accumulating `>= 4` distinct non-trivial subscripts (excluding routine loop/site indices `i, j, k, l, m, n, 0, 1, 2`).
    - `main_theorem_arrival`: `{"location", "section", "words_before_first_theorem", "estimated_page", "early_concrete_example_before_theorem", "first_example_location", "detail"}`.
+8. **`unexplained_specialist_terms`** *(cap `50`; exact pre-cap count in `structure_summary["total_unexplained_specialist_terms"]`)*: surfaces first occurrences of cross-disciplinary or eponymous mathematical-physics specialist terms outside standard graduate physics curricula (across `operator_algebras`, `algebra_number_theory`, `topology_category`, `analysis_probability`, and `math_physics_niche` — e.g., `Radon--Nikodym`, `Kaplansky`, `Casoratian`, `Gram matrix`, `Cuntz`, `Choi`, `Smith normal form`, `Noetherian`, `Hausdorff`, `ultraweakly continuous`, `PID`, `GNS`) when they appear without a nearby inline parenthetical/appositive explanation (`(...)`, `i.e.`, `namely`, `defined as`, `by ... we mean`), `\begin{definition}` environment, or adjacent defining equation within ~1 sentence. Filters out bare author surname citations (e.g., `Choi et al.~\cite{...}`), respects `.asr-rules.yaml` whitelists (`known_acronyms`, `allowed_jargon`, `allowed_compounds`), and obeys **Visibility Lens Only** (zero soft blockers or `check-build` downgrades).
+   - Item schema: `{"term", "canonical", "domain", "first_location", "region", "total_count", "regions", "locations" (<=6), "explained_later_at" (null|str), "excerpt" (<=180 chars), "detail"}`.
+
+### Layer 2 — Cold-Start Independent Reader Subagent Protocol (Simulated Human-Reader Audit)
+
+- **Why the Drafting Session Must Not Self-Grade (Long-Context Familiarity Bias):** After multi-hour derivations or iterative drafting, the active Brain session shares deep working familiarity with advanced mathematical-physics terminology (e.g., `Gram matrix`, `PID`, `Casoratian`, `GNS`, `Radon--Nikodym`) and tacit lemmas from prior turns. That long-context familiarity bias creates a severe blind spot: the session systematically overestimates how self-contained the `.tex` manuscript actually is for an outside reader.
+- **Mandatory Cold-Start Subagent Isolation Rules:**
+  1. Launch a **fresh, zero-history, read-only Reader Subagent** (no file-edit tools, no prior derivation chat history, no scratchpads, no author commentary).
+  2. Supply **only the manuscript `.tex` file(s)** (Main Text + optional Supplemental Material) and optionally the factual `unexplained_specialist_terms` locator list.
+  3. Anchor the persona strictly to a **standard physics graduate-student baseline** (fluent in quantum mechanics, statistical mechanics, basic solid-state/QFT, linear algebra, and complex/Fourier analysis — *not* assumed to remember specialized theorems from operator algebras, commutative algebra, or algebraic topology unless defined in-text).
+  4. Instruct the subagent to read **sequentially from page 1 onward without backward flipping**, outputting a factual table of: (a) undefined specialist terms / opaque eponymous theorems (`file:line`, term, what 1-clause gloss is needed), and (b) implicit prerequisite leaps (Column `⑧` of the Reader-Path table) where an unstated technical fact is silently invoked.
+  5. *(Fallback when the host agent cannot spawn subagents)*: Have the author run the same read-only audit prompt in a brand-new, empty chat session containing only the `.tex` files rather than self-grading inside the derivation thread.
+- **Concise Read-Only Subagent Prompt Template:**
+  ```text
+  You are a cold-start, read-only physics reader with zero prior context about this project.
+  Read ONLY the provided .tex manuscript sequentially from Abstract through Main Text and SM,
+  adopting a standard physics graduate-student baseline (standard QM, stat mech, solid-state,
+  linear algebra, complex analysis; NOT niche operator-algebra / commutative-algebra / category-theory
+  machinery unless defined locally). Do NOT edit any files. Return a concise table listing every:
+  1. Undefined specialist/eponymous term or notation first used without an inline gloss or defining equation (file:line | term | 1-clause gloss needed).
+  2. Implicit prerequisite leap where a non-elementary lemma or property is invoked without a 1-sentence bridge or direct citation (file:line | leap | minimal bridge).
+  ```
+- **Downstream Conservation Guarantee:** Once the author adds concise inline explanations/glosses (e.g., `normal (ultraweakly continuous)`, `a factor (a von Neumann algebra with trivial center)`, `X, namely ...`, `by X we mean ...`), Phase 2 automatically protects them via `DROPPED_TERM_GLOSS` across `check-skeleton`, `draft`, `redraft`, and `audit` (allowing smooth appositive unpacking while blocking silent drops).
 
 ### Visual & Typesetting Legibility Checklist (`render-pages`, Layer V1 + Layer V2)
 
@@ -352,13 +375,14 @@ Under Stylus v5.3.0, candidates are sorted by **`(fidelity_tier, style_penalty, 
 
 ## 4. Cross-Step Audit (`stylus audit`) & Build Gate (`stylus check-build`)
 
-### All 14 Deterministic `drift_alerts` (9 High-Risk Hard-Blockers + 5 Medium Advisories)
+### All 15 Deterministic `drift_alerts` (9 v4.3 High-Risk Blockers + `DROPPED_TERM_GLOSS` + 5 Medium Advisories)
 
 | Alert | Severity | Trigger / Action |
 |---|---|---|
 | `NEGATION_SHIFT` | **high** *(hard-block)* | Polarity or negation flipped between original and candidate *(dynamically exempts closed-up `non<stem>` ↔ `non-<stem>` and single-negation `non-<adj>` ↔ `not <adj>` equivalences while still blocking true polarity flips and double-negation drops)* |
 | `QUANTIFIER_SHIFT` | **high** *(hard-block)* | Count-aware quantifier drop or mismatch (`all`, `every`, `each`, `some`, `unique`, `only`, `sufficient`, `necessary`; `each other` exempted) |
 | `DROPPED_CONDITION` | **high** *(hard-block)* | Regime, limit, divisibility (`divides`/`modulo`), `whenever`/`iff`, variational bound, or spectral qualifier (`multiplicity-free`, `frustration-free`, etc.) omitted |
+| `DROPPED_TERM_GLOSS` | **high** *(fidelity-blocker)* | Author-written inline term gloss (`normal (ultraweakly continuous)`, `a factor (a von Neumann algebra with trivial center)`, `X, i.e., ...`, `X, namely ...`, `by X we mean ...`, `X is defined as ...`) silently dropped during `check-skeleton`, `draft`, or `audit`. Smoothly unpacking parentheses into appositive clauses or equivalent wording passes cleanly; dropped glosses feed directly into `missing_premises` / `missing_premises_summary` for guided `stylus redraft` (`redraft_latex_paragraph`) |
 | `CERTAINTY_INFLATION` | **high** *(hard-block)* | Unnegated epistemic inflation (negation-aware: `"suggests---but does not prove---that"` produces **zero** false alarms) |
 | `SIGN_OR_BOUND_SHIFT` | **high** *(hard-block)* | Sign, inequality direction, or bound qualifier changed *(strips inert `<EXPR>`/`<CITE>` tags before counting `<`/`>`)* |
 | `MISSING_LOCKED_TERM` | **high** *(hard-block)* | A `[[...]]` / `[LOCKED_TERMS]` / `--locked-term` term is absent |

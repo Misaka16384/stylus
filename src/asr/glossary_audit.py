@@ -1,10 +1,11 @@
-"""Whole-manuscript terminology inventory, symbol-role drift, and CS/ML domain clues (Stylus v5.3.0).
+"""Whole-manuscript terminology inventory, symbol-role drift, CS/ML domain & specialist-term clues.
 
 Design contract (Visibility Lens Only — Zero Soft Pass/Fail Verdicts):
 - Scans across 6 regions (`abstract`, `main`, `caption`, `figure_pdf`, `appendix`, `supplement`)
-  and emits strictly factual inventories, clusters, domain clues, counts, and `file:line`
-  locations (`terminology_inventory`, `symbol_role_variants`, `terminology_duplicate_clues`,
-  `non_standard_glossary`, `non_physics_domain_clues`).
+  and emits strictly factual inventories, clusters, domain clues, specialist-term first-use
+  locators, counts, and `file:line` locations (`terminology_inventory`, `symbol_role_variants`,
+  `terminology_duplicate_clues`, `non_standard_glossary`, `non_physics_domain_clues`,
+  `unexplained_specialist_terms`).
 - Never emits soft pass/fail verdicts, never blocks builds, and never modifies reranker scores.
 - Acyclic dependency graph: imports only stdlib + `asr.manuscript_audits`, `asr.masker`,
   `asr.mentor_lint`, `asr.pdf_render`, `asr.rules` (NEVER `asr.scanner` or `asr.build_check`).
@@ -28,9 +29,10 @@ from asr.manuscript_audits import (
     _iter_lines_with_math_state,
     _strip_draft_annotations,
     _strip_tex_comment,
+    _unmask_placeholders,
 )
 from asr.masker import PLACEHOLDER_RE, _scan_balanced
-from asr.mentor_lint import _is_jargon_exempt
+from asr.mentor_lint import _is_jargon_exempt, split_prose_sentences_for_lint
 from asr.pdf_render import UNICODE_TO_LATEX_GREEK
 from asr.rules import (
     _EXTRA_STANDARD_MATH_HYPHENS,
@@ -58,6 +60,7 @@ SYMBOL_ROLE_VARIANTS_CAP = 40
 TERMINOLOGY_DUPLICATE_CLUES_CAP = 40
 NON_STANDARD_GLOSSARY_CAP = 60
 NON_PHYSICS_DOMAIN_CLUES_CAP = 40
+UNEXPLAINED_SPECIALIST_TERMS_CAP = 50
 
 # ---------------------------------------------------------------------------
 # Regexes & Lexical Tables
@@ -1630,12 +1633,26 @@ def audit_terminology_and_domain(
     total_non_standard_glossary = len(raw_ns_list)
     non_standard_glossary = raw_ns_list[:NON_STANDARD_GLOSSARY_CAP]
 
+    # -----------------------------------------------------------------------
+    # 6. Build `unexplained_specialist_terms` (cap 50, Visibility Lens Only)
+    # -----------------------------------------------------------------------
+    spec_res = audit_unexplained_specialist_terms(
+        lines,
+        caption_line_keys=eff_cap_keys,
+        rules=rules,
+        annotated_lines=annotated,
+        mask_cache=mask_cache,
+    )
+    unexplained_specialist_terms = list(spec_res["unexplained_specialist_terms"])
+    total_unexplained_specialist_terms = int(spec_res["total_unexplained_specialist_terms"])
+
     return {
         "terminology_inventory": terminology_inventory,
         "symbol_role_variants": symbol_role_variants,
         "terminology_duplicate_clues": terminology_duplicate_clues,
         "non_standard_glossary": non_standard_glossary,
         "non_physics_domain_clues": non_physics_domain_clues,
+        "unexplained_specialist_terms": unexplained_specialist_terms,
         "counts": {
             "total_terminology_inventory": total_terminology_inventory,
             "total_symbol_role_variants": total_symbol_role_variants,
@@ -1643,5 +1660,1191 @@ def audit_terminology_and_domain(
             "total_non_standard_glossary": total_non_standard_glossary,
             "total_non_physics_domain_clues": total_non_physics_domain_clues,
             "non_physics_domain_counts": tier_counts,
+            "total_unexplained_specialist_terms": total_unexplained_specialist_terms,
         },
+    }
+
+
+# ---------------------------------------------------------------------------
+# Specialist Mathematical-Physics First-Use Visibility Locator
+# ---------------------------------------------------------------------------
+
+# Tuple of (canonical_name, domain, is_acronym, regex_pattern).
+# Curated strictly from generic textbook cross-disciplinary mathematical-physics terminology
+# outside standard graduate physics core curricula.
+SPECIALIST_TERM_LEXICON: tuple[tuple[str, str, bool, re.Pattern[str]], ...] = (
+    # --- Operator algebras & functional analysis ---
+    (
+        "Radon--Nikodym",
+        "operator_algebras",
+        False,
+        re.compile(
+            r"\bRadon(?:--|–|-|\s+)Nikodym(?:\s+(?:derivative|theorem|cocycle|operator))?\b",
+            re.IGNORECASE,
+        ),
+    ),
+    (
+        "Kaplansky",
+        "operator_algebras",
+        False,
+        re.compile(
+            r"\bKaplansky(?:'s)?(?:\s+density(?:\s+theorem)?|\s+theorem)?\b",
+        ),
+    ),
+    (
+        "Cuntz",
+        "operator_algebras",
+        False,
+        re.compile(
+            r"\bCuntz(?:(?:--|–|-)Krieger)?(?:\s+(?:algebra|isometr(?:y|ies)|state|representation)s?)?\b",
+        ),
+    ),
+    (
+        "Choi",
+        "operator_algebras",
+        False,
+        re.compile(
+            r"\bChoi(?:(?:--|–|-)Jamio(?:[lł]|\\l\{\}|\\l\s+)kowski)?(?:'s)?(?:\s+(?:matrix|matrices|state|isomorphism|duality|representation|operator|theorem))?\b",
+        ),
+    ),
+    (
+        "Tomita--Takesaki",
+        "operator_algebras",
+        False,
+        re.compile(
+            r"\bTomita(?:--|–|-|\s+)Takesaki(?:\s+(?:modular\s+)?(?:theory|theorem|conjugation|operator))?\b",
+            re.IGNORECASE,
+        ),
+    ),
+    (
+        "Gelfand--Naimark--Segal",
+        "operator_algebras",
+        False,
+        re.compile(
+            r"\bGelfand(?:--|–|-|\s+)Naimark(?:(?:--|–|-|\s+)Segal)?(?:\s+(?:construction|representation|theorem|Hilbert\s+space))?\b",
+            re.IGNORECASE,
+        ),
+    ),
+    (
+        "GNS",
+        "operator_algebras",
+        True,
+        re.compile(r"\bGNS\b"),
+    ),
+    (
+        "ultraweakly continuous",
+        "operator_algebras",
+        False,
+        re.compile(
+            r"\bultraweak(?:ly)?(?:\s+(?:continuous|continuity|topology|closed|closure))?\b",
+            re.IGNORECASE,
+        ),
+    ),
+    (
+        "ultrastrongly continuous",
+        "operator_algebras",
+        False,
+        re.compile(
+            r"\bultrastrong(?:ly)?(?:\s+(?:continuous|continuity|topology|closed|closure))?\b",
+            re.IGNORECASE,
+        ),
+    ),
+    (
+        "weak-star",
+        "operator_algebras",
+        False,
+        re.compile(
+            r"\bweak(?:[\s-]+star|-\*)(?:\s+(?:topology|continuous|continuity|closed|compact|limit))?\b",
+            re.IGNORECASE,
+        ),
+    ),
+    (
+        "Stinespring",
+        "operator_algebras",
+        False,
+        re.compile(
+            r"\bStinespring(?:'s)?(?:\s+(?:dilation|representation|isometry|theorem))?\b",
+        ),
+    ),
+    (
+        "Kadison--Schwarz",
+        "operator_algebras",
+        False,
+        re.compile(
+            r"\bKadison(?:--|–|-|\s+)Schwarz(?:\s+inequality)?\b",
+            re.IGNORECASE,
+        ),
+    ),
+    (
+        "Petz recovery",
+        "operator_algebras",
+        False,
+        re.compile(
+            r"\bPetz(?:'s)?\s+(?:recovery|transpose)(?:\s+(?:map|channel))?\b",
+            re.IGNORECASE,
+        ),
+    ),
+    (
+        "Arveson extension",
+        "operator_algebras",
+        False,
+        re.compile(
+            r"\bArveson(?:'s)?\s+extension(?:\s+theorem)?\b",
+            re.IGNORECASE,
+        ),
+    ),
+    (
+        "bicommutant",
+        "operator_algebras",
+        False,
+        re.compile(r"\bbicommutant(?:\s+theorem)?\b", re.IGNORECASE),
+    ),
+    (
+        "predual",
+        "operator_algebras",
+        False,
+        re.compile(r"\bpreduals?\b", re.IGNORECASE),
+    ),
+    (
+        "hyperfinite",
+        "operator_algebras",
+        False,
+        re.compile(r"\bhyperfinite(?:\s+(?:factor|von\s+Neumann\s+algebra|subfactor))?\b", re.IGNORECASE),
+    ),
+    (
+        "Banach--Alaoglu",
+        "operator_algebras",
+        False,
+        re.compile(r"\bBanach(?:--|–|-|\s+)Alaoglu(?:\s+theorem)?\b", re.IGNORECASE),
+    ),
+    (
+        "Hahn--Banach",
+        "operator_algebras",
+        False,
+        re.compile(r"\bHahn(?:--|–|-|\s+)Banach(?:\s+theorem)?\b", re.IGNORECASE),
+    ),
+    (
+        "Krein--Milman",
+        "operator_algebras",
+        False,
+        re.compile(r"\bKrein(?:--|–|-|\s+)Milman(?:\s+theorem)?\b", re.IGNORECASE),
+    ),
+    (
+        "Riesz--Markov",
+        "operator_algebras",
+        False,
+        re.compile(r"\bRiesz(?:--|–|-|\s+)Markov(?:(?:--|–|-|\s+)Kakutani)?(?:\s+theorem)?\b", re.IGNORECASE),
+    ),
+    (
+        "Stone--Weierstrass",
+        "operator_algebras",
+        False,
+        re.compile(r"\bStone(?:--|–|-|\s+)Weierstrass(?:\s+theorem)?\b", re.IGNORECASE),
+    ),
+    (
+        "Connes cocycle",
+        "operator_algebras",
+        False,
+        re.compile(r"\bConnes(?:'s)?\s+(?:cocycle|embedding)(?:\s+(?:derivative|problem|theorem))?\b", re.IGNORECASE),
+    ),
+    (
+        "Haagerup",
+        "operator_algebras",
+        False,
+        re.compile(r"\bHaagerup(?:'s)?(?:\s+(?:standard\s+form|approximation\s+property|theorem))?\b"),
+    ),
+    (
+        "Jones index",
+        "operator_algebras",
+        False,
+        re.compile(r"\bJones\s+index\b", re.IGNORECASE),
+    ),
+    # --- Commutative algebra, linear algebra & number theory ---
+    (
+        "Casoratian",
+        "algebra_number_theory",
+        False,
+        re.compile(r"\bCasoratians?\b", re.IGNORECASE),
+    ),
+    (
+        "Gram matrix",
+        "algebra_number_theory",
+        False,
+        re.compile(r"\bGram(?:ian|\s+(?:matrix|matrices|determinant))\b", re.IGNORECASE),
+    ),
+    (
+        "Smith normal form",
+        "algebra_number_theory",
+        False,
+        re.compile(r"\bSmith\s+normal\s+form\b", re.IGNORECASE),
+    ),
+    (
+        "Hermite normal form",
+        "algebra_number_theory",
+        False,
+        re.compile(r"\bHermite\s+normal\s+form\b", re.IGNORECASE),
+    ),
+    (
+        "Noetherian",
+        "algebra_number_theory",
+        False,
+        re.compile(r"\bNoetherian(?:\s+(?:ring|module|algebra|space)s?)?\b", re.IGNORECASE),
+    ),
+    (
+        "Artinian",
+        "algebra_number_theory",
+        False,
+        re.compile(r"\bArtinian(?:\s+(?:ring|module|algebra)s?)?\b", re.IGNORECASE),
+    ),
+    (
+        "principal ideal domain",
+        "algebra_number_theory",
+        False,
+        re.compile(r"\bprincipal\s+ideal\s+domains?\b", re.IGNORECASE),
+    ),
+    (
+        "PID",
+        "algebra_number_theory",
+        True,
+        re.compile(r"\bPID\b"),
+    ),
+    (
+        "unique factorization domain",
+        "algebra_number_theory",
+        False,
+        re.compile(r"\bunique\s+factorization\s+domains?\b", re.IGNORECASE),
+    ),
+    (
+        "UFD",
+        "algebra_number_theory",
+        True,
+        re.compile(r"\bUFD\b"),
+    ),
+    (
+        "Euclidean domain",
+        "algebra_number_theory",
+        False,
+        re.compile(r"\bEuclidean\s+domains?\b", re.IGNORECASE),
+    ),
+    (
+        "Dedekind domain",
+        "algebra_number_theory",
+        False,
+        re.compile(r"\bDedekind\s+domains?\b", re.IGNORECASE),
+    ),
+    (
+        "Groebner basis",
+        "algebra_number_theory",
+        False,
+        re.compile(r"\bGr(?:oe|o|ö|\\\"o|\\\"\{o\})bner\s+bas(?:is|es)\b", re.IGNORECASE),
+    ),
+    (
+        "cyclotomic",
+        "algebra_number_theory",
+        False,
+        re.compile(r"\bcyclotomic(?:\s+(?:polynomial|field|integer|extension)s?)?\b", re.IGNORECASE),
+    ),
+    (
+        "Bezout identity",
+        "algebra_number_theory",
+        False,
+        re.compile(
+            r"\bB(?:e|é|\\'e|\\'\{e\})zout(?:'s)?(?:\s+(?:identity|theorem|lemma|domain))?\b",
+            re.IGNORECASE,
+        ),
+    ),
+    (
+        "Krull dimension",
+        "algebra_number_theory",
+        False,
+        re.compile(r"\bKrull\s+dimension\b", re.IGNORECASE),
+    ),
+    (
+        "Nullstellensatz",
+        "algebra_number_theory",
+        False,
+        re.compile(r"\b(?:Hilbert(?:'s)?\s+)?Nullstellensatz\b", re.IGNORECASE),
+    ),
+    (
+        "syzygy",
+        "algebra_number_theory",
+        False,
+        re.compile(r"\bsyzyg(?:y|ies)\b", re.IGNORECASE),
+    ),
+    (
+        "Wedderburn",
+        "algebra_number_theory",
+        False,
+        re.compile(r"\b(?:Artin(?:--|–|-)?)?Wedderburn(?:\s+(?:theorem|decomposition))?\b", re.IGNORECASE),
+    ),
+    (
+        "Moore--Penrose",
+        "algebra_number_theory",
+        False,
+        re.compile(r"\bMoore(?:--|–|-|\s+)Penrose(?:\s+(?:pseudoinverse|inverse))?\b", re.IGNORECASE),
+    ),
+    (
+        "Sylvester matrix",
+        "algebra_number_theory",
+        False,
+        re.compile(r"\bSylvester(?:'s)?\s+(?:matrix|equation|criterion|law)\b", re.IGNORECASE),
+    ),
+    # --- Topology, algebraic topology & category theory ---
+    (
+        "Hausdorff",
+        "topology_category",
+        False,
+        re.compile(r"\bHausdorff(?:\s+(?:space|topology|dimension|metric|distance)s?)?\b"),
+    ),
+    (
+        "Tychonoff",
+        "topology_category",
+        False,
+        re.compile(r"\bTychonoff(?:'s)?(?:\s+theorem)?\b"),
+    ),
+    (
+        "Baire category",
+        "topology_category",
+        False,
+        re.compile(r"\bBaire(?:'s)?\s+category(?:\s+theorem)?\b", re.IGNORECASE),
+    ),
+    (
+        "Kunneth formula",
+        "topology_category",
+        False,
+        re.compile(r"\bK(?:u|ü|\\\"u|\\\"\{u\})nneth(?:\s+(?:formula|theorem))?\b", re.IGNORECASE),
+    ),
+    (
+        "Mayer--Vietoris",
+        "topology_category",
+        False,
+        re.compile(r"\bMayer(?:--|–|-|\s+)Vietoris(?:\s+(?:sequence|theorem))?\b", re.IGNORECASE),
+    ),
+    (
+        "Atiyah--Hirzebruch",
+        "topology_category",
+        False,
+        re.compile(r"\bAtiyah(?:--|–|-|\s+)Hirzebruch(?:\s+spectral\s+sequence)?\b", re.IGNORECASE),
+    ),
+    (
+        "Hochschild--Serre",
+        "topology_category",
+        False,
+        re.compile(
+            r"\b(?:Lyndon(?:--|–|-|\s+))?Hochschild(?:--|–|-|\s+)Serre(?:\s+spectral\s+sequence)?\b",
+            re.IGNORECASE,
+        ),
+    ),
+    (
+        "spectral sequence",
+        "topology_category",
+        False,
+        re.compile(r"\bspectral\s+sequences?\b", re.IGNORECASE),
+    ),
+    (
+        "Pontryagin dual",
+        "topology_category",
+        False,
+        re.compile(r"\bPontryagin\s+dual(?:ity|s)?\b", re.IGNORECASE),
+    ),
+    (
+        "universal coefficient theorem",
+        "topology_category",
+        False,
+        re.compile(r"\buniversal\s+coefficient\s+theorem\b", re.IGNORECASE),
+    ),
+    (
+        "Drinfeld center",
+        "topology_category",
+        False,
+        re.compile(r"\bDrinfeld\s+center\b", re.IGNORECASE),
+    ),
+    (
+        "Morita equivalence",
+        "topology_category",
+        False,
+        re.compile(r"\bMorita\s+equivalen(?:ce|t)\b", re.IGNORECASE),
+    ),
+    (
+        "Frobenius--Schur indicator",
+        "topology_category",
+        False,
+        re.compile(r"\bFrobenius(?:--|–|-|\s+)Schur(?:\s+indicators?)?\b", re.IGNORECASE),
+    ),
+    (
+        "Yoneda lemma",
+        "topology_category",
+        False,
+        re.compile(r"\bYoneda(?:'s)?(?:\s+(?:lemma|embedding))?\b"),
+    ),
+    (
+        "Grothendieck",
+        "topology_category",
+        False,
+        re.compile(r"\bGrothendieck(?:\s+(?:group|ring|topology|construction))?\b"),
+    ),
+    (
+        "sheaf",
+        "topology_category",
+        False,
+        re.compile(r"\b(?:pre)?shea(?:f|ves)\b", re.IGNORECASE),
+    ),
+    (
+        "CW complex",
+        "topology_category",
+        False,
+        re.compile(r"\bCW[\s-]+complex(?:es)?\b"),
+    ),
+    (
+        "Eilenberg--MacLane",
+        "topology_category",
+        False,
+        re.compile(r"\bEilenberg(?:--|–|-|\s+)MacLane(?:\s+spaces?)?\b", re.IGNORECASE),
+    ),
+    (
+        "Steenrod",
+        "topology_category",
+        False,
+        re.compile(r"\bSteenrod(?:\s+(?:squares?|operations?|algebra))?\b"),
+    ),
+    (
+        "Stiefel--Whitney",
+        "topology_category",
+        False,
+        re.compile(r"\bStiefel(?:--|–|-|\s+)Whitney(?:\s+class(?:es)?)?\b", re.IGNORECASE),
+    ),
+    (
+        "Postnikov",
+        "topology_category",
+        False,
+        re.compile(r"\bPostnikov(?:\s+(?:tower|invariant|class)s?)?\b"),
+    ),
+    (
+        "Picard group",
+        "topology_category",
+        False,
+        re.compile(r"\bPicard\s+group\b", re.IGNORECASE),
+    ),
+    (
+        "Witt group",
+        "topology_category",
+        False,
+        re.compile(r"\bWitt\s+(?:group|equivalence|class)\b", re.IGNORECASE),
+    ),
+    # --- Analysis, probability & geometry ---
+    (
+        "Sobolev",
+        "analysis_probability",
+        False,
+        re.compile(r"\bSobolev(?:\s+(?:space|norm|inequality|embedding)s?)?\b"),
+    ),
+    (
+        "Frechet",
+        "analysis_probability",
+        False,
+        re.compile(r"\bFr(?:e|é|\\'e|\\'\{e\})chet(?:\s+(?:space|derivative|algebra)s?)?\b"),
+    ),
+    (
+        "Lipschitz",
+        "analysis_probability",
+        False,
+        re.compile(r"\bLipschitz(?:\s+(?:continuous|continuity|constant|bound)s?)?\b"),
+    ),
+    (
+        "Holder inequality",
+        "analysis_probability",
+        False,
+        re.compile(r"\bH(?:o|ö|\\\"o|\\\"\{o\})lder(?:'s)?\s+(?:continuous|continuity|inequality|exponent)\b"),
+    ),
+    (
+        "Borel--Cantelli",
+        "analysis_probability",
+        False,
+        re.compile(r"\bBorel(?:--|–|-|\s+)Cantelli(?:\s+lemma)?\b", re.IGNORECASE),
+    ),
+    (
+        "martingale",
+        "analysis_probability",
+        False,
+        re.compile(r"\bmartingales?\b", re.IGNORECASE),
+    ),
+    (
+        "Wasserstein",
+        "analysis_probability",
+        False,
+        re.compile(r"\bWasserstein(?:\s+(?:distance|metric))?\b"),
+    ),
+    (
+        "Pinsker inequality",
+        "analysis_probability",
+        False,
+        re.compile(r"\bPinsker(?:'s)?\s+inequality\b", re.IGNORECASE),
+    ),
+    (
+        "Fannes--Audenaert",
+        "analysis_probability",
+        False,
+        re.compile(r"\bFannes(?:--|–|-|\s+)Audenaert(?:\s+inequality)?\b", re.IGNORECASE),
+    ),
+    (
+        "Alicki--Fannes",
+        "analysis_probability",
+        False,
+        re.compile(r"\bAlicki(?:--|–|-|\s+)Fannes(?:(?:--|–|-|\s+)Winter)?(?:\s+inequality)?\b", re.IGNORECASE),
+    ),
+    (
+        "Caratheodory",
+        "analysis_probability",
+        False,
+        re.compile(r"\bCarath(?:e|é|\\'e|\\'\{e\})odory(?:'s)?(?:\s+theorem)?\b"),
+    ),
+    (
+        "Kahler",
+        "analysis_probability",
+        False,
+        re.compile(r"\bK(?:a|ä|\\\"a|\\\"\{a\})hler(?:\s+(?:manifold|metric|form|potential)s?)?\b"),
+    ),
+    (
+        "paracompact",
+        "analysis_probability",
+        False,
+        re.compile(r"\bparacompact(?:ness)?\b", re.IGNORECASE),
+    ),
+    (
+        "metrizable",
+        "analysis_probability",
+        False,
+        re.compile(r"\bmetrizable\b", re.IGNORECASE),
+    ),
+    (
+        "Schwartz space",
+        "analysis_probability",
+        False,
+        re.compile(r"\bSchwartz\s+(?:space|functions?|class)\b", re.IGNORECASE),
+    ),
+    (
+        "tempered distribution",
+        "analysis_probability",
+        False,
+        re.compile(r"\btempered\s+distributions?\b", re.IGNORECASE),
+    ),
+    # --- Algebraic QFT / mathematical physics niche formalisms ---
+    (
+        "Wightman",
+        "math_physics_niche",
+        False,
+        re.compile(r"\bWightman(?:\s+(?:axioms?|functions?|distributions?))?\b"),
+    ),
+    (
+        "Osterwalder--Schrader",
+        "math_physics_niche",
+        False,
+        re.compile(r"\bOsterwalder(?:--|–|-|\s+)Schrader(?:\s+(?:axioms?|positivity|reconstruction|theorem))?\b", re.IGNORECASE),
+    ),
+    (
+        "Haag--Kastler",
+        "math_physics_niche",
+        False,
+        re.compile(r"\bHaag(?:--|–|-|\s+)Kastler(?:\s+(?:axioms?|net|framework))?\b", re.IGNORECASE),
+    ),
+    (
+        "Reeh--Schlieder",
+        "math_physics_niche",
+        False,
+        re.compile(r"\bReeh(?:--|–|-|\s+)Schlieder(?:\s+theorem)?\b", re.IGNORECASE),
+    ),
+    (
+        "Bisognano--Wichmann",
+        "math_physics_niche",
+        False,
+        re.compile(r"\bBisognano(?:--|–|-|\s+)Wichmann(?:\s+theorem)?\b", re.IGNORECASE),
+    ),
+    (
+        "Araki--Woods",
+        "math_physics_niche",
+        False,
+        re.compile(r"\bAraki(?:--|–|-|\s+)Woods(?:\s+(?:factor|representation|classification))?\b", re.IGNORECASE),
+    ),
+    (
+        "Doplicher--Haag--Roberts",
+        "math_physics_niche",
+        False,
+        re.compile(r"\bDoplicher(?:--|–|-|\s+)Haag(?:--|–|-|\s+)Roberts(?:\s+(?:analysis|theory|sectors?))?\b", re.IGNORECASE),
+    ),
+)
+
+_SPEC_DEF_ENV_BEGIN_RE = re.compile(
+    r"\\begin\{(?:definition|notation|convention)\*?\}",
+    re.IGNORECASE,
+)
+_SPEC_DEF_ENV_END_RE = re.compile(
+    r"\\end\{(?:definition|notation|convention)\*?\}",
+    re.IGNORECASE,
+)
+_SPEC_AUTHOR_CITE_AFTER_RE = re.compile(
+    r"^(?:\s+et\s+al\.|\s+and\s+[A-Z][a-z]+|\s*(?:~|\s)*<CITE_[1-9]\d*>|"
+    r"\s+(?:proved|showed|introduced|established|proposed|constructed|demonstrated|formulated)\b)"
+)
+_SPEC_AUTHOR_CITE_BEFORE_RE = re.compile(
+    r"\b(?:by|due\s+to|of|following)\s+$",
+    re.IGNORECASE,
+)
+_SPEC_CITE_REF_PAREN_RE = re.compile(
+    r"^(?:[\s,;:.~/-]|<(?:CITE|REF)_[1-9]\d*>|"
+    r"\b(?:see|cf|e\.g|also|and|or|in|of|from|Eqs?|Figs?|Refs?|Secs?|Apps?|Tabs?|"
+    r"Tables?|Section|Sections|Appendix|Appendices|Figure|Figures|Equation|Equations|"
+    r"Reference|References|SM|Supplemental|Material)\b\.?)+$",
+    re.IGNORECASE,
+)
+_SPEC_AFTER_DEF_CUE_RE = re.compile(
+    r"^(?:[\s,;:~]*(?:<MATH_[1-9]\d*>)?[\s,;:~]*)"
+    r"(?:"
+    r"(?:i\.e\.(?![A-Za-z])|(?:namely|that\s+is(?:\s+to\s+say)?|in\s+other\s+words|meaning\s+that)\b|equivalently\s*,)"
+    r"|(?:is|are)?\s*defined\s+(?:as|by|to\s+be)\b"
+    r"|(?:we\s+mean|stands\s+for|refers?\s+to)\b"
+    r"|which\s+(?:is|are)\s+(?:a|an|the)\s+[A-Za-z]"
+    r"|whose\s+(?:entries|elements|matrix\s+elements|generators|rows|columns|ideals|points|center)\s+(?:are|is|satisf(?:y|ies)|have|has)\b"
+    r"|generated\s+by\s+(?:isometries|operators|elements|a\s+single)\b"
+    r"|(?:is|are)\s+(?:a|an)\s+(?:von\s+Neumann|commutative|integral|topological|unitary|discrete|algebraic|"
+    r"bounded|matrix|determinant|ring|algebra|space|operator|map|channel|state|sequence|invariant|group|category)\b"
+    r")",
+    re.IGNORECASE,
+)
+_SPEC_BEFORE_DEF_CUE_RE = re.compile(
+    r"(?:\b(?:we\s+define|defined\s+as|called|termed|known\s+as|referred\s+to\s+as)\s+(?:the\s+|a\s+|an\s+)?$|"
+    r"\bby\s+(?:the\s+|a\s+|an\s+)?$)",
+    re.IGNORECASE,
+)
+_SPEC_NEXT_SENT_EXPLAIN_RE = re.compile(
+    r"^\s*(?:Here|Specifically|Namely|That\s+is|In\s+other\s+words|Recall\s+that|"
+    r"By\s+[^.,;]{1,50}\s+we\s+mean|It\s+(?:is\s+defined|denotes|refers|consists|means))\b",
+    re.IGNORECASE,
+)
+_SPEC_NEXT_SENT_CUE_RE = re.compile(
+    r"(?:\bi\.e\.(?![A-Za-z])|\b(?:namely|that\s+is|defined\s+(?:as|by|to\s+be)|we\s+mean|stands\s+for|refers?\s+to|"
+    r"whose\s+(?:entries|elements|generators|ideals|points|center)|generated\s+by)\b)",
+    re.IGNORECASE,
+)
+_SPEC_DEF_OP_RE = re.compile(r":=|\\coloneqq|\\equiv|\\triangleq")
+_SPEC_TRIVIAL_RHS_RE = re.compile(
+    r"^[+-]?(?:\d+(?:\.\d+)?|[A-Za-z]|\\infty|\\pi|\\mathrm\{[A-Za-z]\})$"
+)
+_SPEC_EXPLAIN_STOPWORDS: frozenset[str] = frozenset(
+    {
+        "a", "an", "the", "of", "in", "on", "at", "to", "for", "with", "by", "from", "as",
+        "and", "or", "if", "is", "are", "be", "see", "cf", "ref", "eq", "fig", "sec", "app",
+        "sm", "here", "where", "when", "ph", "eg", "ie", "etc",
+    }
+)
+
+
+def _normalize_specialist_key(text: str) -> str:
+    s = re.sub(r"(?:--|–|-|\s)+", " ", text.strip().lower())
+    return s.strip()
+
+
+def _is_specialist_whitelisted(
+    canonical: str,
+    surface: str,
+    is_acronym: bool,
+    rules: ProjectRules | None,
+) -> bool:
+    if rules is None:
+        return False
+    if is_acronym:
+        known_acr = {a.strip().upper() for a in rules.known_acronyms if a and a.strip()}
+        if canonical.upper() in known_acr or surface.upper() in known_acr:
+            return True
+
+    exempt_raw = set(rules.allowed_jargon) | set(rules.allowed_compounds) | set(rules.known_acronyms)
+    if not exempt_raw:
+        return False
+    if _is_jargon_exempt(surface, exempt_raw) or _is_jargon_exempt(canonical, exempt_raw):
+        return True
+
+    exempt_norm = {_normalize_specialist_key(x) for x in exempt_raw if x and x.strip()}
+    if _normalize_specialist_key(canonical) in exempt_norm or _normalize_specialist_key(surface) in exempt_norm:
+        return True
+    return False
+
+
+def _math_span_is_defining_equation(raw_math: str, *, is_display: bool) -> bool:
+    """Return True if a math span looks like a genuine defining equation (not `$N = 4$`)."""
+    inner = raw_math.strip()
+    if inner.startswith(("$$", r"\[", r"\(")) and len(inner) >= 4:
+        inner = inner[2:-2]
+    elif inner.startswith("$") and inner.endswith("$") and len(inner) >= 2:
+        inner = inner[1:-1]
+    else:
+        inner = re.sub(r"^\\begin\{[^}]+\}|\\end\{[^}]+\}$", "", inner)
+    inner = re.sub(r"\\label\{[^}]*\}", " ", inner).strip()
+    if not inner:
+        return False
+    if _SPEC_DEF_OP_RE.search(inner):
+        return True
+    if "=" not in inner:
+        return False
+    lhs, rhs = inner.split("=", 1)
+    lhs_c = re.sub(r"\s+", "", lhs)
+    rhs_c = re.sub(r"\s+", "", rhs).rstrip(".,;")
+    if not lhs_c or not rhs_c:
+        return False
+    if _SPEC_TRIVIAL_RHS_RE.fullmatch(rhs_c):
+        return False
+    if is_display:
+        return True
+    return len(rhs_c) >= 4 or any(ch in rhs_c for ch in ("\\", "_", "^", "(", "[", "{", "+", "-", "*", "/"))
+
+
+def _paren_explains_term(inner_masked: str, mapping: dict[str, str], *, is_acronym: bool) -> bool:
+    """Return True if an inline `(...)` immediately after a specialist term explains it."""
+    stripped = inner_masked.strip()
+    if not stripped or _SPEC_CITE_REF_PAREN_RE.fullmatch(stripped):
+        return False
+    for pm in PLACEHOLDER_RE.finditer(stripped):
+        tok = pm.group(0)
+        if tok.startswith(("<MATH_", "<DMATH_")) and tok in mapping:
+            if _math_span_is_defining_equation(mapping[tok], is_display=False):
+                return True
+    prose = PLACEHOLDER_RE.sub(" ", stripped)
+    prose = re.sub(r"\\(?:emph|textbf|textit|textrm|textsl|textsc|text)\{([^{}]*)\}", r"\1", prose)
+    prose = re.sub(r"\\[A-Za-z@]+\*?", " ", prose)
+    words = [w.lower() for w in re.findall(r"[A-Za-z]{2,}", prose)]
+    content_words = [w for w in words if w not in _SPEC_EXPLAIN_STOPWORDS]
+    return len(content_words) >= 2
+
+
+def _has_local_specialist_explanation(
+    sent_masked: str,
+    match_start: int,
+    match_end: int,
+    *,
+    is_acronym: bool,
+    mapping: dict[str, str],
+    next_sent_masked: str | None = None,
+    adj_dmath_defining: bool = False,
+) -> bool:
+    """Check whether a specialist term occurrence has an inline gloss or adjacent defining eq (~1 sentence)."""
+    if adj_dmath_defining:
+        return True
+
+    before_slice = sent_masked[max(0, match_start - 40) : match_start]
+    after_short = sent_masked[match_end : min(len(sent_masked), match_end + 28)]
+    after_long = sent_masked[match_end : min(len(sent_masked), match_end + 180)]
+    after_long_post_acr = re.sub(
+        r"^\s*\([A-Z][A-Za-z0-9-]{1,7}\)"
+        r"(?:\s+(?:construction|representation|theorem|lemma|algebra|domain|ring|"
+        r"matrix|matrices|state|map|space|condition|property|form|isomorphism|duality))?",
+        "",
+        after_long,
+        count=1,
+    )
+
+    # 1. Acronym preceded by multi-word expansion: `principal ideal domain (PID)`
+    if is_acronym:
+        before_full = sent_masked[:match_start]
+        if before_full.rstrip().endswith("("):
+            pre_text = before_full.rstrip()[:-1].rstrip()
+            pre_words = re.findall(r"[A-Za-z][A-Za-z'-]*", pre_text[-90:])
+            if len(pre_words) >= 2:
+                return True
+
+    # 2. Inline explanatory parenthetical right after the term (before comma/sentence punctuation)
+    p_rel = after_short.find("(")
+    if p_rel != -1 and not re.search(r"[,.;!?]", after_short[:p_rel]):
+        abs_p = match_end + p_rel
+        p_end = _scan_balanced(sent_masked, abs_p, "(", ")")
+        if p_end is not None:
+            inner = sent_masked[abs_p + 1 : p_end - 1]
+            if _paren_explains_term(inner, mapping, is_acronym=is_acronym):
+                return True
+
+    # 3. Inline appositive comma/em-dash clause immediately after term
+    # Explicit introducers (`i.e.`, `namely`, `that is`, `meaning`, `which is/are`) or em-dash appositives
+    # always qualify at >=2 content words; bare `, a/an/the ...` requires >=4 total words plus a defining
+    # structure (and NOT a comma-separated coordinate list like `the A, the B, and the C`).
+    m_app_explicit = re.match(
+        r"^(?:\s*,\s*(?:i\.e\.(?![A-Za-z])|(?:namely|that\s+is(?:\s+to\s+say)?|meaning|which\s+(?:is|are))\b)[,\s]*|"
+        r"\s*(?:---|--|—)\s*)"
+        r"([^.;!?\n—]{6,160}?)(?=(?:,|;|---|--|—|\.(?!\d)|$))",
+        after_long_post_acr,
+        re.IGNORECASE,
+    )
+    if m_app_explicit:
+        app_body = m_app_explicit.group(1)
+        if not _SPEC_CITE_REF_PAREN_RE.fullmatch(app_body.strip()):
+            app_words = [
+                w.lower()
+                for w in re.findall(r"[A-Za-z]{2,}", PLACEHOLDER_RE.sub(" ", app_body))
+                if w.lower() not in _SPEC_EXPLAIN_STOPWORDS
+            ]
+            if len(app_words) >= 2:
+                return True
+
+    m_app_bare = re.match(
+        r"^\s*,\s*(?:a|an|the)\s+([^,.;!?\n—]{12,160}?)(?=(?:,|;|---|--|—|\.(?!\d)|$))",
+        after_long_post_acr,
+        re.IGNORECASE,
+    )
+    if m_app_bare:
+        app_body = m_app_bare.group(1)
+        tail_after = after_long_post_acr[m_app_bare.end() :]
+        is_coord_list = bool(re.match(r"^\s*,\s*(?:and|or)\s+", tail_after, re.IGNORECASE))
+        if not is_coord_list and not _SPEC_CITE_REF_PAREN_RE.fullmatch(app_body.strip()):
+            raw_app_toks = re.findall(r"[A-Za-z]{2,}", PLACEHOLDER_RE.sub(" ", app_body))
+            has_def_rel = bool(
+                re.search(
+                    r"\b(?:of|with|where|that|which|whose|defined|generated|consisting|satisfying|relating)\b",
+                    app_body,
+                    re.IGNORECASE,
+                )
+            )
+            if len(raw_app_toks) >= 4 and has_def_rel:
+                return True
+
+    # 4. Localized definition / reformulation cues attached to THIS term occurrence
+    if _SPEC_AFTER_DEF_CUE_RE.match(after_long_post_acr):
+        return True
+    if _SPEC_BEFORE_DEF_CUE_RE.search(before_slice):
+        # For `"By <term> we mean ..."`, require `"we mean"` shortly after term
+        if re.search(r"\bby\s+(?:the\s+|a\s+|an\s+)?$", before_slice, re.IGNORECASE):
+            if re.match(r"^[^.;!?\n]{0,40}\bwe\s+mean\b", after_long, re.IGNORECASE):
+                return True
+        else:
+            # `we define <term> ...` or `... called <term>`
+            return True
+
+    # 5. Defining math equation locally adjacent to THIS term (or display math in same sentence)
+    for pm in PLACEHOLDER_RE.finditer(sent_masked):
+        tok = pm.group(0)
+        if tok not in mapping:
+            continue
+        if tok.startswith("<DMATH_"):
+            if _math_span_is_defining_equation(mapping[tok], is_display=True):
+                return True
+        elif tok.startswith("<MATH_"):
+            dist = (
+                pm.start() - match_end
+                if pm.start() >= match_end
+                else match_start - pm.end()
+            )
+            if 0 <= dist <= 45:
+                between = (
+                    sent_masked[match_end : pm.start()]
+                    if pm.start() >= match_end
+                    else sent_masked[pm.end() : match_start]
+                )
+                if not re.search(r"[,.;!?]", between):
+                    if _math_span_is_defining_equation(mapping[tok], is_display=False):
+                        return True
+
+    # 6. Immediately following sentence (~1 sentence window) opening with an explanatory cue or defining eq
+    if next_sent_masked:
+        nxt_unwrapped = re.sub(
+            r"\\(?:emph|textbf|textit|textrm|textsl|textsc|text)\{([^{}]*)\}",
+            r"\1",
+            next_sent_masked,
+        )
+        if _SPEC_NEXT_SENT_EXPLAIN_RE.search(nxt_unwrapped) and (
+            _SPEC_NEXT_SENT_CUE_RE.search(nxt_unwrapped)
+            or any(
+                tok in mapping
+                and _math_span_is_defining_equation(mapping[tok], is_display=tok.startswith("<DMATH_"))
+                for tok in PLACEHOLDER_RE.findall(next_sent_masked)
+                if tok.startswith(("<MATH_", "<DMATH_"))
+            )
+            or len(
+                [
+                    w
+                    for w in re.findall(r"[A-Za-z]{3,}", PLACEHOLDER_RE.sub(" ", nxt_unwrapped))
+                    if w.lower() not in _SPEC_EXPLAIN_STOPWORDS
+                ]
+            )
+            >= 4
+        ):
+            return True
+
+    return False
+
+
+def audit_unexplained_specialist_terms(
+    lines: list[SourceLineLike],
+    *,
+    caption_line_keys: set[tuple[str, int]] | None = None,
+    rules: ProjectRules | None = None,
+    annotated_lines: list[tuple[SourceLineLike, bool]] | None = None,
+    mask_cache: dict[tuple[str, bool], Any] | None = None,
+    max_entries: int = UNEXPLAINED_SPECIALIST_TERMS_CAP,
+) -> dict[str, Any]:
+    """Visibility-lens locator surfacing first uses of specialist mathematical-physics terms lacking nearby explanations.
+
+    Zero soft pass/fail verdicts and zero build downgrades; respects `.asr-rules.yaml`
+    whitelists (`known_acronyms`, `allowed_jargon`, `allowed_compounds`).
+    """
+    annotated = annotated_lines if annotated_lines is not None else _iter_lines_with_math_state(lines)
+    eff_cap_keys = (
+        caption_line_keys if caption_line_keys is not None else _extract_caption_line_keys_local(lines)
+    )
+
+    blocks: list[dict[str, Any]] = []
+    cur_prose: dict[str, Any] | None = None
+    cur_dmath: dict[str, Any] | None = None
+    in_def_env = False
+    def_env_file = ""
+
+    def _flush_prose() -> None:
+        nonlocal cur_prose
+        if cur_prose is not None and cur_prose["lines"]:
+            blocks.append(cur_prose)
+        cur_prose = None
+
+    def _flush_dmath() -> None:
+        nonlocal cur_dmath
+        if cur_dmath is not None and cur_dmath["texts"]:
+            blocks.append(cur_dmath)
+        cur_dmath = None
+
+    for ln, in_dm in annotated:
+        if ln.file != def_env_file:
+            in_def_env = False
+            def_env_file = ln.file
+        if ln.region == "preamble":
+            _flush_prose()
+            _flush_dmath()
+            continue
+        if ln.region not in ("abstract", "main", "appendix", "supplement"):
+            continue
+
+        cleaned = _strip_draft_annotations(_strip_tex_comment(ln.text)).strip()
+        if _SPEC_DEF_ENV_BEGIN_RE.search(cleaned):
+            in_def_env = True
+
+        if in_dm:
+            _flush_prose()
+            if cur_dmath is None or cur_dmath["file"] != ln.file:
+                _flush_dmath()
+                cur_dmath = {"kind": "dmath", "file": ln.file, "texts": []}
+            if cleaned:
+                cur_dmath["texts"].append(cleaned)
+            if _SPEC_DEF_ENV_END_RE.search(cleaned):
+                in_def_env = False
+            continue
+
+        _flush_dmath()
+        if not cleaned:
+            continue
+        if re.fullmatch(
+            r"\\(?:letterhead|section|subsection|subsubsection|paragraph)\*?\{[^{}]*\}(?:\{[^{}]*\})?",
+            cleaned,
+        ) or re.fullmatch(r"\\(?:begin|end)\{[^}]+\}(?:\[[^\]]*\])?", cleaned):
+            if _SPEC_DEF_ENV_END_RE.search(cleaned):
+                in_def_env = False
+            continue
+
+        eff_reg = "caption" if (ln.file, ln.line_no) in eff_cap_keys else ln.region
+        loc = f"{ln.file}:{ln.line_no}"
+        if (
+            cur_prose is None
+            or cur_prose["file"] != ln.file
+            or cur_prose["paragraph_id"] != ln.paragraph_id
+            or cur_prose["region"] != eff_reg
+        ):
+            _flush_prose()
+            cur_prose = {
+                "kind": "prose",
+                "file": ln.file,
+                "paragraph_id": ln.paragraph_id,
+                "region": eff_reg,
+                "lines": [],
+            }
+        cur_prose["lines"].append((cleaned, loc, in_def_env))
+
+        if _SPEC_DEF_ENV_END_RE.search(cleaned):
+            in_def_env = False
+
+    _flush_prose()
+    _flush_dmath()
+
+    dmath_is_defining: dict[int, bool] = {}
+    for idx_b, blk in enumerate(blocks):
+        if blk["kind"] == "dmath":
+            combined_dm = "\n".join(blk["texts"])
+            dmath_is_defining[idx_b] = _math_span_is_defining_equation(combined_dm, is_display=True)
+
+    records: dict[str, dict[str, Any]] = {}
+
+    for idx_b, blk in enumerate(blocks):
+        if blk["kind"] != "prose":
+            continue
+        items = blk["lines"]
+        joined = "\n".join(t for t, _loc, _def in items)
+        mres = _cached_mask_text(joined, mask_numbers=False, cache=mask_cache)
+        sents = split_prose_sentences_for_lint(mres.masked)
+        if not sents:
+            continue
+
+        prev_dm_def = (
+            idx_b > 0
+            and blocks[idx_b - 1]["kind"] == "dmath"
+            and blocks[idx_b - 1]["file"] == blk["file"]
+            and dmath_is_defining.get(idx_b - 1, False)
+        )
+        next_dm_def = (
+            idx_b + 1 < len(blocks)
+            and blocks[idx_b + 1]["kind"] == "dmath"
+            and blocks[idx_b + 1]["file"] == blk["file"]
+            and dmath_is_defining.get(idx_b + 1, False)
+        )
+
+        line_offsets: list[int] = []
+        off = 0
+        for txt, _loc, _in_def in items:
+            line_offsets.append(off)
+            off += len(txt) + 1
+
+        cursor = 0
+        for s_idx, sm in enumerate(sents):
+            unm_sent = _unmask_placeholders(sm, mres.mapping)
+            probe_toks = [t for t in re.split(r"\s+", unm_sent.strip()) if t][:2]
+            pos = -1
+            for pt in probe_toks:
+                found_i = joined.find(pt, cursor)
+                if found_i != -1:
+                    pos = found_i
+                    break
+            if pos == -1:
+                pos = cursor
+            else:
+                cursor = pos + 1
+            li = max(0, bisect_right(line_offsets, pos) - 1)
+            _line_txt, s_loc, s_in_def = items[li]
+
+            adj_dm_def = (s_idx == 0 and prev_dm_def) or (s_idx == len(sents) - 1 and next_dm_def)
+            nxt_sm = sents[s_idx + 1] if s_idx + 1 < len(sents) else None
+
+            sent_scan = re.sub(
+                r"\\(?:emph|textbf|textit|textrm|textsl|textsc|text)\{([^{}]*)\}",
+                r"\1",
+                sm,
+            )
+
+            for canonical, domain, is_acronym, pat in SPECIALIST_TERM_LEXICON:
+                for m in pat.finditer(sent_scan):
+                    surface = m.group(0).strip()
+                    if not surface:
+                        continue
+                    if (
+                        not is_acronym
+                        and " " not in surface
+                        and "-" not in surface
+                        and "–" not in surface
+                        and surface[0].isupper()
+                        and not surface.lower().endswith(("ian", "ians"))
+                    ):
+                        after_m = sent_scan[m.end() : m.end() + 40]
+                        before_m = sent_scan[max(0, m.start() - 20) : m.start()]
+                        if _SPEC_AUTHOR_CITE_AFTER_RE.match(after_m):
+                            continue
+                        if _SPEC_AUTHOR_CITE_BEFORE_RE.search(before_m) and re.match(
+                            r"^\s*(?:,|;|\.|in\s+<CITE_|<CITE_|$)", after_m
+                        ):
+                            continue
+
+                    if _is_specialist_whitelisted(canonical, surface, is_acronym, rules):
+                        continue
+
+                    explained_here = s_in_def or _has_local_specialist_explanation(
+                        sent_scan,
+                        m.start(),
+                        m.end(),
+                        is_acronym=is_acronym,
+                        mapping=mres.mapping,
+                        next_sent_masked=nxt_sm,
+                        adj_dmath_defining=adj_dm_def,
+                    )
+
+                    sent_key = (idx_b, s_idx)
+                    rec = records.get(canonical)
+                    if rec is None:
+                        rec = {
+                            "term": surface,
+                            "canonical": canonical,
+                            "domain": domain,
+                            "first_location": s_loc,
+                            "_first_sent_key": sent_key,
+                            "region": blk["region"],
+                            "total_count": 0,
+                            "regions": [],
+                            "_reg_set": set(),
+                            "locations": [],
+                            "_loc_set": set(),
+                            "first_explained": explained_here,
+                            "explained_later_at": None,
+                            "excerpt": _collapse_ws(unm_sent, limit=180),
+                        }
+                        records[canonical] = rec
+                    else:
+                        if not rec["first_explained"] and explained_here:
+                            if rec["_first_sent_key"] == sent_key:
+                                rec["first_explained"] = True
+                            elif rec["explained_later_at"] is None:
+                                rec["explained_later_at"] = s_loc
+
+                    rec["total_count"] += 1
+                    if blk["region"] not in rec["_reg_set"]:
+                        rec["_reg_set"].add(blk["region"])
+                        rec["regions"].append(blk["region"])
+                    if s_loc not in rec["_loc_set"] and len(rec["locations"]) < 6:
+                        rec["_loc_set"].add(s_loc)
+                        rec["locations"].append(s_loc)
+
+    _REGION_RANK = {
+        "abstract": 0,
+        "main": 1,
+        "caption": 2,
+        "appendix": 3,
+        "supplement": 4,
+    }
+    unexplained: list[dict[str, Any]] = []
+    for rec in records.values():
+        if rec["first_explained"]:
+            continue
+        later_note = (
+            f" (later explanation cue at {rec['explained_later_at']})"
+            if rec["explained_later_at"]
+            else ""
+        )
+        unexplained.append(
+            {
+                "term": rec["term"],
+                "canonical": rec["canonical"],
+                "domain": rec["domain"],
+                "first_location": rec["first_location"],
+                "region": rec["region"],
+                "total_count": rec["total_count"],
+                "regions": rec["regions"],
+                "locations": rec["locations"],
+                "explained_later_at": rec["explained_later_at"],
+                "excerpt": rec["excerpt"],
+                "detail": (
+                    f"Specialist term '{rec['term']}' ({rec['domain']}) first appears at "
+                    f"{rec['first_location']} ({rec['region']}) without a nearby inline explanation "
+                    f"or defining equation{later_note}."
+                ),
+            }
+        )
+
+    unexplained.sort(
+        key=lambda item: (
+            _REGION_RANK.get(str(item["region"]), 9),
+            -int(item["total_count"]),
+            str(item["first_location"]),
+            str(item["canonical"]).lower(),
+        )
+    )
+    total_unexplained = len(unexplained)
+    return {
+        "rule_id": "UNEXPLAINED_SPECIALIST_TERMS",
+        "unexplained_specialist_terms": unexplained[:max_entries],
+        "total_unexplained_specialist_terms": total_unexplained,
     }
