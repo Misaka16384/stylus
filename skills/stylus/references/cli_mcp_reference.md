@@ -1,6 +1,6 @@
-# Stylus v5.2.0 — Extended CLI, MCP & Protocol Reference
+# Stylus v5.3.0 — Extended CLI, MCP & Protocol Reference
 
-Companion reference for [`../SKILL.md`](../SKILL.md) (kept external so `SKILL.md` stays well under agent 24 KB context limits). Every `stylus` / `stylus-mcp` invocation also works identically under the legacy `asr` / `asr-mcp` aliases.
+Companion reference for [`../SKILL.md`](../SKILL.md) (kept external so `SKILL.md` stays well under agent 24 KB context limits). See also [`principles.md`](principles.md) for the six positive writing principles (`P1`–`P6`) and [`fluency_constitution.md`](fluency_constitution.md) for Phase 2 Step 2 candidate selection. Every `stylus` / `stylus-mcp` invocation also works identically under the legacy `asr` / `asr-mcp` aliases.
 
 ---
 
@@ -59,11 +59,11 @@ When running `stylus setup` or `stylus install-agent`, Stylus checks for existin
 ## 2. Extended Phase 1 Checklists (Layers A + B + C, Visual Review) & Phase 1.5 Gate
 
 > [!IMPORTANT]
-> **Visibility Lens Only — Scripts Surface Clues, Brain Judges Physics:** Every readability metric and v5.2.0 whole-manuscript inspection block (`PROGRESSIVE_DISCLOSURE_AUDIT`, `notation_ergonomics_clues`, `figure_forward_spoilers`, `crossref_style_inventory`, `sm_structure_clues`, `hygiene_observations`, `combined_pdf_navigation`, `CONCEPT_DENSITY_ALERT`, `SENTENCE_LOAD_METRICS`, `SM_PARAGRAPH_WALL`, `ONCE_USED_SYMBOL_OR_TERM`, `COINED_PHYSICS_TERM`, `density_assessment`, `remediation`, and `DENSITY_REGRESSION`) operates strictly as a **diagnostic visibility lens** reporting factual `observations`, `inventory`, `clues`, counts, `file:line` locations, and short excerpts—with **zero soft `passed`/`failed` verdicts, zero soft `error` blockers, and zero `check-build` `status` downgrades**. Always judge against actual physical clarity, causal coherence, and manuscript conventions—never break a clear derivation, delete necessary notation, or game counts just to clear an advisory clue. Hard gates apply strictly to mathematical/LaTeX entity conservation (`<MATH_k>`/`<REF_k>` including `\extref`, `<CITE_k>`), `hard_passed` / `fidelity_passed`, 100% `ENTAILED` claims, `page_limit_exceeded`, and compile-clean TeX.
+> **Visibility Lens Only — Scripts Surface Clues, Brain Judges Physics, Principles Win:** Every readability metric and whole-manuscript inspection block (`PROGRESSIVE_DISCLOSURE_AUDIT`, `notation_ergonomics_clues`, `figure_forward_spoilers`, `crossref_style_inventory`, `sm_structure_clues`, `hygiene_observations`, `combined_pdf_navigation`, `terminology_inventory`, `symbol_role_variants`, `terminology_duplicate_clues`, `non_standard_glossary`, `non_physics_domain_clues`, `skim_view`, `reader_path_clues`, `CONCEPT_DENSITY_ALERT`, `SENTENCE_LOAD_METRICS`, `SM_PARAGRAPH_WALL`, `ONCE_USED_SYMBOL_OR_TERM`, `COINED_PHYSICS_TERM`, `density_assessment`, `remediation`, and `DENSITY_REGRESSION`) operates strictly as a **diagnostic visibility lens** reporting factual `observations`, `inventory`, `clues`, counts, `file:line` locations, and short excerpts—with **zero soft `passed`/`failed` verdicts, zero soft `error` blockers, and zero `check-build` `status` downgrades**. Whenever a soft readability alert conflicts with [`principles.md`](principles.md) (`P1`–`P6`), **the principle wins**. Never break a clear derivation, delete necessary notation, or game counts just to clear an advisory clue. Hard gates apply strictly to mathematical/LaTeX entity conservation (`<MATH_k>`/`<REF_k>` including `\extref`, `<CITE_k>`), `hard_passed` / `fidelity_passed`, 100% `ENTAILED` claims, `page_limit_exceeded`, and compile-clean TeX.
 
 ### Layer A — Main + Appendix + SM Notation, Definitions, Acronyms, Jargon & Ergonomics (`scan-paper`)
 
-In Stylus v5.2.0, Layer A scans **Abstract, Main Text, Appendix, AND Supplemental Material (`--sm`)** uniformly (closing the SM/Appendix blind spot) and supports `--profile auto|prl_main|sm_appendix`:
+In Stylus v5.3.0, Layer A scans **Abstract, Main Text, Appendix, AND Supplemental Material (`--sm`)** uniformly (closing the SM/Appendix blind spot), supports `--profile auto|prl_main|sm_appendix` plus configurable symbol decay windows (`--main-decay-words`, `--main-decay-sections`, `--sm-decay-words`), and exports dedicated glossary & reader-path locators (`--no-json` prints compact `[VIS:GLOSSARY]` / `[VIS:READER_PATH]` summaries):
 
 - **`suspect_undefined_symbols`**: symbols used without nearby definition cues, or first introduced inside a parenthetical or figure caption before being defined in the main text.
 - **`once_used_symbols_or_terms` (`ONCE_USED_SYMBOL_OR_TERM`)**: main-prose symbols (e.g., `\rho_*`, `\tilde{\alpha}_R`, `q_T`) and rare coined modifiers (`zero-spread`, `\tau-equivariant`, `*-isomorphism`) appearing **exactly once** in main prose — replace with plain physical wording or move to SM.
@@ -98,7 +98,7 @@ In Stylus v5.2.0, Layer A scans **Abstract, Main Text, Appendix, AND Supplementa
   - `HEAVY_SM_DEPENDENCE`: main text cannot be read self-contained without constantly flipping to the SM.
 - **`core_symbol_audit` (`CORE_SYMBOL_ANCHOR_AUDIT` / `BURIED_CORE_SYMBOL`)**: ranks Top-5 main-text domain symbols (`occurrences_main >= 3`) and checks whether their first prose definition has a high-visibility anchor (display equation within same paragraph/±2 lines, `\emph`/`\textbf`/definition/theorem, or same-section figure PDF/caption featuring the symbol or its Greek Unicode glyph via `expand_symbol_aliases`). Flags `BURIED_CORE_SYMBOL` when unanchored inside a `> 120w` paragraph at word offset `>= 25`.
 - **`cohesion_alerts` (`INTER_PARAGRAPH_COHESION_CHECK`)**: catches (1) `defined_then_dropped` (named/local symbols introduced in a paragraph and absent from the rest of the section & main text), (2) `unintroduced_outlook_detail` (concrete numeric sizes e.g. `20- and 27-qubit` or unexpanded acronyms appearing cold in Discussion/Outlook), and (3) `fragmented_concept` (re-defined across multiple non-adjacent main sections without cross-reference).
-- **`paragraph_load_alerts` (`CONCEPT_DENSITY_ALERT` — Three-Track + Actionable H3 `remediation`)**: scans paragraphs in real document order (updating seen symbols across display equations, without pre-warming Main from Abstract, and resetting word offsets at Main→SM with `>= 1200w` SM decay weighted `0.5×`):
+- **`paragraph_load_alerts` (`CONCEPT_DENSITY_ALERT` — Three-Track + Actionable H3 `remediation`)**: scans paragraphs in real document order (updating seen symbols across display equations, without pre-warming Main from Abstract, and resetting word offsets at Main→SM; Main Text populates `reintroduced_symbols` at `>= main_symbol_decay_words` [default `250`] or `>= main_symbol_decay_sections` [default `2`], while SM triggers at `>= sm_symbol_decay_words` [default `500`], weighted `0.5×`):
   - **Track 1 (`novel_concept_load`)**: `(novel_symbols + 0.5*reintroduced_symbols + new_terms + prose_parens) / 100w` (`> 4.0/100w` & `>= 4` in `prl_main`; `> 6.0/100w` & `>= 5` in `sm_appendix`).
   - **Track 2 (`active_symbol_crowding`)**: simultaneous non-exempt symbols (`novel + reintroduced + reused`): `>= 8` & `> 10.0/100w` (`prl_main`) or `>= 10` & `> 14.0/100w` (`sm_appendix`). On single-paragraph `lint --context` / `mentor_lint_draft`, `paper_context.json` `defined_symbols` feed `prior_symbols` (0 in Track 1, visible in Track 2) while `.asr-rules.yaml` `known_symbols` feed `exempt_symbols`.
   - **Track 3 (`prose_cognitive_load`)**: math-deconfounded pure-English load (`clause_turns + bureaucratic_nominalizations + 1.5 * stack5_unexpanded_content_runs`, exempting routine `where $x$` and sentence-initial `If/When/For $x$,` math definitions); alerts at `>= 7.5/100w` & `>= 4.5` (`prl_main`) or `>= 9.5/100w` & `>= 6.0` (`sm_appendix`).
@@ -108,7 +108,7 @@ In Stylus v5.2.0, Layer A scans **Abstract, Main Text, Appendix, AND Supplementa
 - **Dual-Mode Rules (`--profile auto|prl_main|sm_appendix`, stored in `sm_readability_alerts`)**:
   - `UNSPECIFIC_SM_CITE` (`prl_main`): flags `\cite{SM}` in Main Text without a section/equation/figure locator in `[...]` or within ±60 chars.
   - `SM_PARAGRAPH_WALL` (`sm_appendix`): flags SM/Appendix paragraphs `> 150` prose words.
-  - `SM_SYMBOL_REANCHOR_REMINDER` (`sm_appendix`): reminds to restate the English physical name and definition back-reference when a domain symbol reappears in SM after `>= 1200` words of absence (measured strictly within SM).
+  - `SM_SYMBOL_REANCHOR_REMINDER` (`sm_appendix`): reminds to restate the English physical name and definition back-reference when a domain symbol reappears in SM after `>= {eff_sm_decay}` SM words of absence (default `500`, configurable via `--sm-decay-words` or `.asr-rules.yaml` `symbol_decay.sm_words`).
   - `SM_ORPHAN_SECTION` (`sm_appendix`): checks top-level SM `\section`s for `\label` (on same or next line) and Main-Text references.
 - **`crossref_style_inventory` (`CROSSREF_STYLE_UNIFORMITY`)**: factual counts and `minority_locations` (capped at `30` + `total_minority_locations`) across non-preamble prose outside multi-line display math for:
   - `figure_style`: `Figure` vs `Fig.` split by `sentence_initial` vs `mid_sentence`.
@@ -126,6 +126,32 @@ In Stylus v5.2.0, Layer A scans **Abstract, Main Text, Appendix, AND Supplementa
 - **`PDF_TEXT_VS_CAPTION_SYNC` (`pdf_text_preview`, `pdf_sync_issues`, `figure_abbr_clues`, `visual_review_readiness.pdf_sync_issue_count`)**: uses PyMuPDF to extract embedded `.pdf` figure text and compare against caption + body prose, flagging stale/unsynced figure tokens (`OLD`, `eOLD`), caption `Step N` claims missing in the PDF (`Step 0`), multiple `L=`/`N=` sizes in PDF omitted from caption, visual legend-tax phrases (`ringed bead`, `dashed even-d`, `open symbols`, `hollow`, `solid arcs`, `dashed arcs`), and **`FIGURE_AMBIGUOUS_OR_INFORMAL_ABBR`** (`ambiguous_sm_tag` like `SM S1` risking semimetal reading, `informal_truncation` like `coex.`/`err`/`dash`/`rep.` while exempting standard `approx.`/`eq.`/`fig.`/`ref.`/`sec.`/`vs.`/`etc.`/`e.g.`/`i.e.`/`et al.`, and `embedded_bracket_citation` like `[Author et al.]`).
 - **`figure_forward_spoilers` (`FIGURE_FORWARD_SPOILER`, capped at `40` + `structure_summary["total_figure_forward_spoilers"]`)**: reuses cached PyMuPDF figure text (`pdf_cache`) and compares each main figure's first main-text citation section against (a) `later_figure_mention` (`Fig. M` with `M > N` cited strictly later or uncited) and (b) `forward_symbol` (domain symbol in the figure PDF text whose first main-text definition appears in a strictly later section).
 - Inspect `visual_review_readiness.compiled_pdfs` and `figures[*].image_paths`.
+
+### Layer D (v5.3.0) — Standalone Glossary, Domain-Register & Reader-Path Visibility Locators
+
+All 7 top-level fields on `PaperScanReport` below are strictly **Visibility Lens Only** (factual inventories, counts, and `file:line` excerpts—zero soft verdicts or blockers):
+
+1. **`terminology_inventory`** *(cap `80`; exact pre-cap count in `structure_summary["total_terminology_inventory"]`)*: scans 6 regions (`abstract`, `main`, `caption`, `figure_pdf`, `appendix`, `supplement`) for explicitly introduced terms (`\emph{...}`, `` ``...'' ``, `called/termed/referred to as/known as/denoted as/named ...`) and recurring multi-word physics noun phrases (`>= 2` occurrences).
+   - Item schema: `{"term", "normalized", "kind" ("explicit_emph"|"explicit_quote"|"explicit_def"|"recurring_phrase"), "total_count", "region_counts": {"abstract", "main", "caption", "figure_pdf", "appendix", "supplement"}, "first_location", "locations" (<=6), "paired_symbols" (<=6)}`.
+2. **`symbol_role_variants`** *(cap `40`; `structure_summary["total_symbol_role_variants"]`)*: bidirectional symbol ↔ English noun-phrase detector catching both **`synonym_drift_on_symbol`** (one math symbol paired with `>= 2` overlapping English names, e.g., `$\Delta$` as `"spectral gap"` vs `"excitation gap"`, Issue `#3`) and **`dual_object_candidate`** (one symbol paired with `>= 2` distinct roles across regions, e.g., `$N$` as `"number of sites"` vs `"number of particles"`, Issue `#6`; `"mixed"` if `>= 3` span both).
+   - Item schema: `{"symbol", "variant_count", "clue_kind", "variants": [{"term", "count", "regions", "locations" (<=4)}], "detail"}`.
+3. **`terminology_duplicate_clues`** *(cap `40`; `structure_summary["total_terminology_duplicate_clues"]`)*: clusters near-duplicate terms across the 6 regions by `orthographic_variant` (`unit cell` vs `unit-cell`), `shared_head_overlap` (`effective coupling` vs `renormalized coupling`), or `region_split_synonym` (`main` vs `caption`/`figure_pdf`/`supplement`).
+   - Item schema: `{"cluster_kind", "terms", "head_noun", "region_summary", "locations" (<=6), "detail"}`.
+4. **`non_standard_glossary`** *(cap `60`; `structure_summary["total_non_standard_glossary"]`)*: standalone inventory of paper-specific / coined / non-standard terms (outside `STANDARD_PHYSICS_PHRASES`, `STANDARD_HYPHEN_TERMS`, `.asr-rules.yaml` `allowed_compounds` / `allowed_jargon`, and canonical entries in `canonical_glossary`) for pre-lock screening (Issue `#4`).
+   - Item schema: `{"term", "normalized", "kind" ("explicit_emph"|"explicit_quote"|"explicit_def"|"coined_compound"|"recurring_phrase"), "count", "regions", "first_definition", "paired_symbol", "has_domain_clue", "domain_tier" (null|"cs_engineering_import"|"context_sensitive_cs_adjacent")}`.
+5. **`non_physics_domain_clues`** *(cap `40`; `structure_summary["total_non_physics_domain_clues"]`, `structure_summary["non_physics_domain_counts"]`)*: two-tier CS/software/ML domain-register check on glossary/object names, strictly respecting `.asr-rules.yaml` `allowed_jargon` & `allowed_compounds`:
+   - `cs_engineering_import`: software/systems/ML stems rarely idiomatic as physical object names (`wrapper`, `payload`, `schema`, `checksum`, `token`, `flag`, `dispatcher`, `router`, `cache`, `scaffold`, `blueprint`, `surrogate`, `classifier`, `latent`, `embedding`, `overhead`, `bottleneck`, `footprint`, `benchmark`, `pipeline`, `harness`, `runbook`, `guardrail`, `telemetry`, `workflow`, `ground-truth`, `end-to-end`, `ablation`, `ledger`, `certif*`, `sanity-check`, `feature vector`, `metadata`, `parser`, `serializer`, `handler`, `adapter`).
+   - `context_sensitive_cs_adjacent`: subfield-valid terms (`register`, `decoder`, `encoder`, `oracle`, `kernel`, `protocol`) surfaced strictly as review clues for Brain verification.
+   - Item schema: `{"term", "matched_stem", "tier", "count", "regions", "first_location", "locations" (<=6), "paired_symbol", "detail"}`.
+6. **`skim_view`** *(`rule_id: "SKIM_VIEW"`, cap `120` entries + `total_entries` + `truncated`; `structure_summary["total_skim_view_entries"]`)*: first sentence (`<= 260` chars) of every `main` paragraph plus all figure captions in document order (`kind`: `"paragraph_lead"` | `"figure_caption"`, `section`, `location`, `first_sentence`). Read end-to-end to verify the macro story holds without flipping inside paragraphs.
+7. **`reader_path_clues`** *(`rule_id: "READER_PATH_CLUES"`, `counts` mirrored in `structure_summary["reader_path_counts"]`)*:
+   - `decay_config`: `{"main_decay_words": int (default 250), "main_decay_sections": int (default 2), "sm_decay_words": int (default 500)}`.
+   - `main_symbol_decay_clues` *(cap `40`)*: Main-Text symbol re-appearances after `gap_words >= main_decay_words` or `gap_sections >= main_decay_sections` without a nearby back-reference or definition cue (without pre-warming from Abstract; refreshes on display math).
+   - `symbol_heavy_stretches` *(cap `30`)*: `>= 2` consecutive high-math-density `main` paragraphs (`>= 4` active symbols or `>= 5` math spans/display eq) lacking both a figure reference and a plain-language physical-argument cue.
+   - `tone_and_question_clues` *(cap `40`)*: direct questions (`?` outside URLs/TeX commands) in disallowed regions per `.asr-rules.yaml` `tone_rules` (default: allowed in `abstract` & `intro`, flagged in `body`, `caption`, `appendix`/`supplement` if disallowed).
+   - `narrative_and_lexical_clues` *(cap `60`)*: factual locators for `flat_pivot` (`"To answer this question, we show/prove/demonstrate..."`), `dangling_this` (sentence-initial bare `"This <finite verb>..."`), `vague_abstract_noun` (undefined bare `structure`, `pattern`, `architecture`, exempting standard physical collocations such as `band structure`, `crystal structure`, `lattice structure`, `electronic structure`, `fine structure`, `hyperfine structure`, `multiplet structure`, `causal structure`, `interference pattern`, `diffraction pattern`), `physics_overloaded_verb` (`propagate*` outside explicit dynamics/propagator/wave/light-cone/excitation-spread context, plus `set aside`), and `bare_overloaded_qualifier` (bare `symmetric` when `>= 2` distinct symmetry types coexist).
+   - `subscript_proliferation_clues` *(cap `40`)*: base symbols accumulating `>= 4` distinct non-trivial subscripts (excluding routine loop/site indices `i, j, k, l, m, n, 0, 1, 2`).
+   - `main_theorem_arrival`: `{"location", "section", "words_before_first_theorem", "estimated_page", "early_concrete_example_before_theorem", "first_example_location", "detail"}`.
 
 ### Visual & Typesetting Legibility Checklist (`render-pages`, Layer V1 + Layer V2)
 
@@ -145,8 +171,8 @@ MCP: render_pdf_for_visual_review(pdf_path, out_dir, pages=None, dpi=150, max_pa
   1. `VISUAL_HIERARCHY`: top-3 core concepts/mechanisms/quantities occupy primary visual boxes/panels (not footnotes or small arrow tags).
   2. `SELF_EVIDENCE_AND_LEGEND_TAX`: schematics are self-evident without decoding an auxiliary key; captions/prose avoid legend-decoding jargon (`ringed bead`, `dashed arcs`).
   3. `MINIMAL_DATA_FOCUS`: numeric plots do not crowd primary curves with flat near-zero baselines or redundant scatter better stated in 1 sentence.
-  4. `CROSS_PANEL_ENCODING_CONSISTENCY`: open/filled markers and dashed/solid styles maintain identical semantics across all subpanels.
-  5. `FLOWCHART_GRAMMAR_AND_CLUTTER`: decision nodes use standard diamond shapes rather than plain rectangles or heavy double black borders, and figure panels avoid clutter such as embedded author-year citations or `SM Sx` tags.
+  4. `CROSS_PANEL_ENCODING_CONSISTENCY`: open/filled markers, dashed/solid styles, and consistent row-order and semantic color-encoding rules maintain identical semantics across all subpanels and schematic/flowchart branches.
+  5. `FLOWCHART_GRAMMAR_AND_CLUTTER`: decision nodes use standard diamond shapes rather than plain rectangles or heavy double black borders, all diagram branches achieve 100% theorem-label coverage (no branch silently omitting its theorem reference), and figure panels avoid clutter such as embedded author-year citations or `SM Sx` tags.
   6. `SLOT_VALUE_AND_INLINE_FIT`: two-column figure slots depict core mechanisms or primary data rather than formula-level table/ladder repetition, and compact examples fit unnumbered single-column inline diagrams.
   7. `AXIS_AND_CALLOUT_ALIGNMENT`: top phase-bar x-axes align pixel-for-pixel with the main panel, single-point callouts anchor to true plotted coordinates, and floating scatter banners are properly calibrated.
   8. `FIRST_PAGE_ANCHOR_CHECK`: check whether a key definition or overview inline figure slipped off page 1 onto page 2 by a few lines.
@@ -161,9 +187,9 @@ Run **BEFORE** extracting any Skeleton IR or locking a paragraph into Phase 2 ze
 2. **(b) Mathematical Object Precision, `ANALOGY_OBJECT_CHECK`, `SCOPE_MISREADING_STRESS_TEST`, `THEOREM_SELF_CONTAINMENT` & `MOTIVATION_BRIDGE_AND_RECIPE`:**
    - Never conflate a single-quasiparticle variational excitation upper bound `$E_{\mathrm{QP}}(0)$` with the exact bulk/spectral gap, a degenerate multiplet with isolated minima, or an obstruction/no-go theorem (`forbids`) with an existence guarantee.
    - **`ANALOGY_OBJECT_CHECK`**: for any prose bridge (`correspond to`, `analogous to`, `for instance`, `the three ... are the ...`), verify LHS and RHS are genuinely the same mathematical object (never equate distinct objects by a count coincidence).
-   - **`SCOPE_MISREADING_STRESS_TEST`**: on `setup` / `result` / `theorem` / `definition` paragraphs (surfaced in `check_skeleton_drift.phase15_flags` and `mentor_lint --role setup|result|theorem`), confirm abstract symmetry/duality/theorem claims state full model-class scope and include at least one concrete or counter-stereotype example (`e.g.`, `for instance`, concrete `$H$`).
+   - **`SCOPE_MISREADING_STRESS_TEST`**: on `setup` / `result` / `theorem` / `definition` paragraphs (surfaced in `check_skeleton_drift.phase15_flags` and `mentor_lint --role setup|result|theorem`), clarify model-class or symmetry scope **only where a skimming reader could misread the scope** (never clutter already-unambiguous prose with premature qualifiers), pairing abstract claims with a concrete or counter-stereotype example (`e.g.`, `for instance`, concrete `$H$`) when helpful.
    - **`THEOREM_SELF_CONTAINMENT`**: verify key physical qualifiers (`local`, primitive unit cell vs supercell scope), back-references to defining equations/overview figures, and trim redundant modifiers inside theorem/result statements.
-   - **`MOTIVATION_BRIDGE_AND_RECIPE`**: open technical derivations with a 1-sentence physical question, give numbered steps for existence constructions, and map `Example 1..k` 1-to-1 onto theorem clauses.
+   - **`MOTIVATION_BRIDGE_AND_RECIPE`**: open technical derivations with a concise **statement of purpose in body prose** (not a blunt question; prefer a two-beat method-then-result pivot when bridging from setup to results), give numbered steps for existence constructions, and map `Example 1..k` 1-to-1 onto theorem clauses.
 3. **(c) `NOTATION_ERGONOMICS_CHECK`, `PROGRESSIVE_DISCLOSURE_AUDIT`, R12/R13 & `COINED_PHYSICS_TERM` Cleanup:**
    - **`PROGRESSIVE_DISCLOSURE_AUDIT`**: inspect `progressive_disclosure_clues` (*result → roadmap → explicit mechanism* gradient) and hoist/defer Abstract proof-machinery details when they obscure the main physics claim.
    - **`NOTATION_ERGONOMICS_CHECK`**: inspect the Top-5 core symbols for abstract single-letter symbols masking named transforms, plus review `notation_ergonomics_clues` (`TAUTOLOGICAL_ACRONYM_SYMBOL`, `ADJACENT_UPRIGHT_OPERATORS`, `AMBIGUOUS_SUBSCRIPT_HINT`) and `figure_abbr_clues`.
@@ -195,10 +221,25 @@ Exported by `stylus scan-paper main.tex [--sm supplement.tex] --export-context p
   },
   "banned_phrases": ["new mechanism", "for the first time"],
   "allowed_jargon": ["protocol"],
+  "tone_rules": {
+    "allow_questions_in_abstract": true,
+    "allow_questions_in_intro": true,
+    "allow_questions_in_body": false,
+    "allow_questions_in_captions": false
+  },
+  "symbol_decay": {
+    "main_words": 250,
+    "main_sections": 2,
+    "sm_words": 500
+  },
+  "canonical_glossary": {
+    "excitation gap": { "symbol": "\\Delta", "aliases": ["spectral gap", "energy gap"] }
+  },
   "sm_divergent_symbols": ["B_m"],
   "detected_non_academic_terms": ["benchmark", "pipeline"]
 }
 ```
+*(In `paper_context.json`, `canonical_glossary` aliases automatically merge into `preferred_terms` and `approved_rephrases`, enforcing retired aliases during Phase 2 `draft`/`redraft`/`audit`.)*
 
 ---
 
@@ -242,7 +283,7 @@ Before sending a skeleton to Comet 4.0, `check_skeleton_drift(..., profile="prl_
 
 ### Fidelity-Tiered Style-First Ranking & Native `### PREV_END` Continuity (`stylus draft`)
 
-Under Stylus v5.2.0, candidates are sorted by **`(fidelity_tier, style_penalty, adjacent_4gram_repeats, len(warnings), not is_clean, candidate_index)`**:
+Under Stylus v5.3.0, candidates are sorted by **`(fidelity_tier, style_penalty, adjacent_4gram_repeats, len(warnings), not is_clean, candidate_index)`** (within **Tier 0**, apply [`fluency_constitution.md`](fluency_constitution.md) and `configs/advisor_fluency_constitution.md` to pick the single clearest, most natural, non-flat physics voice):
 - **Tier 0 (`fidelity_tier == 0`)**: zero missing/extra placeholders, zero missing locked terms, `high_drift_count == 0`, zero forbidden term hits, zero `prev_bleed_overlap` / `inert_prev_token_leak`, zero syntax repairs needed. Within Tier 0, pure PRL/PRB voice (`style_penalty`, which penalizes long parentheticals at `1.50×`, stacked short prose parentheticals `max_sentence_parens >= 2` / `prose_paren_count >= 3`, `>40w` compound sentences, semicolon/paired em-dash cramming, and `+0.35×` per cross-paragraph boundary collision) ALWAYS wins.
 - **Tier 1 (`fidelity_tier == 1`)**: syntax-only repair (`dmath_as_ref`, `bare_ref_parens`) with `high_drift_count == 0` and zero dropped placeholders/locked terms/forbidden hits/prev bleed.
 - **Tier 2 (`fidelity_tier == 2`, `needs_redraft: true`)**: any missing placeholder, missing locked term, high-severity drift alert (`drift:<code>`), forbidden term hit (`forbidden_term:<term>`), verbatim preceding-paragraph bleed (`prev_bleed_overlap:<N>` for ≥4 overlapping non-skeleton 5-grams), or leaked inert continuity tag (`inert_prev_token_leak:<TOK>`). A smoother Tier-2 candidate NEVER outranks a Tier-0 candidate.
@@ -358,7 +399,8 @@ stylus serve-cmd [--preset default|12gb|8gb|apple-16gb|cpu] [--device Vulkan0] [
 stylus colab-serve start|tunnel|status|cmd|stop [--gpu T4|L4] [--transport auto|ssh|exec_bridge] [--no-json]
 
 # Phase 1 — Whole-Manuscript Review (Zero GPU, Main + Appendix + SM)
-stylus scan-paper main.tex [--sm supplement.tex] [--rules .asr-rules.yaml] [--profile auto|prl_main|sm_appendix] [--export-context paper_context.json] [--json | --no-json]
+stylus scan-paper main.tex [--sm supplement.tex] [--rules .asr-rules.yaml] [--profile auto|prl_main|sm_appendix] \
+  [--main-decay-words 250] [--main-decay-sections 2] [--sm-decay-words 500] [--export-context paper_context.json] [--json | --no-json]
 stylus render-pages main.pdf --out ./_asr_pages [--pages 1-8] [--dpi 150] [--max-pages 20] [--extract-text | --no-extract-text] [--json | --no-json]
 
 # Phase 2 — Masking, PhysAnchor, Skeleton Gate, Drafting, Guided Redraft, Batch SM, Audit, Lint & Build Gate
@@ -401,7 +443,7 @@ stylus lint [FILE] [--masked] [--context paper_context.json] [--rules .asr-rules
 
 1. `detect_environment(workspace_dir=".", check_server=True)`
 2. `list_styles()`
-3. `scan_latex_paper(main_tex, sm_tex=None, rules_path=None, export_context=None, profile="auto")`
+3. `scan_latex_paper(main_tex, sm_tex=None, rules_path=None, export_context=None, profile="auto", main_symbol_decay_words=None, main_symbol_decay_sections=None, sm_symbol_decay_words=None)`
 4. `render_pdf_for_visual_review(pdf_path, out_dir, pages=None, dpi=150, max_pages=20, extract_text=True)`
 5. `check_latex_build(tex_path, run_build=False, engine="auto", overfull_threshold_pt=5.0, page_limit=None, timeout_seconds=120, combined_pdf=None)`
 6. `physanchor_to_skeleton(toml_path, node_ids=None, role="derivation", transition="", include_closure=True, eval_json=None, allow_refuted=False)`
@@ -432,7 +474,20 @@ notation_rules:
 known_acronyms: ["HOCA", "SymTFT"]
 known_symbols: ["\\mathbb{Z}_2", "\\mathbb{F}_2"]
 allowed_compounds: ["site-centered", "bond-centered", "unit-cell"]
-allowed_jargon: ["protocol"]       # Optional whitelist exempting legitimate domain terms from R12/R13
+allowed_jargon: ["protocol"]       # Optional whitelist exempting legitimate domain terms from R12/R13 & non_physics_domain_clues
+tone_rules:                        # Optional overrides for direct questions (`?`) per region
+  allow_questions_in_abstract: true
+  allow_questions_in_intro: true
+  allow_questions_in_body: false
+  allow_questions_in_captions: false
+symbol_decay:                      # Optional working-memory decay windows (also accepts `reader_rules:` or top-level keys)
+  main_words: 250
+  main_sections: 2
+  sm_words: 500
+canonical_glossary:                # Optional canonical terms + retired aliases (auto-merged into `preferred_terms` & `approved_rephrases`)
+  "excitation gap":
+    symbol: "\\Delta"
+    aliases: ["spectral gap", "energy gap"]
 ```
 
 ### Optional `PhysAnchor` Workflow (`physanchor_static` / `physanchor_full`)

@@ -240,12 +240,23 @@ def build_mcp_server(config_path: Path | None = None):
         rules_path: str | None = None,
         export_context: str | None = None,
         profile: str = "auto",
+        main_symbol_decay_words: int | None = None,
+        main_symbol_decay_sections: int | None = None,
+        sm_symbol_decay_words: int | None = None,
     ) -> str:
         """Deterministically scan a multi-file LaTeX manuscript across Layers A (symbols/acronyms/jargon), B (narrative structure & SM), and C (figure captions & visual review readiness)."""
         if (profile or "").strip().lower() not in VALID_LINT_PROFILES:
             _fail(
                 f"Invalid profile '{profile}'. Expected one of: auto, prl_main, sm_appendix."
             )
+        for param_name, param_val in (
+            ("main_symbol_decay_words", main_symbol_decay_words),
+            ("main_symbol_decay_sections", main_symbol_decay_sections),
+            ("sm_symbol_decay_words", sm_symbol_decay_words),
+        ):
+            if param_val is not None:
+                if isinstance(param_val, bool) or not isinstance(param_val, int) or param_val < 1:
+                    _fail(f"{param_name} must be an integer >= 1, got {param_val!r}.")
         p_main = Path(main_tex)
         if not p_main.is_file():
             _fail(f"Main LaTeX file not found: {main_tex}")
@@ -260,6 +271,9 @@ def build_mcp_server(config_path: Path | None = None):
                 sm_tex=sm_tex,
                 rules_path=rules_path,
                 profile=profile,
+                main_symbol_decay_words=main_symbol_decay_words,
+                main_symbol_decay_sections=main_symbol_decay_sections,
+                sm_symbol_decay_words=sm_symbol_decay_words,
             )
             payload = report.to_dict()
             if export_context:

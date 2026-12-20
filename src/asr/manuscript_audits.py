@@ -71,6 +71,25 @@ class _LocalSourceLine:
         self.paragraph_id = paragraph_id
 
 
+class _LocalSectionNode:
+    __slots__ = ("level", "title", "file", "line_no", "region")
+
+    def __init__(
+        self,
+        *,
+        level: int,
+        title: str,
+        file: str,
+        line_no: int,
+        region: str,
+    ) -> None:
+        self.level = level
+        self.title = title
+        self.file = file
+        self.line_no = line_no
+        self.region = region
+
+
 # ---------------------------------------------------------------------------
 # Shared lightweight TeX / Cache helpers (self-contained to avoid scanner import)
 # ---------------------------------------------------------------------------
@@ -78,6 +97,7 @@ class _LocalSourceLine:
 _COMMENT_STRIP_RE = re.compile(r"(?<!\\)%.*$")
 _INPUT_RE = re.compile(r"\\(?:input|include)\s*\{([^}]+)\}")
 _SECTION_HEAD_RE = re.compile(r"\\(section|subsection|subsubsection|paragraph|letterhead)\*?\s*\{")
+_RUNIN_EMPH_HEAD_RE = re.compile(r"^\s*\\(?:emph|textit)\{([^{}]{2,80}?)\}[.:]?\s*(?:---|--|—)")
 _DISPLAY_MATH_BEGIN_RE = re.compile(
     r"\\begin\{(?:equation|align|alignat|gather|multline|flalign|eqnarray|displaymath)\*?\}"
 )
@@ -224,6 +244,8 @@ def _iter_main_paragraph_blocks(
     lines: list[SourceLineLike],
     caption_line_keys: set[tuple[str, int]],
     annotated: list[tuple[SourceLineLike, bool]],
+    *,
+    detected_sections_out: list[_LocalSectionNode] | None = None,
 ) -> list[dict[str, Any]]:
     """Group non-math, non-float `main` lines into paragraph blocks annotated with section index/title."""
     blocks: list[dict[str, Any]] = []
@@ -248,6 +270,16 @@ def _iter_main_paragraph_blocks(
             cur_sec_title = extracted[0].strip() if extracted else cur_sec_title
             cur_sec_idx += 1
             cur_sec_level = {"section": 1, "letterhead": 1, "subsection": 2, "subsubsection": 3, "paragraph": 4}[cmd]
+            if detected_sections_out is not None:
+                detected_sections_out.append(
+                    _LocalSectionNode(
+                        level=cur_sec_level,
+                        title=cur_sec_title,
+                        file=ln.file,
+                        line_no=ln.line_no,
+                        region="main",
+                    )
+                )
 
         if re.search(r"\\begin\{(?:figure|table)\*?\}", ln.text):
             in_float = True
@@ -285,6 +317,36 @@ def _iter_main_paragraph_blocks(
             continue
 
         key = (ln.file, ln.paragraph_id)
+        line_to_store: SourceLineLike = ln
+        if not hm and key not in grouped:
+            rm = _RUNIN_EMPH_HEAD_RE.match(cleaned)
+            if rm:
+                runin_title = rm.group(1).strip().rstrip(".: ")
+                if runin_title:
+                    cur_sec_title = runin_title
+                cur_sec_idx += 1
+                cur_sec_level = 4
+                if detected_sections_out is not None:
+                    detected_sections_out.append(
+                        _LocalSectionNode(
+                            level=cur_sec_level,
+                            title=cur_sec_title,
+                            file=ln.file,
+                            line_no=ln.line_no,
+                            region="main",
+                        )
+                    )
+                post_prose = cleaned[rm.end() :].lstrip()
+                if not post_prose:
+                    continue
+                line_to_store = _LocalSourceLine(
+                    file=ln.file,
+                    line_no=ln.line_no,
+                    text=post_prose,
+                    region=ln.region,
+                    paragraph_id=ln.paragraph_id,
+                )
+
         if key not in grouped:
             grouped[key] = {
                 "file": ln.file,
@@ -297,7 +359,7 @@ def _iter_main_paragraph_blocks(
                 "lines": [],
             }
             order.append(key)
-        grouped[key]["lines"].append(ln)
+        grouped[key]["lines"].append(line_to_store)
 
     for key in order:
         blk = grouped[key]
@@ -471,10 +533,14 @@ def audit_progressive_disclosure(
                 )
 
     # 2. Locate Intro closing & Method sections
-    main_blocks = _iter_main_paragraph_blocks(lines, eff_cap_keys, annotated)
-    main_secs = [s for s in sections if s.region == "main"]
+    detected_main_secs: list[_LocalSectionNode] = []
+    main_blocks = _iter_main_paragraph_blocks(
+        lines, eff_cap_keys, annotated, detected_sections_out=detected_main_secs
+    )
+    ext_main_secs = [s for s in sections if s.region == "main"]
+    main_secs: list[Any] = detected_main_secs if detected_main_secs else ext_main_secs
 
-    # Map section_idx (1-based order of _SECTION_HEAD_RE in main) -> blocks
+    # Map section_idx (1-based order of _SECTION_HEAD_RE / run-in headings in main) -> blocks
     blocks_by_sec_idx: dict[int, list[dict[str, Any]]] = defaultdict(list)
     for blk in main_blocks:
         blocks_by_sec_idx[int(blk["section_idx"])].append(blk)
@@ -487,6 +553,7 @@ def audit_progressive_disclosure(
             break
 
     intro_closing_blocks: list[dict[str, Any]] = []
+    used_sec1_as_intro = False
     if intro_sec_idx is not None:
         # Include blocks in intro_sec_idx (and any child subsections before next level-1 heading)
         intro_lvl = main_secs[intro_sec_idx - 1].level
@@ -496,11 +563,12 @@ def audit_progressive_disclosure(
                 break
             collected.extend(blocks_by_sec_idx.get(idx_k, []))
         intro_closing_blocks = collected[-2:]
-    elif len(main_secs) >= 2:
-        # Fallback: paragraphs immediately preceding the second section heading
-        intro_closing_blocks = blocks_by_sec_idx.get(1, [])[-2:]
-        if not intro_closing_blocks:
-            intro_closing_blocks = blocks_by_sec_idx.get(0, [])[-2:]
+    elif len(main_secs) >= 2 or (len(main_secs) == 1 and blocks_by_sec_idx.get(0)):
+        # Untitled opening introduction (section_idx 0) first; only fall back to section 1 if index 0 is empty
+        intro_closing_blocks = blocks_by_sec_idx.get(0, [])[-2:]
+        if not intro_closing_blocks and len(main_secs) >= 2:
+            intro_closing_blocks = blocks_by_sec_idx.get(1, [])[-2:]
+            used_sec1_as_intro = bool(intro_closing_blocks)
     else:
         # Sectionless PRL letter: blocks before first theorem environment (or opening blocks)
         first_thm_ann_idx: int | None = None
@@ -531,7 +599,7 @@ def audit_progressive_disclosure(
             break
     if method_sec_idx is None:
         for idx_1, sec in enumerate(main_secs, start=1):
-            if idx_1 == intro_sec_idx or idx_1 == 1 and intro_sec_idx is None and len(main_secs) >= 2:
+            if idx_1 == intro_sec_idx or (used_sec1_as_intro and idx_1 == 1):
                 continue
             if _OUTLOOK_IGNORE_RE.search(sec.title):
                 continue

@@ -37,12 +37,266 @@ JARGON_CATEGORIES: tuple[str, ...] = (
 )
 
 
+DEFAULT_MAIN_SYMBOL_DECAY_WORDS = 250
+DEFAULT_MAIN_SYMBOL_DECAY_SECTIONS = 2
+DEFAULT_SM_SYMBOL_DECAY_WORDS = 500
+
+
 @dataclass
 class NotationRules:
     """Optional group/project notation toggles (all OFF by default for universal compatibility)."""
 
     uppercase_dimension_d: bool = False  # Flag lowercase `2d`, `$n+1$d` -> `2D`, `$n+1$D`
     max_chained_equalities: int | None = None  # e.g. 3 -> flag math blocks with >= 4 '=' signs
+
+
+@dataclass
+class ToneRules:
+    """Optional reader-tone toggles (defaults allow direct questions in Abstract/Intro only)."""
+
+    allow_questions_in_abstract: bool = True
+    allow_questions_in_intro: bool = True
+    allow_questions_in_body: bool = False
+    allow_questions_in_captions: bool = False
+
+
+def _parse_positive_int(val: Any, field_name: str) -> int:
+    if isinstance(val, (bool, float)):
+        raise ValueError(f"`{field_name}` must be an integer >= 1 (got {val!r}).")
+    try:
+        iv = int(val)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"`{field_name}` must be an integer >= 1 (got {val!r}).") from exc
+    if iv < 1:
+        raise ValueError(f"`{field_name}` must be >= 1 (got {iv}).")
+    return iv
+
+
+@dataclass
+class SymbolDecayRules:
+    """Working-memory symbol decay thresholds for Main Text and SM/Appendix."""
+
+    main_words: int = DEFAULT_MAIN_SYMBOL_DECAY_WORDS
+    main_sections: int = DEFAULT_MAIN_SYMBOL_DECAY_SECTIONS
+    sm_words: int = DEFAULT_SM_SYMBOL_DECAY_WORDS
+
+    def __post_init__(self) -> None:
+        self.main_words = _parse_positive_int(self.main_words, "symbol_decay.main_words")
+        self.main_sections = _parse_positive_int(self.main_sections, "symbol_decay.main_sections")
+        self.sm_words = _parse_positive_int(self.sm_words, "symbol_decay.sm_words")
+
+
+def _parse_tone_rules(raw: dict[str, Any]) -> ToneRules:
+    rr_raw = raw.get("reader_rules")
+    if rr_raw is not None and not isinstance(rr_raw, dict):
+        raise ValueError("`reader_rules` must be a mapping.")
+    rr_dict = rr_raw if isinstance(rr_raw, dict) else {}
+
+    tr_nested = rr_dict.get("tone_rules")
+    if tr_nested is not None and not isinstance(tr_nested, dict):
+        raise ValueError("`reader_rules.tone_rules` must be a mapping.")
+
+    tr_top = raw.get("tone_rules")
+    if tr_top is not None and not isinstance(tr_top, dict):
+        raise ValueError("`tone_rules` must be a mapping.")
+
+    merged_tr: dict[str, Any] = {}
+    if isinstance(tr_nested, dict):
+        merged_tr.update(tr_nested)
+    if isinstance(tr_top, dict):
+        merged_tr.update(tr_top)
+
+    defaults = ToneRules()
+    return ToneRules(
+        allow_questions_in_abstract=bool(
+            merged_tr.get("allow_questions_in_abstract", defaults.allow_questions_in_abstract)
+        ),
+        allow_questions_in_intro=bool(
+            merged_tr.get("allow_questions_in_intro", defaults.allow_questions_in_intro)
+        ),
+        allow_questions_in_body=bool(
+            merged_tr.get("allow_questions_in_body", defaults.allow_questions_in_body)
+        ),
+        allow_questions_in_captions=bool(
+            merged_tr.get("allow_questions_in_captions", defaults.allow_questions_in_captions)
+        ),
+    )
+
+
+def _parse_symbol_decay(raw: dict[str, Any]) -> SymbolDecayRules:
+    rr_raw = raw.get("reader_rules")
+    if rr_raw is not None and not isinstance(rr_raw, dict):
+        raise ValueError("`reader_rules` must be a mapping.")
+    rr_dict = rr_raw if isinstance(rr_raw, dict) else {}
+
+    main_words = DEFAULT_MAIN_SYMBOL_DECAY_WORDS
+    main_sections = DEFAULT_MAIN_SYMBOL_DECAY_SECTIONS
+    sm_words = DEFAULT_SM_SYMBOL_DECAY_WORDS
+
+    def _apply_decay_mapping(mapping: Any, *, prefix: str) -> None:
+        nonlocal main_words, main_sections, sm_words
+        if mapping is None:
+            return
+        if not isinstance(mapping, dict):
+            raise ValueError(f"`{prefix}` must be a mapping.")
+        if mapping.get("main_words") is not None:
+            main_words = _parse_positive_int(mapping["main_words"], f"{prefix}.main_words")
+        elif mapping.get("main_symbol_decay_words") is not None:
+            main_words = _parse_positive_int(
+                mapping["main_symbol_decay_words"], f"{prefix}.main_symbol_decay_words"
+            )
+        if mapping.get("main_sections") is not None:
+            main_sections = _parse_positive_int(mapping["main_sections"], f"{prefix}.main_sections")
+        elif mapping.get("main_symbol_decay_sections") is not None:
+            main_sections = _parse_positive_int(
+                mapping["main_symbol_decay_sections"], f"{prefix}.main_symbol_decay_sections"
+            )
+        if mapping.get("sm_words") is not None:
+            sm_words = _parse_positive_int(mapping["sm_words"], f"{prefix}.sm_words")
+        elif mapping.get("sm_symbol_decay_words") is not None:
+            sm_words = _parse_positive_int(
+                mapping["sm_symbol_decay_words"], f"{prefix}.sm_symbol_decay_words"
+            )
+
+    _apply_decay_mapping(rr_dict.get("symbol_decay"), prefix="reader_rules.symbol_decay")
+    if rr_dict.get("main_symbol_decay_words") is not None:
+        main_words = _parse_positive_int(
+            rr_dict["main_symbol_decay_words"], "reader_rules.main_symbol_decay_words"
+        )
+    if rr_dict.get("main_symbol_decay_sections") is not None:
+        main_sections = _parse_positive_int(
+            rr_dict["main_symbol_decay_sections"], "reader_rules.main_symbol_decay_sections"
+        )
+    if rr_dict.get("sm_symbol_decay_words") is not None:
+        sm_words = _parse_positive_int(
+            rr_dict["sm_symbol_decay_words"], "reader_rules.sm_symbol_decay_words"
+        )
+
+    _apply_decay_mapping(raw.get("symbol_decay"), prefix="symbol_decay")
+    if raw.get("main_symbol_decay_words") is not None:
+        main_words = _parse_positive_int(
+            raw["main_symbol_decay_words"], "main_symbol_decay_words"
+        )
+    if raw.get("main_symbol_decay_sections") is not None:
+        main_sections = _parse_positive_int(
+            raw["main_symbol_decay_sections"], "main_symbol_decay_sections"
+        )
+    if raw.get("sm_symbol_decay_words") is not None:
+        sm_words = _parse_positive_int(
+            raw["sm_symbol_decay_words"], "sm_symbol_decay_words"
+        )
+
+    return SymbolDecayRules(
+        main_words=main_words,
+        main_sections=main_sections,
+        sm_words=sm_words,
+    )
+
+
+def _parse_canonical_glossary(raw_cg: Any) -> dict[str, dict[str, Any]]:
+    if raw_cg is None:
+        return {}
+    if not isinstance(raw_cg, dict):
+        raise ValueError("`canonical_glossary` must be a mapping (canonical_term: {symbol, aliases}).")
+
+    glossary: dict[str, dict[str, Any]] = {}
+    for raw_canon, raw_spec in raw_cg.items():
+        canon = str(raw_canon).strip()
+        if not canon:
+            continue
+        symbol: str | None = None
+        raw_aliases: list[Any] = []
+        if isinstance(raw_spec, dict):
+            sym_val = raw_spec.get("symbol")
+            if sym_val is not None and str(sym_val).strip():
+                symbol = str(sym_val).strip()
+            al_val = raw_spec.get("aliases")
+            if al_val is None:
+                raw_aliases = []
+            elif isinstance(al_val, str):
+                raw_aliases = [al_val]
+            elif isinstance(al_val, list):
+                raw_aliases = al_val
+            else:
+                raise ValueError(
+                    f"`canonical_glossary[{canon!r}].aliases` must be a list of strings or a string."
+                )
+        elif isinstance(raw_spec, list):
+            raw_aliases = raw_spec
+        elif isinstance(raw_spec, str):
+            raw_aliases = [raw_spec]
+        elif raw_spec is None:
+            raw_aliases = []
+        else:
+            raise ValueError(
+                f"`canonical_glossary[{canon!r}]` must be a mapping, list of aliases, or string."
+            )
+
+        aliases: list[str] = []
+        seen_aliases: set[str] = set()
+        for item in raw_aliases:
+            al = str(item).strip()
+            if al and al != canon and al not in seen_aliases:
+                seen_aliases.add(al)
+                aliases.append(al)
+
+        glossary[canon] = {
+            "symbol": symbol,
+            "aliases": aliases,
+        }
+    return glossary
+
+
+def _merge_canonical_glossaries(
+    *glossaries: dict[str, dict[str, Any]] | None,
+) -> dict[str, dict[str, Any]]:
+    merged: dict[str, dict[str, Any]] = {}
+    for cg in glossaries:
+        if not cg:
+            continue
+        for raw_canon, raw_entry in cg.items():
+            canon = str(raw_canon).strip()
+            if not canon or not isinstance(raw_entry, dict):
+                continue
+            sym_raw = raw_entry.get("symbol")
+            sym = str(sym_raw).strip() if sym_raw is not None and str(sym_raw).strip() else None
+            raw_aliases = raw_entry.get("aliases") or []
+            if isinstance(raw_aliases, str):
+                raw_aliases = [raw_aliases]
+
+            existing = merged.get(canon)
+            if existing is None:
+                aliases: list[str] = []
+                seen: set[str] = set()
+                for item in raw_aliases:
+                    al = str(item).strip()
+                    if al and al != canon and al not in seen:
+                        seen.add(al)
+                        aliases.append(al)
+                merged[canon] = {"symbol": sym, "aliases": aliases}
+            else:
+                if sym is not None:
+                    existing["symbol"] = sym
+                seen = set(existing["aliases"])
+                for item in raw_aliases:
+                    al = str(item).strip()
+                    if al and al != canon and al not in seen:
+                        seen.add(al)
+                        existing["aliases"].append(al)
+    return merged
+
+
+def _populate_aliases_into_preferred(
+    target: dict[str, str],
+    canonical_glossary: dict[str, dict[str, Any]],
+) -> None:
+    for canon, entry in canonical_glossary.items():
+        if not isinstance(entry, dict):
+            continue
+        for alias in entry.get("aliases") or ():
+            al = str(alias).strip()
+            if al and al != canon:
+                target.setdefault(al, canon)
 
 
 @dataclass
@@ -57,6 +311,9 @@ class ProjectRules:
     allowed_compounds: list[str] = field(default_factory=list)  # exempt from coined-jargon warnings
     allowed_jargon: list[str] = field(default_factory=list)  # exempt from R12/R13 non-academic jargon & shorthand warnings
     notation_rules: NotationRules = field(default_factory=NotationRules)
+    tone_rules: ToneRules = field(default_factory=ToneRules)
+    symbol_decay: SymbolDecayRules = field(default_factory=SymbolDecayRules)
+    canonical_glossary: dict[str, dict[str, Any]] = field(default_factory=dict)
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -96,6 +353,11 @@ class ProjectRules:
             if str(k).strip() and str(v).strip()
         }
 
+        tone_rules = _parse_tone_rules(raw)
+        symbol_decay = _parse_symbol_decay(raw)
+        canonical_glossary = _parse_canonical_glossary(raw.get("canonical_glossary"))
+        _populate_aliases_into_preferred(preferred, canonical_glossary)
+
         return cls(
             source_path=source_path,
             banned_phrases=_str_list("banned_phrases"),
@@ -105,6 +367,9 @@ class ProjectRules:
             allowed_compounds=_str_list("allowed_compounds"),
             allowed_jargon=_str_list("allowed_jargon"),
             notation_rules=notation,
+            tone_rules=tone_rules,
+            symbol_decay=symbol_decay,
+            canonical_glossary=canonical_glossary,
         )
 
 
@@ -123,6 +388,9 @@ class PaperContext:
     sm_divergent_symbols: list[str] = field(default_factory=list)
     detected_non_academic_terms: list[str] = field(default_factory=list)
     notation_rules: NotationRules = field(default_factory=NotationRules)
+    tone_rules: ToneRules = field(default_factory=ToneRules)
+    symbol_decay: SymbolDecayRules = field(default_factory=SymbolDecayRules)
+    canonical_glossary: dict[str, dict[str, Any]] = field(default_factory=dict)
     rules_path: str | None = None
 
     def to_dict(self) -> dict[str, Any]:
@@ -131,6 +399,8 @@ class PaperContext:
     def to_project_rules(self) -> ProjectRules:
         merged_pref = dict(self.preferred_terms)
         merged_pref.update(self.approved_rephrases)
+        merged_cg = _merge_canonical_glossaries(self.canonical_glossary)
+        _populate_aliases_into_preferred(merged_pref, merged_cg)
         return ProjectRules(
             source_path=self.rules_path,
             banned_phrases=list(self.banned_phrases),
@@ -140,6 +410,18 @@ class PaperContext:
             allowed_compounds=list(self.allowed_compounds),
             allowed_jargon=list(self.allowed_jargon),
             notation_rules=self.notation_rules,
+            tone_rules=ToneRules(
+                allow_questions_in_abstract=self.tone_rules.allow_questions_in_abstract,
+                allow_questions_in_intro=self.tone_rules.allow_questions_in_intro,
+                allow_questions_in_body=self.tone_rules.allow_questions_in_body,
+                allow_questions_in_captions=self.tone_rules.allow_questions_in_captions,
+            ),
+            symbol_decay=SymbolDecayRules(
+                main_words=self.symbol_decay.main_words,
+                main_sections=self.symbol_decay.main_sections,
+                sm_words=self.symbol_decay.sm_words,
+            ),
+            canonical_glossary=merged_cg,
         )
 
     @classmethod
@@ -156,6 +438,9 @@ class PaperContext:
             else False,
             max_chained_equalities=int(max_eq) if max_eq is not None else None,
         )
+        tone_rules = _parse_tone_rules(raw)
+        symbol_decay = _parse_symbol_decay(raw)
+        canonical_glossary = _parse_canonical_glossary(raw.get("canonical_glossary"))
         return cls(
             source_main_tex=str(raw.get("source_main_tex") or ""),
             known_acronyms=[str(x).strip() for x in (raw.get("known_acronyms") or []) if str(x).strip()],
@@ -180,6 +465,9 @@ class PaperContext:
                 str(x).strip() for x in (raw.get("detected_non_academic_terms") or []) if str(x).strip()
             ],
             notation_rules=notation,
+            tone_rules=tone_rules,
+            symbol_decay=symbol_decay,
+            canonical_glossary=canonical_glossary,
             rules_path=str(raw["rules_path"]) if raw.get("rules_path") else None,
         )
 
@@ -244,6 +532,12 @@ def merge_rules_and_context(
     max_eq: int | None = None
     src_path: str | None = None
 
+    default_tone = ToneRules()
+    tone_kwargs = asdict(default_tone)
+    default_decay = SymbolDecayRules()
+    decay_kwargs = asdict(default_decay)
+    cg_sources: list[dict[str, dict[str, Any]] | None] = []
+
     if context is not None:
         banned.extend(context.banned_phrases)
         pref.update(context.preferred_terms)
@@ -256,6 +550,13 @@ def merge_rules_and_context(
         upper_d = upper_d or context.notation_rules.uppercase_dimension_d
         max_eq = context.notation_rules.max_chained_equalities
         src_path = context.rules_path
+        for k, v in asdict(context.tone_rules).items():
+            if v != getattr(default_tone, k):
+                tone_kwargs[k] = v
+        for k, v in asdict(context.symbol_decay).items():
+            if v != getattr(default_decay, k):
+                decay_kwargs[k] = v
+        cg_sources.append(context.canonical_glossary)
 
     if rules is not None:
         banned.extend(rules.banned_phrases)
@@ -270,6 +571,17 @@ def merge_rules_and_context(
             max_eq = rules.notation_rules.max_chained_equalities
         if rules.source_path:
             src_path = rules.source_path
+        for k, v in asdict(rules.tone_rules).items():
+            if v != getattr(default_tone, k):
+                tone_kwargs[k] = v
+        for k, v in asdict(rules.symbol_decay).items():
+            if v != getattr(default_decay, k):
+                decay_kwargs[k] = v
+        cg_sources.append(rules.canonical_glossary)
+
+    merged_cg = _merge_canonical_glossaries(*cg_sources)
+    _populate_aliases_into_preferred(pref, merged_cg)
+    _populate_aliases_into_preferred(approved, merged_cg)
 
     effective = ProjectRules(
         source_path=src_path,
@@ -283,6 +595,9 @@ def merge_rules_and_context(
             uppercase_dimension_d=upper_d,
             max_chained_equalities=max_eq,
         ),
+        tone_rules=ToneRules(**tone_kwargs),
+        symbol_decay=SymbolDecayRules(**decay_kwargs),
+        canonical_glossary=merged_cg,
     )
     return effective, acronyms, approved
 

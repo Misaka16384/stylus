@@ -38,6 +38,7 @@ from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any
 
+from asr.glossary_audit import audit_terminology_and_domain
 from asr.manuscript_audits import (
     audit_crossref_style_uniformity,
     audit_figure_forward_spoilers,
@@ -68,12 +69,21 @@ from asr.pdf_render import (
     extract_pdf_text_info,
     flatten_latex_for_sync,
 )
+from asr.reader_locators import audit_reader_path, build_skim_view
 from asr.rules import (
+    DEFAULT_MAIN_SYMBOL_DECAY_SECTIONS,
+    DEFAULT_MAIN_SYMBOL_DECAY_WORDS,
+    DEFAULT_SM_SYMBOL_DECAY_WORDS,
     STANDARD_HYPHEN_TERMS,
     STANDARD_PHYSICS_PHRASES,
     TRACKED_GREEK_MACROS,
     PaperContext,
     ProjectRules,
+    SymbolDecayRules,
+    ToneRules,
+    _merge_canonical_glossaries,
+    _parse_positive_int,
+    _populate_aliases_into_preferred,
     _symbol_base_stem,
     check_abstract_symbol_budget,
     detect_coined_physics_terms,
@@ -399,6 +409,14 @@ class PaperScanReport:
     crossref_style_inventory: dict[str, Any] = field(default_factory=dict)
     sm_structure_clues: dict[str, Any] = field(default_factory=dict)
     hygiene_observations: dict[str, Any] = field(default_factory=dict)
+    # v5.3.0 Visibility Lens Audits
+    terminology_inventory: list[dict[str, Any]] = field(default_factory=list)
+    symbol_role_variants: list[dict[str, Any]] = field(default_factory=list)
+    terminology_duplicate_clues: list[dict[str, Any]] = field(default_factory=list)
+    non_standard_glossary: list[dict[str, Any]] = field(default_factory=list)
+    non_physics_domain_clues: list[dict[str, Any]] = field(default_factory=list)
+    skim_view: dict[str, Any] = field(default_factory=dict)
+    reader_path_clues: dict[str, Any] = field(default_factory=dict)
     # Summary
     total_word_counts: dict[str, int] = field(default_factory=dict)
     macro_review_protocol: str = ""
@@ -415,18 +433,56 @@ class PaperScanReport:
                 if jf.category in ("non_academic_jargon", "internal_shorthand")
             }
         )
+        canonical_glossary = _merge_canonical_glossaries(
+            rules.canonical_glossary if rules else None
+        )
+        preferred_terms = dict(rules.preferred_terms) if rules else {}
+        approved_rephrases = dict(rules.preferred_terms) if rules else {}
+        _populate_aliases_into_preferred(preferred_terms, canonical_glossary)
+        _populate_aliases_into_preferred(approved_rephrases, canonical_glossary)
+
+        base_decay = rules.symbol_decay if rules else SymbolDecayRules()
+        decay_cfg = (
+            self.reader_path_clues.get("decay_config")
+            if isinstance(self.reader_path_clues, dict)
+            else None
+        )
+        if isinstance(decay_cfg, dict):
+            eff_decay = SymbolDecayRules(
+                main_words=int(decay_cfg.get("main_decay_words") or base_decay.main_words),
+                main_sections=int(decay_cfg.get("main_decay_sections") or base_decay.main_sections),
+                sm_words=int(decay_cfg.get("sm_decay_words") or base_decay.sm_words),
+            )
+        else:
+            eff_decay = SymbolDecayRules(
+                main_words=base_decay.main_words,
+                main_sections=base_decay.main_sections,
+                sm_words=base_decay.sm_words,
+            )
+
+        base_tone = rules.tone_rules if rules else ToneRules()
+        eff_tone = ToneRules(
+            allow_questions_in_abstract=base_tone.allow_questions_in_abstract,
+            allow_questions_in_intro=base_tone.allow_questions_in_intro,
+            allow_questions_in_body=base_tone.allow_questions_in_body,
+            allow_questions_in_captions=base_tone.allow_questions_in_captions,
+        )
+
         return PaperContext(
             source_main_tex=self.main_tex,
             known_acronyms=sorted(set(self.known_acronyms)),
             defined_symbols=sorted(set(self.defined_symbols)),
-            approved_rephrases=dict(rules.preferred_terms) if rules else {},
+            approved_rephrases=approved_rephrases,
             banned_phrases=list(rules.banned_phrases) if rules else [],
-            preferred_terms=dict(rules.preferred_terms) if rules else {},
+            preferred_terms=preferred_terms,
             allowed_compounds=list(rules.allowed_compounds) if rules else [],
             allowed_jargon=list(rules.allowed_jargon) if rules else [],
             sm_divergent_symbols=[d.term for d in self.sm_notation_divergences],
             detected_non_academic_terms=non_academic_terms,
             notation_rules=rules.notation_rules if rules else PaperContext().notation_rules,
+            tone_rules=eff_tone,
+            symbol_decay=eff_decay,
+            canonical_glossary=canonical_glossary,
             rules_path=self.rules_path,
         )
 
@@ -2822,6 +2878,9 @@ def _scan_paragraph_and_sentence_loads(
     once_used_symbols: set[str] | None = None,
     mask_cache: dict[tuple[str, bool], Any] | None = None,
     remediation_cap: int | None = None,
+    main_decay_words: int = DEFAULT_MAIN_SYMBOL_DECAY_WORDS,
+    main_decay_sections: int = DEFAULT_MAIN_SYMBOL_DECAY_SECTIONS,
+    sm_decay_words: int = DEFAULT_SM_SYMBOL_DECAY_WORDS,
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
     """Run three-track `CONCEPT_DENSITY_ALERT` & `SENTENCE_LOAD_METRICS` in document order with remediation."""
     from asr.density_remediation import build_density_remediation
@@ -2838,6 +2897,16 @@ def _scan_paragraph_and_sentence_loads(
         annotated_lines=annotated,
     )
 
+    # Track top-level section index (level == 1: \section, \letterhead) in `main` across `annotated`
+    top_sec_by_ann_idx: list[int] = []
+    cur_top_sec = 0
+    for ln, _in_dm in annotated:
+        if ln.region == "main":
+            hm_sec = _SECTION_HEAD_RE.search(_strip_draft_annotations(ln.text))
+            if hm_sec and hm_sec.group(1) in ("section", "letterhead"):
+                cur_top_sec += 1
+        top_sec_by_ann_idx.append(cur_top_sec)
+
     # Collect display-math events in document order (Abstract does NOT pre-warm Main)
     dm_events: list[tuple[int, str, str]] = []
     dm_main_indices: list[int] = []
@@ -2849,6 +2918,8 @@ def _scan_paragraph_and_sentence_loads(
 
     exempt_set: set[str] = {s.strip() for s in (rules.known_symbols if rules else []) if s and s.strip()}
     seen_main_stems: set[str] = set()
+    main_word_offset = 0
+    last_seen_main: dict[str, tuple[int, int]] = {}
     entered_sm = main_profile == "sm_appendix"
     sm_word_offset = 0
     last_seen_sm: dict[str, int] = {}
@@ -2861,7 +2932,7 @@ def _scan_paragraph_and_sentence_loads(
             sm_word_offset = 0
             last_seen_sm = {s: 0 for s in seen_main_stems}
 
-    def _record_dm_event(reg: str, dm_text: str) -> None:
+    def _record_dm_event(reg: str, dm_text: str, ann_idx: int) -> None:
         _enter_sm_if_needed(reg)
         stems = extract_prose_symbol_stems([dm_text], known_symbols=exempt_set)
         if not stems:
@@ -2871,11 +2942,14 @@ def _scan_paragraph_and_sentence_loads(
                 last_seen_sm[st] = sm_word_offset
         else:
             seen_main_stems.update(stems)
+            dm_sec = top_sec_by_ann_idx[ann_idx] if ann_idx < len(top_sec_by_ann_idx) else 0
+            for st in stems:
+                last_seen_main[st] = (main_word_offset, dm_sec)
 
     for blk in blocks:
         blk_start_idx = int(blk.get("start_idx", 0))
         while dm_ptr < len(dm_events) and dm_events[dm_ptr][0] < blk_start_idx:
-            _record_dm_event(dm_events[dm_ptr][1], dm_events[dm_ptr][2])
+            _record_dm_event(dm_events[dm_ptr][1], dm_events[dm_ptr][2], dm_events[dm_ptr][0])
             dm_ptr += 1
 
         reg = str(blk["region"])
@@ -2883,6 +2957,7 @@ def _scan_paragraph_and_sentence_loads(
         prof = "sm_appendix" if reg in ("appendix", "supplement") else main_profile
         is_sm_ctx = prof == "sm_appendix"
         loc = f"{blk['file']}:{blk['start_line']}"
+        blk_top_sec = top_sec_by_ann_idx[blk_start_idx] if blk_start_idx < len(top_sec_by_ann_idx) else 0
 
         raw_blk = blk["text"].replace("\r\n", "\n").replace("\r", "\n").strip()
         mres = _cached_mask_text(raw_blk, mask_numbers=True, cache=mask_cache)
@@ -2890,11 +2965,16 @@ def _scan_paragraph_and_sentence_loads(
         if is_sm_ctx:
             prior_set = set(last_seen_sm.keys())
             reintro_set = {
-                s for s, prev_off in last_seen_sm.items() if (sm_word_offset - prev_off) >= 1200
+                s for s, prev_off in last_seen_sm.items() if (sm_word_offset - prev_off) >= sm_decay_words
             }
         else:
             prior_set = set(seen_main_stems)
-            reintro_set = set()
+            reintro_set = {
+                s
+                for s, (prev_off, prev_sec) in last_seen_main.items()
+                if (main_word_offset - prev_off) >= main_decay_words
+                or (blk_top_sec - prev_sec) >= main_decay_sections
+            }
 
         is_def_para = (
             prof == "prl_main"
@@ -3002,6 +3082,9 @@ def _scan_paragraph_and_sentence_loads(
             sm_word_offset += int(dens.get("word_count", 0))
         else:
             seen_main_stems.update(blk_stems)
+            for st in blk_stems:
+                last_seen_main[st] = (main_word_offset, blk_top_sec)
+            main_word_offset += int(dens.get("word_count", 0))
 
     # Attach compact remediation only to alerts that will be kept (avoids wasted work on truncated alerts)
     if remed_inputs:
@@ -3141,6 +3224,7 @@ def _scan_dual_mode_and_sm_readability(
     *,
     annotated_lines: list[tuple[SourceLine, bool]] | None = None,
     mask_cache: dict[tuple[str, bool], Any] | None = None,
+    sm_decay_words: int = DEFAULT_SM_SYMBOL_DECAY_WORDS,
 ) -> tuple[list[str], list[dict[str, Any]]]:
     """Run dual-mode `UNSPECIFIC_SM_CITE`, `SM_PARAGRAPH_WALL`, `SM_SYMBOL_REANCHOR_REMINDER`, `SM_ORPHAN_SECTION`."""
     dual_alerts: list[str] = []
@@ -3230,7 +3314,7 @@ def _scan_dual_mode_and_sm_readability(
                 }
             )
 
-    # 3. SM_SYMBOL_REANCHOR_REMINDER (>= 1200 words absence strictly within SM/Appendix, resetting at main->SM boundary)
+    # 3. SM_SYMBOL_REANCHOR_REMINDER (>= sm_decay_words absence strictly within SM/Appendix, resetting at main->SM boundary)
     known_syms = set(rules.known_symbols) if rules else set()
     sm_word_offset = 0
     last_seen_sm: dict[str, int] = {}
@@ -3281,7 +3365,7 @@ def _scan_dual_mode_and_sm_readability(
                     if not _is_reanchor_domain_sym(sym):
                         continue
                     prev_off = last_seen_sm.get(sym)
-                    if prev_off is not None and (sm_word_offset - prev_off) >= 1200:
+                    if prev_off is not None and (sm_word_offset - prev_off) >= sm_decay_words:
                         if has_backref_nearby is None:
                             prev_txt = (
                                 annotated[ann_idx - 1][0].text
@@ -3380,7 +3464,7 @@ def _scan_dual_mode_and_sm_readability(
         )
     if reanchor_cnt:
         dual_alerts.append(
-            f"SM_SYMBOL_REANCHOR_REMINDER: {reanchor_cnt} symbol re-occurrence(s) after >=1200 SM words — restate English name & definition back-reference."
+            f"SM_SYMBOL_REANCHOR_REMINDER: {reanchor_cnt} symbol re-occurrence(s) after >={sm_decay_words} SM words — restate English name & definition back-reference."
         )
     for orph in orphan_items[:5]:
         dual_alerts.append(f"SM_ORPHAN_SECTION: {orph['detail']}")
@@ -3399,6 +3483,9 @@ def scan_paper(
     sm_tex: Path | str | None = None,
     rules_path: Path | str | None = None,
     profile: str = "auto",
+    main_symbol_decay_words: int | None = None,
+    main_symbol_decay_sections: int | None = None,
+    sm_symbol_decay_words: int | None = None,
 ) -> tuple[PaperScanReport, ProjectRules | None]:
     """Deterministically scan a multi-file LaTeX manuscript across Layers A, B, and C."""
     norm_prof = (profile or "auto").strip().lower()
@@ -3406,6 +3493,12 @@ def scan_paper(
         raise ValueError(
             f"Invalid profile {profile!r}; expected one of: auto, prl_main, sm_appendix."
         )
+    if main_symbol_decay_words is not None:
+        main_symbol_decay_words = _parse_positive_int(main_symbol_decay_words, "main_symbol_decay_words")
+    if main_symbol_decay_sections is not None:
+        main_symbol_decay_sections = _parse_positive_int(main_symbol_decay_sections, "main_symbol_decay_sections")
+    if sm_symbol_decay_words is not None:
+        sm_symbol_decay_words = _parse_positive_int(sm_symbol_decay_words, "sm_symbol_decay_words")
 
     main_path = Path(main_tex).resolve()
     if not main_path.is_file():
@@ -3423,6 +3516,19 @@ def scan_paper(
         if found_rules is not None:
             effective_rules = load_project_rules(found_rules)
             resolved_rules_path = effective_rules.source_path
+
+    base_decay = effective_rules.symbol_decay if effective_rules is not None else SymbolDecayRules()
+    eff_main_decay_words = (
+        main_symbol_decay_words if main_symbol_decay_words is not None else base_decay.main_words
+    )
+    eff_main_decay_sections = (
+        main_symbol_decay_sections
+        if main_symbol_decay_sections is not None
+        else base_decay.main_sections
+    )
+    eff_sm_decay_words = (
+        sm_symbol_decay_words if sm_symbol_decay_words is not None else base_decay.sm_words
+    )
 
     visited: set[Path] = set()
     files_scanned: list[str] = []
@@ -3577,6 +3683,9 @@ def scan_paper(
         once_used_symbols=once_used_sym_set,
         mask_cache=mask_cache,
         remediation_cap=60,
+        main_decay_words=eff_main_decay_words,
+        main_decay_sections=eff_main_decay_sections,
+        sm_decay_words=eff_sm_decay_words,
     )
     dual_alerts, sm_readability_alerts = _scan_dual_mode_and_sm_readability(
         lines,
@@ -3588,6 +3697,7 @@ def scan_paper(
         effective_profile,
         annotated_lines=annotated_lines,
         mask_cache=mask_cache,
+        sm_decay_words=eff_sm_decay_words,
     )
 
     # v5.2.0 Visibility Lens Audits (reusing warm pdf_cache, fig_blocks, annotated_lines, mask_cache)
@@ -3645,6 +3755,54 @@ def scan_paper(
         sm_regions=sm_audit_regions,
     )
 
+    # v5.3.0 Visibility Lens Audits (glossary/domain screening + skim view + sequential reader path)
+    glossary_res = audit_terminology_and_domain(
+        lines,
+        sections=sections,
+        figures=figures,
+        fig_blocks=fig_blocks,
+        caption_line_keys=caption_line_keys,
+        custom_macros=custom_macros,
+        rules=effective_rules,
+        annotated_lines=annotated_lines,
+        pdf_cache=pdf_cache,
+        mask_cache=mask_cache,
+    )
+    terminology_inventory = list(glossary_res.get("terminology_inventory", []))
+    symbol_role_variants = list(glossary_res.get("symbol_role_variants", []))
+    terminology_duplicate_clues = list(glossary_res.get("terminology_duplicate_clues", []))
+    non_standard_glossary = list(glossary_res.get("non_standard_glossary", []))
+    non_physics_domain_clues = list(glossary_res.get("non_physics_domain_clues", []))
+    glossary_counts = glossary_res.get("counts") or {}
+
+    skim_view = build_skim_view(
+        lines,
+        fig_blocks=fig_blocks,
+        figures=figures,
+        caption_line_keys=caption_line_keys,
+        annotated_lines=annotated_lines,
+        mask_cache=mask_cache,
+    )
+    reader_path_clues = audit_reader_path(
+        lines,
+        sections=sections,
+        custom_macros=custom_macros,
+        rules=effective_rules,
+        tone_rules=effective_rules.tone_rules if effective_rules is not None else None,
+        symbol_decay=SymbolDecayRules(
+            main_words=eff_main_decay_words,
+            main_sections=eff_main_decay_sections,
+            sm_words=eff_sm_decay_words,
+        ),
+        main_decay_words=eff_main_decay_words,
+        main_decay_sections=eff_main_decay_sections,
+        sm_decay_words=eff_sm_decay_words,
+        fig_blocks=fig_blocks,
+        caption_line_keys=caption_line_keys,
+        annotated_lines=annotated_lines,
+        mask_cache=mask_cache,
+    )
+
     # Record exact full totals before priority-preserving MCP payload caps
     total_jargon_findings = len(jargon_findings)
     total_paragraph_load_alerts = len(paragraph_load_alerts)
@@ -3674,6 +3832,28 @@ def scan_paper(
     struct_summary["total_comparison_tables"] = int(sm_structure_clues.get("total_comparison_tables", 0))
     struct_summary["total_draft_placeholders"] = int(hygiene_observations.get("total_draft_placeholders", 0))
     struct_summary["dangling_cross_doc_refs"] = int(hygiene_observations.get("dangling_cross_doc_refs", 0))
+    struct_summary["total_terminology_inventory"] = int(
+        glossary_counts.get("total_terminology_inventory", len(terminology_inventory))
+    )
+    struct_summary["total_symbol_role_variants"] = int(
+        glossary_counts.get("total_symbol_role_variants", len(symbol_role_variants))
+    )
+    struct_summary["total_terminology_duplicate_clues"] = int(
+        glossary_counts.get("total_terminology_duplicate_clues", len(terminology_duplicate_clues))
+    )
+    struct_summary["total_non_standard_glossary"] = int(
+        glossary_counts.get("total_non_standard_glossary", len(non_standard_glossary))
+    )
+    struct_summary["total_non_physics_domain_clues"] = int(
+        glossary_counts.get("total_non_physics_domain_clues", len(non_physics_domain_clues))
+    )
+    struct_summary["non_physics_domain_counts"] = dict(
+        glossary_counts.get("non_physics_domain_counts", {})
+    )
+    struct_summary["total_skim_view_entries"] = int(
+        skim_view.get("total_entries", len(skim_view.get("entries") or ()))
+    )
+    struct_summary["reader_path_counts"] = dict(reader_path_clues.get("counts", {}))
 
     peak_concept_density = (
         max(float(a["concept_density_per_100w"]) for a in paragraph_load_alerts)
@@ -3817,6 +3997,13 @@ def scan_paper(
         crossref_style_inventory=crossref_style_inventory,
         sm_structure_clues=sm_structure_clues,
         hygiene_observations=hygiene_observations,
+        terminology_inventory=terminology_inventory,
+        symbol_role_variants=symbol_role_variants,
+        terminology_duplicate_clues=terminology_duplicate_clues,
+        non_standard_glossary=non_standard_glossary,
+        non_physics_domain_clues=non_physics_domain_clues,
+        skim_view=skim_view,
+        reader_path_clues=reader_path_clues,
         total_word_counts=word_counts,
         macro_review_protocol=MACRO_REVIEW_PROTOCOL,
         profile=effective_profile,

@@ -52,7 +52,7 @@ def test_render_result_layer_v2_defaults_and_serialization() -> None:
     assert res.visual_review_protocol == VISUAL_REVIEW_PROTOCOL
     assert "Layer V1" in res.visual_review_protocol
     assert "Layer V2" in res.visual_review_protocol
-    assert "NEVER police color palettes" in res.visual_review_protocol
+    assert "NEVER police color palettes or decorative aesthetics" in res.visual_review_protocol
 
     ids = [item["id"] for item in res.layer_v2_checklist]
     assert ids == [
@@ -69,6 +69,23 @@ def test_render_result_layer_v2_defaults_and_serialization() -> None:
     for item_id in ids:
         assert item_id in res.visual_review_protocol
     assert all(isinstance(v, str) and v for item in res.layer_v2_checklist for v in item.values())
+
+    by_id = {item["id"]: item for item in res.layer_v2_checklist}
+    # v5.3.0 Layer V2 item (4): cross-branch row-order & semantic color-encoding rules
+    item4_check = by_id["CROSS_PANEL_ENCODING_CONSISTENCY"]["check"].lower()
+    assert "row-order" in item4_check
+    assert "semantic color-encoding" in item4_check
+    assert "branches" in item4_check
+    assert "row-order" in res.visual_review_protocol.lower()
+    assert "semantic color-encoding" in res.visual_review_protocol.lower()
+
+    # v5.3.0 Layer V2 item (5): 100% theorem-label coverage across diagram branches
+    item5_check = by_id["FLOWCHART_GRAMMAR_AND_CLUTTER"]["check"].lower()
+    assert "100% theorem-label coverage" in item5_check
+    assert "diamond" in item5_check
+    assert "sm sx" in item5_check
+    assert "100% theorem-label coverage" in res.visual_review_protocol.lower()
+
     assert res.extracted_page_texts == {}
 
     # Mutating one RenderResult checklist must not mutate module constant

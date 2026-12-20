@@ -36,8 +36,16 @@ A great theoretical-physics paragraph reads smoothly in **one uninterrupted pass
 - **Zero Trailing Condition Tack-Ons or Awkward Placeholder Dumps**: On dense paragraphs with 10–16 math/citation placeholders and explicit `[CONDITIONS]` (limits, symmetries, boundary conditions, parameter ranges), strongly prefer candidates that integrate every condition smoothly where it physically belongs—rather than rushing the closing sentence or listing conditions mechanically at the end.
 
 ### 5. Active, Concrete Voice & Exact Physical Scope
-- **Concrete Subjects & Direct Verbs**: Prefer natural scientific subjects (`We construct...`, `This Hamiltonian...`, `Such states...`) over lifeless bureaucratic nominalizations (*"efforts to prepare ... are underway"*, *"the ability to ... allows for the translation of ..."*), without mechanically starting every consecutive sentence identically.
+- **Concrete Subjects & Direct Verbs**: Prefer natural scientific subjects (`We construct...`, `This Hamiltonian...`, `Such states...`) over lifeless bureaucratic nominalizations (*"efforts to prepare ... are underway"*, *"the ability to ... allows for the translation of ..."*), without mechanically starting every consecutive sentence identically. Never open a sentence with a bare dangling `"This <verb>..."` lacking an explicit noun head.
 - **Exact Quantifiers, Polarity, Articles & Modest Framing**: Never drop limiting physical qualifiers (`odd-body`, `thermodynamic limit`, `weak coupling`), avoid ambiguous quantifiers (`one <noun>'s`), avoid ambiguous `, which` chains, and keep framing strictly proportional to what is proved in `[rigor: ...]`.
+
+### 6. Calibrated Conviction, Crediting Frameworks & Method-Anchored Pivots (Anti-Over-Flatness)
+- **Avoid Monotone Over-Flatness While Banning Empty Self-Hype**: Never accept promotional fluff (*"groundbreaking"*, *"remarkable"*, *"for the first time"*), **but** do not swing to sterile, robotic flatness. When a paragraph grounds the work in an established community formalism, prefer candidates that give **calibrated positive scientific framing and clear credit** to prior frameworks over dry, choppy summaries.
+  - *Over-flat*: `Prior work [1] studied projective representations. We use that method. We get a gap constraint.`
+  - *Calibrated*: `Projective representations [1] provide a unified framework for symmetry-protected order. Applying this classification to modulated symmetries yields a tight gap constraint.`
+- **Two-Beat Method-Anchored Pivots Over Flat Question-to-Result Jumps**: Prefer candidates that bridge from motivation or setup to a result by naming the **key tool, duality, or physical insight first**, then stating the result—rather than flatly jumping via `"To answer this question, we show that..."`.
+  - *Flat*: `To answer this question, we show that the upper equilibrium becomes stable.`
+  - *Method-anchored*: `Averaging over one fast drive period yields an effective potential that stabilizes the upper equilibrium.`
 
 ---
 

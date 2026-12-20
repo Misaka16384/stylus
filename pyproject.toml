@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "stylus-asr"
-version = "5.2.1"
+version = "5.3.0"
 description = "Stylus — Deterministic whole-manuscript LaTeX readability reviewer and Style-First drafting engine for theoretical physics, powered by Comet (COndensed Matter Exposition Transformer)."
 readme = "README.md"
 license = {text = "Apache-2.0"}
@@ -46,6 +46,8 @@ packages = ["src/asr"]
 "configs/styles.yaml" = "asr/_data/styles.yaml"
 "skills/stylus/SKILL.md" = "asr/_data/SKILL.md"
 "skills/stylus/references/cli_mcp_reference.md" = "asr/_data/references/cli_mcp_reference.md"
+"skills/stylus/references/principles.md" = "asr/_data/references/principles.md"
+"skills/stylus/references/fluency_constitution.md" = "asr/_data/references/fluency_constitution.md"
 "skills/stylus-setup/SKILL.md" = "asr/_data/SKILL_SETUP.md"
 
 [tool.pytest.ini_options]

@@ -556,3 +556,117 @@ def test_regression_crossref_comment_line_inside_paragraph_preserves_mid_sentenc
     assert fs["sentence_initial"] == {"Figure": 0, "Fig.": 0}
     assert fs["mid_sentence"] == {"Figure": 0, "Fig.": 1}
 
+
+def test_issue5_progressive_disclosure_four_heading_styles_and_runin_isolation() -> None:
+    """Issue #5: verify all 4 heading layouts plus run-in heading isolation boundaries."""
+    # 1) Explicit \section{Introduction}
+    lines_intro = _make_lines(
+        [
+            ("p1.tex", 2, r"\begin{abstract}", "abstract", 1),
+            ("p1.tex", 3, r"We analyze driven pendulum stability across drive frequencies.", "abstract", 1),
+            ("p1.tex", 4, r"\end{abstract}", "abstract", 1),
+            ("p1.tex", 6, r"\section{Introduction}", "main", 2),
+            ("p1.tex", 7, r"Driven pendulum stability relies on fast Kapitza averaging.", "main", 2),
+            ("p1.tex", 9, r"\section{Setup}", "main", 3),
+            ("p1.tex", 10, r"In our Kapitza averaging construction we expand in inverse frequency.", "main", 3),
+        ]
+    )
+    res_1 = audit_progressive_disclosure(
+        lines_intro,
+        [
+            SectionNode(level=1, title="Introduction", file="p1.tex", line_no=6, region="main", word_count=10),
+            SectionNode(level=1, title="Setup", file="p1.tex", line_no=9, region="main", word_count=10),
+        ],
+    )
+    assert res_1["sections_located"]["intro_closing"] == "p1.tex:7"
+    assert res_1["sections_located"]["method"] == "p1.tex:9"
+    assert "kapitza averaging" in res_1["term_overlap"]["intro_method_terms"]
+
+    # 2a) No intro heading + untitled opening intro before single \section{Setup}
+    lines_no_intro_sec = _make_lines(
+        [
+            ("p2.tex", 2, r"\begin{abstract}", "abstract", 1),
+            ("p2.tex", 3, r"We classify Kramers-Wannier dualities on periodic spin chains.", "abstract", 1),
+            ("p2.tex", 4, r"\end{abstract}", "abstract", 1),
+            ("p2.tex", 6, r"Periodic spin chains exhibit robust Kramers-Wannier dualities.", "main", 2),
+            ("p2.tex", 8, r"\section{Setup}", "main", 3),
+            ("p2.tex", 9, r"Our lattice Hamiltonian couples nearest-neighbor Ising spins.", "main", 3),
+        ]
+    )
+    res_2a = audit_progressive_disclosure(
+        lines_no_intro_sec,
+        [SectionNode(level=1, title="Setup", file="p2.tex", line_no=8, region="main", word_count=10)],
+    )
+    assert res_2a["sections_located"]["intro_closing"] == "p2.tex:6"
+    assert res_2a["sections_located"]["method"] == "p2.tex:8"
+    assert "spin chains" in res_2a["term_overlap"]["abstract_intro_terms"]
+
+    # 2b) No intro + no untitled opening prose -> falls back to section 1 for intro_closing & section 2 for method
+    lines_empty_open = _make_lines(
+        [
+            ("p2b.tex", 2, r"\begin{abstract}", "abstract", 1),
+            ("p2b.tex", 3, r"We probe Heisenberg spin chains under staggered fields.", "abstract", 1),
+            ("p2b.tex", 4, r"\end{abstract}", "abstract", 1),
+            ("p2b.tex", 6, r"\section{Overview}", "main", 2),
+            ("p2b.tex", 7, r"Heisenberg spin chains support gapless modes.", "main", 2),
+            ("p2b.tex", 9, r"\section{Setup}", "main", 3),
+            ("p2b.tex", 10, r"The staggered field opens a bulk excitation gap.", "main", 3),
+        ]
+    )
+    res_2b = audit_progressive_disclosure(lines_empty_open, [])
+    assert res_2b["sections_located"]["intro_closing"] == "p2b.tex:7"
+    assert res_2b["sections_located"]["method"] == "p2b.tex:9"
+
+    # 3) No intro + \paragraph{Setup.}
+    lines_para = _make_lines(
+        [
+            ("p3.tex", 2, r"\begin{abstract}", "abstract", 1),
+            ("p3.tex", 3, r"We derive a variational bound for transverse-field Ising ladders.", "abstract", 1),
+            ("p3.tex", 4, r"\end{abstract}", "abstract", 1),
+            ("p3.tex", 6, r"Transverse-field Ising ladders host symmetry-protected sectors.", "main", 2),
+            ("p3.tex", 8, r"\paragraph{Setup.}", "main", 3),
+            ("p3.tex", 9, r"We label the Ising ladder rungs by site index.", "main", 3),
+        ]
+    )
+    res_3 = audit_progressive_disclosure(lines_para, [])
+    assert res_3["sections_located"]["intro_closing"] == "p3.tex:6"
+    assert res_3["sections_located"]["method"] == "p3.tex:8"
+    assert "ising" in res_3["term_overlap"]["intro_method_terms"]
+
+    # 4) No intro + run-in \emph{Setup.}--- / \textit{Setup.}-- / Unicode em-dash — + isolation checks
+    for idx, runin_line in enumerate(
+        [
+            r"\emph{Setup.}--- We construct the Ising chain Hamiltonian with periodic boundaries.",
+            r"\textit{Setup.}-- We construct the Ising chain Hamiltonian with periodic boundaries.",
+            r"\emph{Setup.}— We construct the Ising chain Hamiltonian with periodic boundaries.",
+        ],
+        start=1,
+    ):
+        lines_runin = _make_lines(
+            [
+                (f"p4_{idx}.tex", 2, r"\begin{abstract}", "abstract", 1),
+                (f"p4_{idx}.tex", 3, r"We examine Ising chain excitations with periodic boundaries.", "abstract", 1),
+                (f"p4_{idx}.tex", 4, r"\end{abstract}", "abstract", 1),
+                (f"p4_{idx}.tex", 6, r"Ising chain excitations depend on boundary parity.", "main", 2),
+                # Non-first line of same paragraph must NOT trigger run-in heading
+                (f"p4_{idx}.tex", 7, r"\emph{Not a heading.}--- Secondary continuation line.", "main", 2),
+                # Multi-line display math & figure float containing \emph{...}--- must NOT trigger
+                (f"p4_{idx}.tex", 9, r"\begin{equation}", "main", 3),
+                (f"p4_{idx}.tex", 10, r"\emph{FakeMath.}--- H = J Z_1 Z_2", "main", 3),
+                (f"p4_{idx}.tex", 11, r"\end{equation}", "main", 3),
+                (f"p4_{idx}.tex", 13, r"\begin{figure}", "main", 4),
+                (f"p4_{idx}.tex", 14, r"\emph{FakeFloat.}--- Panel schematic.", "main", 4),
+                (f"p4_{idx}.tex", 15, r"\end{figure}", "main", 4),
+                # Genuine paragraph-start run-in heading
+                (f"p4_{idx}.tex", 17, runin_line, "main", 5),
+            ]
+        )
+        res_4 = audit_progressive_disclosure(lines_runin, [])
+        assert res_4["sections_located"]["intro_closing"] == f"p4_{idx}.tex:6"
+        assert res_4["sections_located"]["method"] == f"p4_{idx}.tex:17"
+        assert "We construct the Ising chain Hamiltonian" in res_4["excerpts"]["method"]
+        assert "FakeMath" not in res_4["excerpts"]["method"]
+        assert "FakeFloat" not in res_4["excerpts"]["method"]
+        assert "ising chain" in res_4["term_overlap"]["intro_method_terms"]
+
+

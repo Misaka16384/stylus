@@ -1670,7 +1670,7 @@ def test_cli_version_help_panels_and_mcp_help() -> None:
 
     from asr import __version__
 
-    assert __version__ == "5.2.1"
+    assert __version__ == "5.3.0"
     expected_version = f"Stylus {__version__} (Comet-4.0-L-12B / Comet-4.0-B-12B)"
 
     for flag in ("--version", "-V"):
@@ -3153,5 +3153,155 @@ async def test_mcp_check_latex_build_combined_pdf_and_non_downgrade(
     assert data["hygiene_observations"]["total_draft_placeholders"] == 2
     assert data["combined_pdf_navigation"]["exists"] is True
     assert data["combined_pdf_navigation"]["bookmark_count"] == 0
+
+
+def test_cli_v53_scan_paper_decay_flags_validation_and_no_json_vis(tmp_path: Path) -> None:
+    filler = " ".join(["lattice"] * 30)
+    main_tex = tmp_path / "main.tex"
+    main_tex.write_text(
+        rf"""
+\documentclass[aps,prl]{{revtex4-2}}
+\begin{{document}}
+\section{{Introduction}}
+We study a spin chain with coupling $\Gamma$ and a parity checksum wrapper $W$.
+\section{{Method}}
+{filler}
+Here we evaluate $\Gamma$ directly in prose without a back-reference.
+\end{{document}}
+""",
+        encoding="utf-8",
+    )
+    sm_spacer = " ".join(["derivation"] * 60)
+    sm_tex = tmp_path / "supplement.tex"
+    sm_tex.write_text(
+        rf"""
+\documentclass[aps,prl]{{revtex4-2}}
+\begin{{document}}
+\section{{SM Checks}}\label{{sm:c}}
+We define the auxiliary coupling $\Xi$ here.
+
+{sm_spacer}
+
+Later $\Xi$ reappears in prose.
+\end{{document}}
+""",
+        encoding="utf-8",
+    )
+
+    # 1. Valid CLI overrides propagate into decay_config and trigger clues at custom low thresholds
+    res_json = runner.invoke(
+        app,
+        [
+            "scan-paper",
+            str(main_tex),
+            "--sm",
+            str(sm_tex),
+            "--main-decay-words",
+            "20",
+            "--main-decay-sections",
+            "1",
+            "--sm-decay-words",
+            "40",
+            "--json",
+        ],
+    )
+    assert res_json.exit_code == 0, res_json.output
+    data = json.loads(res_json.output)
+    assert data["reader_path_clues"]["decay_config"] == {
+        "main_decay_words": 20,
+        "main_decay_sections": 1,
+        "sm_decay_words": 40,
+    }
+    assert any(c["symbol"] == r"\Gamma" for c in data["reader_path_clues"]["main_symbol_decay_clues"])
+    assert any(
+        a["kind"] == "SM_SYMBOL_REANCHOR_REMINDER" and a["symbol"] == r"\Xi"
+        for a in data["sm_readability_alerts"]
+    )
+
+    # 2. Invalid <= 0 options exit 2 cleanly
+    for bad_flag in ("--main-decay-words", "--main-decay-sections", "--sm-decay-words"):
+        res_bad = runner.invoke(app, ["scan-paper", str(main_tex), bad_flag, "0"])
+        assert res_bad.exit_code == 2, f"{bad_flag}: {res_bad.output}"
+
+    # 3. --no-json prints [VIS:GLOSSARY] and [VIS:READER_PATH]
+    res_human = runner.invoke(
+        app,
+        [
+            "scan-paper",
+            str(main_tex),
+            "--sm",
+            str(sm_tex),
+            "--main-decay-words",
+            "20",
+            "--no-json",
+        ],
+    )
+    assert res_human.exit_code == 0, res_human.output
+    assert "[VIS:GLOSSARY]" in res_human.output
+    assert "[VIS:READER_PATH]" in res_human.output
+
+
+@pytest.mark.asyncio
+async def test_mcp_v53_scan_latex_paper_decay_params_and_13_tool_compat(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from asr.mcp_server import _resolve_tool_error_cls
+
+    _install_fake_mcp_modules(monkeypatch, variant="v2")
+    tool_error_cls = _resolve_tool_error_cls()
+    server = build_mcp_server()
+    assert len(server.tools) == 13
+    assert set(server.tools.keys()) == EXPECTED_MCP_TOOLS
+
+    scan_params = list(inspect.signature(server.tools["scan_latex_paper"]).parameters.keys())
+    assert scan_params == [
+        "main_tex",
+        "sm_tex",
+        "rules_path",
+        "export_context",
+        "profile",
+        "main_symbol_decay_words",
+        "main_symbol_decay_sections",
+        "sm_symbol_decay_words",
+    ]
+
+    filler = " ".join(["ising"] * 25)
+    main_tex = tmp_path / "paper.tex"
+    main_tex.write_text(
+        rf"""
+\documentclass[aps,prl]{{revtex4-2}}
+\begin{{document}}
+\section{{Intro}}
+We introduce the spectral gap $\Delta$.
+\section{{Next}}
+{filler}
+Later $\Delta$ appears again.
+\end{{document}}
+""",
+        encoding="utf-8",
+    )
+    raw = await server.tools["scan_latex_paper"](
+        main_tex=str(main_tex),
+        main_symbol_decay_words=15,
+        main_symbol_decay_sections=1,
+        sm_symbol_decay_words=300,
+    )
+    payload = json.loads(raw)
+    assert payload["reader_path_clues"]["decay_config"] == {
+        "main_decay_words": 15,
+        "main_decay_sections": 1,
+        "sm_decay_words": 300,
+    }
+    assert any(c["symbol"] == r"\Delta" for c in payload["reader_path_clues"]["main_symbol_decay_clues"])
+
+    for kw in (
+        {"main_symbol_decay_words": 0},
+        {"main_symbol_decay_sections": -1},
+        {"sm_symbol_decay_words": 0},
+        {"main_symbol_decay_words": True},
+    ):
+        with pytest.raises(tool_error_cls, match="integer >= 1"):
+            await server.tools["scan_latex_paper"](main_tex=str(main_tex), **kw)
+
 
 

@@ -862,6 +862,27 @@ def scan_paper_cmd(
         str,
         typer.Option("--profile", help="Scan profile: auto | prl_main | sm_appendix (default: auto)."),
     ] = "auto",
+    main_decay_words: Annotated[
+        Optional[int],
+        typer.Option(
+            "--main-decay-words",
+            help="Main-text symbol decay word gap threshold (>= 1; overrides rules).",
+        ),
+    ] = None,
+    main_decay_sections: Annotated[
+        Optional[int],
+        typer.Option(
+            "--main-decay-sections",
+            help="Main-text symbol decay top-level section gap threshold (>= 1; overrides rules).",
+        ),
+    ] = None,
+    sm_decay_words: Annotated[
+        Optional[int],
+        typer.Option(
+            "--sm-decay-words",
+            help="SM/Appendix symbol decay word gap threshold (>= 1; overrides rules).",
+        ),
+    ] = None,
     as_json: Annotated[
         bool,
         typer.Option("--json/--no-json", help="Emit JSON report (default) or concise executive summary."),
@@ -874,6 +895,14 @@ def scan_paper_cmd(
             err=True,
         )
         raise typer.Exit(code=2)
+    for opt_name, opt_val in (
+        ("--main-decay-words", main_decay_words),
+        ("--main-decay-sections", main_decay_sections),
+        ("--sm-decay-words", sm_decay_words),
+    ):
+        if opt_val is not None and opt_val < 1:
+            typer.echo(f"Error: {opt_name} must be >= 1, got {opt_val}.", err=True)
+            raise typer.Exit(code=2)
     if not main_tex.exists() or main_tex.is_dir():
         typer.echo(f"Error: main LaTeX file not found: {main_tex}", err=True)
         raise typer.Exit(code=1)
@@ -890,6 +919,9 @@ def scan_paper_cmd(
             sm_tex=sm_tex,
             rules_path=rules_path,
             profile=profile,
+            main_symbol_decay_words=main_decay_words,
+            main_symbol_decay_sections=main_decay_sections,
+            sm_symbol_decay_words=sm_decay_words,
         )
     except (FileNotFoundError, OSError, yaml.YAMLError, ValueError) as exc:
         typer.echo(f"Error: scan-paper failed: {exc}", err=True)
@@ -1155,6 +1187,56 @@ def scan_paper_cmd(
         for cr in (hyg.get("cross_doc_prose_refs") or ())[:3]:
             st = "found" if cr.get("target_heading_found") else "dangling"
             typer.echo(f"    - prose_ref '{cr.get('target_section', '?')}' ({st}) at {cr.get('location', '?')}")
+    if "total_terminology_inventory" in ss or report.terminology_inventory or report.non_physics_domain_clues:
+        total_inv = int(ss.get("total_terminology_inventory", len(report.terminology_inventory)))
+        total_srv = int(ss.get("total_symbol_role_variants", len(report.symbol_role_variants)))
+        total_dups = int(ss.get("total_terminology_duplicate_clues", len(report.terminology_duplicate_clues)))
+        total_ns = int(ss.get("total_non_standard_glossary", len(report.non_standard_glossary)))
+        total_dom = int(ss.get("total_non_physics_domain_clues", len(report.non_physics_domain_clues)))
+        dom_counts = ss.get("non_physics_domain_counts") or {}
+        typer.echo(
+            f"  [VIS:GLOSSARY] inventory={total_inv}, symbol_role_variants={total_srv}, "
+            f"duplicates={total_dups}, non_standard={total_ns}, "
+            f"domain_clues={total_dom} (cs_import={dom_counts.get('cs_engineering_import', 0)}, "
+            f"cs_adjacent={dom_counts.get('context_sensitive_cs_adjacent', 0)})"
+        )
+        for sv_item in report.symbol_role_variants[:3]:
+            terms_str = ", ".join(str(v.get("term", "?")) for v in (sv_item.get("variants") or ())[:3])
+            typer.echo(
+                f"    - symbol_role {sv_item.get('symbol', '?')} ({sv_item.get('clue_kind', '?')}): {terms_str}"
+            )
+        for dc in report.non_physics_domain_clues[:3]:
+            typer.echo(
+                f"    - domain [{dc.get('tier', '?')}] '{dc.get('term', '?')}' "
+                f"(stem={dc.get('matched_stem', '?')}) at {dc.get('first_location', '?')}"
+            )
+    rp = report.reader_path_clues
+    sv_data = report.skim_view
+    if isinstance(rp, dict) and rp:
+        rp_counts = rp.get("counts") or ss.get("reader_path_counts") or {}
+        dcfg = rp.get("decay_config") or {}
+        mta = rp.get("main_theorem_arrival") or {}
+        skim_total = int(
+            sv_data.get("total_entries", ss.get("total_skim_view_entries", 0))
+            if isinstance(sv_data, dict)
+            else ss.get("total_skim_view_entries", 0)
+        )
+        thm_str = (
+            f"{mta.get('location')} (~p.{mta.get('estimated_page')})"
+            if mta.get("location")
+            else "none"
+        )
+        typer.echo(
+            f"  [VIS:READER_PATH] skim_entries={skim_total}, "
+            f"decay(main={dcfg.get('main_decay_words', 250)}w/{dcfg.get('main_decay_sections', 2)}sec, "
+            f"sm={dcfg.get('sm_decay_words', 500)}w), "
+            f"main_decay={rp_counts.get('main_symbol_decay_clues', 0)}, "
+            f"heavy_stretches={rp_counts.get('symbol_heavy_stretches', 0)}, "
+            f"questions={rp_counts.get('tone_and_question_clues', 0)}, "
+            f"narrative={rp_counts.get('narrative_and_lexical_clues', 0)}, "
+            f"subscripts={rp_counts.get('subscript_proliferation_clues', 0)}, "
+            f"first_theorem={thm_str}"
+        )
     if exported_path:
         typer.echo(f"exported context: {exported_path}")
 

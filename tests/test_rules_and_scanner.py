@@ -16,6 +16,8 @@ from asr.rules import (
     NotationRules,
     PaperContext,
     ProjectRules,
+    SymbolDecayRules,
+    ToneRules,
     find_project_rules,
     load_paper_context,
     load_project_rules,
@@ -915,7 +917,7 @@ The translation map $\tau$ and its inverse $\tau^{-1}$ act on the chain, while $
     )
 
     spacer_a = " ".join(["derivation"] * 650)
-    spacer_b = " ".join(["computation"] * 650)
+    spacer_b = " ".join(["computation"] * 350)
     sm_tex = tmp_path / "supplement.tex"
     sm_tex.write_text(
         r"""
@@ -1610,6 +1612,270 @@ and TODO [Authors].
     assert len(rep_cap.hygiene_observations["cross_doc_prose_refs"]) == 30
     assert rep_cap.hygiene_observations["total_cross_doc_prose_refs"] == 34
     assert ss["dangling_cross_doc_refs"] == 34
+
+
+# ---------------------------------------------------------------------------
+# 9. Stylus v5.3.0: Symbol Decay Overrides, Canonical Glossary, ToneRules,
+#    Build Paper Context Forwarding, and Main-Text Reintroduced Symbols
+# ---------------------------------------------------------------------------
+
+
+def test_v53_sm_symbol_decay_override_1200_and_dynamic_reminder(tmp_path: Path) -> None:
+    spacer_a = " ".join(["derivation"] * 500)
+    spacer_b = " ".join(["computation"] * 500)
+    main_tex = tmp_path / "main.tex"
+    main_tex.write_text(
+        r"""
+\documentclass[aps,prl,twocolumn]{revtex4-2}
+\begin{document}
+\section{Introduction}
+We analyze a spin chain with coupling $J$.
+\end{document}
+""",
+        encoding="utf-8",
+    )
+    sm_tex = tmp_path / "supplement.tex"
+    sm_tex.write_text(
+        r"""
+\documentclass[aps,prl,onecolumn]{revtex4-2}
+\renewcommand{\thesection}{S\arabic{section}}
+\begin{document}
+\section{SM Checks}\label{sm:checks}
+Early in the supplement we define $\Xi$ and $\Omega$.
+
+"""
+        + spacer_a
+        + "\n\n"
+        + spacer_b
+        + r"""
+
+Later $\Xi$ reappears around 1000 words without a back-reference.
+\end{document}
+""",
+        encoding="utf-8",
+    )
+
+    # Default (500 SM words): 1000w gap triggers SM_SYMBOL_REANCHOR_REMINDER
+    rep_def, _ = scan_paper(main_tex, sm_tex=sm_tex)
+    assert any(
+        a["kind"] == "SM_SYMBOL_REANCHOR_REMINDER" and a["symbol"] == r"\Xi"
+        for a in rep_def.sm_readability_alerts
+    )
+    assert any(">=500 SM words" in sa for sa in rep_def.structure_alerts)
+
+    # Explicit override sm_symbol_decay_words=1200 suppresses 1000w gap
+    rep_1200, _ = scan_paper(main_tex, sm_tex=sm_tex, sm_symbol_decay_words=1200)
+    assert not any(
+        a["kind"] == "SM_SYMBOL_REANCHOR_REMINDER" and a["symbol"] == r"\Xi"
+        for a in rep_1200.sm_readability_alerts
+    )
+
+    # Gap > 1200 SM words triggers at sm_symbol_decay_words=1200 with dynamic message
+    spacer_long = " ".join(["derivation"] * 1250)
+    sm_tex.write_text(
+        r"""
+\documentclass[aps,prl,onecolumn]{revtex4-2}
+\renewcommand{\thesection}{S\arabic{section}}
+\begin{document}
+\section{SM Checks}\label{sm:checks}
+Early in the supplement we define $\Xi$.
+
+"""
+        + spacer_long
+        + r"""
+
+Later $\Xi$ reappears after more than twelve hundred SM words.
+\end{document}
+""",
+        encoding="utf-8",
+    )
+    rep_1200_hit, _ = scan_paper(main_tex, sm_tex=sm_tex, sm_symbol_decay_words=1200)
+    assert any(
+        a["kind"] == "SM_SYMBOL_REANCHOR_REMINDER" and a["symbol"] == r"\Xi"
+        for a in rep_1200_hit.sm_readability_alerts
+    )
+    assert any(">=1200 SM words" in sa for sa in rep_1200_hit.structure_alerts)
+
+
+def test_v53_canonical_glossary_tone_rules_symbol_decay_and_build_context(tmp_path: Path) -> None:
+    from asr.cli import _merge_forbidden_terms
+
+    # 1. `.asr-rules.yaml` parsing (including reader_rules nested + top-level overrides)
+    rules_path = tmp_path / ".asr-rules.yaml"
+    rules_path.write_text(
+        """
+canonical_glossary:
+  "excitation gap":
+    symbol: "\\\\Delta"
+    aliases:
+      - "spectral gap"
+      - "energy gap"
+  "unit cell":
+    aliases: "unit-cell"
+reader_rules:
+  tone_rules:
+    allow_questions_in_body: true
+    allow_questions_in_captions: false
+  symbol_decay:
+    main_words: 300
+    main_sections: 3
+    sm_words: 700
+tone_rules:
+  allow_questions_in_abstract: false
+sm_symbol_decay_words: 800
+""",
+        encoding="utf-8",
+    )
+    loaded = load_project_rules(rules_path)
+    assert loaded.tone_rules == ToneRules(
+        allow_questions_in_abstract=False,
+        allow_questions_in_intro=True,
+        allow_questions_in_body=True,
+        allow_questions_in_captions=False,
+    )
+    assert loaded.symbol_decay == SymbolDecayRules(main_words=300, main_sections=3, sm_words=800)
+    assert loaded.canonical_glossary["excitation gap"]["symbol"] == r"\Delta"
+    assert loaded.canonical_glossary["excitation gap"]["aliases"] == ["spectral gap", "energy gap"]
+    assert loaded.preferred_terms["spectral gap"] == "excitation gap"
+    assert loaded.preferred_terms["energy gap"] == "excitation gap"
+    assert loaded.preferred_terms["unit-cell"] == "unit cell"
+
+    # Invalid symbol_decay (< 1) raises ValueError
+    bad_rules = tmp_path / "bad_decay.yaml"
+    bad_rules.write_text("symbol_decay:\n  main_words: 0\n", encoding="utf-8")
+    with pytest.raises(ValueError, match=">= 1"):
+        load_project_rules(bad_rules)
+
+    # 2. scan_paper + build_paper_context forwarding (including CLI/kwarg override of symbol_decay)
+    main_tex = tmp_path / "main.tex"
+    main_tex.write_text(
+        r"""
+\documentclass[aps,prl]{revtex4-2}
+\begin{document}
+\section{Introduction}
+We define the excitation gap $\Delta$ on a spin chain.
+\end{document}
+""",
+        encoding="utf-8",
+    )
+    rep, eff_rules = scan_paper(
+        main_tex,
+        rules_path=rules_path,
+        main_symbol_decay_words=180,
+        main_symbol_decay_sections=1,
+    )
+    ctx = rep.build_paper_context(eff_rules)
+    assert ctx.tone_rules == loaded.tone_rules
+    assert ctx.symbol_decay == SymbolDecayRules(main_words=180, main_sections=1, sm_words=800)
+    assert ctx.canonical_glossary["excitation gap"]["aliases"] == ["spectral gap", "energy gap"]
+    assert ctx.preferred_terms["spectral gap"] == "excitation gap"
+    assert ctx.approved_rephrases["spectral gap"] == "excitation gap"
+
+    # Save + reload PaperContext roundtrip & to_project_rules / merge_rules_and_context
+    ctx_file = tmp_path / "paper_context.json"
+    save_paper_context(ctx, ctx_file)
+    reloaded_ctx = load_paper_context(ctx_file)
+    assert reloaded_ctx.tone_rules == ctx.tone_rules
+    assert reloaded_ctx.symbol_decay == ctx.symbol_decay
+    assert reloaded_ctx.canonical_glossary == ctx.canonical_glossary
+    as_rules = reloaded_ctx.to_project_rules()
+    assert as_rules.preferred_terms["spectral gap"] == "excitation gap"
+
+    eff_merged, _, approved_merged = merge_rules_and_context(rules=None, context=reloaded_ctx)
+    assert eff_merged is not None
+    assert eff_merged.preferred_terms["energy gap"] == "excitation gap"
+    assert approved_merged["energy gap"] == "excitation gap"
+
+    # 3. Phase 2 guardrails automatically enforce retired canonical_glossary aliases
+    merged_forb = _merge_forbidden_terms(None, loaded, reloaded_ctx)
+    assert merged_forb is not None
+    assert "spectral gap" in merged_forb
+    assert "energy gap" in merged_forb
+
+    orig = "The spectral gap $\\Delta$ governs the spin chain."
+    cand_canonical = "The excitation gap $\\Delta$ governs the spin chain."
+    cand_retired = "The spectral gap $\\Delta$ governs the spin chain."
+
+    aud_ok = audit_draft(orig, cand_canonical, context=reloaded_ctx)
+    assert aud_ok.hard_passed is True
+    assert not any(a.code == "MISSING_TERMS" for a in aud_ok.drift_alerts)
+    assert not any(a.code == "DEPRECATED_TERM_RETAINED" for a in aud_ok.drift_alerts)
+
+    aud_ret = audit_draft(orig, cand_retired, context=reloaded_ctx)
+    assert any(a.code == "DEPRECATED_TERM_RETAINED" and "spectral gap" in a.candidate_matches for a in aud_ret.drift_alerts)
+
+
+def test_v53_concept_density_reintroduced_symbols_250w_and_2sec_without_abstract_prewarm(
+    tmp_path: Path,
+) -> None:
+    spacer_260 = " ".join(["lattice"] * 260)
+    main_tex = tmp_path / "main.tex"
+    main_tex.write_text(
+        rf"""
+\documentclass[aps,prl]{{revtex4-2}}
+\begin{{document}}
+\begin{{abstract}}
+We study a spin chain with parameters $\alpha$, $\beta$, $\gamma$, $\delta$, $\epsilon$, $\zeta$, $\eta$, and $\theta$.
+\end{{abstract}}
+\maketitle
+\section{{Section One}}
+We first define $\alpha$, $\beta$, $\gamma$, $\delta$, $\epsilon$, $\zeta$, $\eta$, and $\theta$ in a finite chain with boundary coupling and uniform interactions across the entire bulk system.
+
+{spacer_260}.
+
+\section{{Section Two}}
+Here we examine only the lattice spectrum in plain words without reusing earlier symbols.
+\begin{{equation}}
+\eta = \theta + 1 .
+\end{{equation}}
+
+\section{{Section Three}}
+We now combine $\alpha$, $\beta$, $\gamma$, $\delta$, $\epsilon$, $\zeta$, $\eta$, and $\theta$ alongside \emph{{sector twist}} (with fixed phase) in one compact result paragraph for the finite chain.
+\end{{document}}
+""",
+        encoding="utf-8",
+    )
+
+    rep, _ = scan_paper(main_tex, profile="prl_main")
+    sec1_alert = next(
+        a for a in rep.paragraph_load_alerts if a["region"] == "main" and a["section"] == "Section One"
+    )
+    # Abstract must NOT pre-warm Main: all 8 symbols are novel in Section One
+    assert sec1_alert["novel_symbols_count"] == 8
+    assert sec1_alert["reintroduced_symbols_count"] == 0
+
+    sec3_alert = next(
+        a for a in rep.paragraph_load_alerts if a["region"] == "main" and a["section"] == "Section Three"
+    )
+    # \alpha..\zeta decayed (>=250w and >=2 sections) -> reintroduced=6;
+    # \eta, \theta refreshed by display equation in Section Two (<250w and <2 sections) -> reused=2.
+    assert sec3_alert["reintroduced_symbols_count"] == 6
+    assert sec3_alert["reused_symbols_count"] == 2
+    assert sec3_alert["novel_symbols_count"] == 0
+    assert "novel_concept_load" in sec3_alert["trigger_reasons"]
+
+    # Pure >= 2 top-level section gap (< 250 words) also triggers reintroduction
+    short_sec_tex = tmp_path / "short_sec.tex"
+    short_sec_tex.write_text(
+        r"""
+\documentclass[aps,prl]{revtex4-2}
+\begin{document}
+\section{First}
+We introduce $\alpha$, $\beta$, $\gamma$, $\delta$, $\epsilon$, and $\zeta$ on a periodic spin chain with nearest-neighbor couplings across all sites in the thermodynamic limit.
+\section{Second}
+A short intermediate discussion describes the physical setup in plain English words.
+\section{Third}
+Returning directly to $\alpha$, $\beta$, $\gamma$, $\delta$, $\epsilon$, and $\zeta$ with \emph{sector twist} (holding odd parity) and (fixing open boundaries) yields the main stability bound across finite lattice sizes.
+\end{document}
+""",
+        encoding="utf-8",
+    )
+    rep_sec, _ = scan_paper(short_sec_tex, profile="prl_main")
+    third_alert = next(
+        a for a in rep_sec.paragraph_load_alerts if a["region"] == "main" and a["section"] == "Third"
+    )
+    assert third_alert["reintroduced_symbols_count"] == 6
+
 
 
 

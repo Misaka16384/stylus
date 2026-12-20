@@ -1233,8 +1233,8 @@ def check_scope_misreading_stress_test(
             "category": "readability",
             "span": f"role={role_norm or 'auto'}",
             "message": (
-                "Scope-misreading stress test: clarify the full model/symmetry class scope and pair the "
-                "abstract statement with a concrete or counter-stereotype example (e.g., `for instance`, `e.g.`)."
+                "Scope-misreading stress test: clarify the model/symmetry-class scope and add a concrete "
+                "example (e.g., `for instance`, `e.g.`) only where a skimming reader could misread the scope."
             ),
         }
     ]

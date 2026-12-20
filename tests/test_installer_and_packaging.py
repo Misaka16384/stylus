@@ -21,6 +21,7 @@ from asr.installer import (
     install_agent_integrations,
     mcp_target_path,
     resolve_packaged_reference_path,
+    resolve_packaged_reference_paths,
     resolve_packaged_skill_path,
     skill_target_path,
 )
@@ -516,6 +517,78 @@ def test_installer_copies_cli_mcp_reference_and_respects_dry_run(
     # Absent in both repo and wheel -> gracefully returns None
     monkeypatch.setattr(asr_installer, "_PACKAGED_REFERENCE_PATH", tmp_path / "also_missing.md")
     assert resolve_packaged_reference_path() is None
+    assert resolve_packaged_reference_paths() == []
+
+
+def test_installer_resolves_and_installs_all_three_references_and_pyproject_force_include(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import tomllib
+
+    # 1. Verify pyproject.toml force-include bundles all 3 references into asr/_data/references/
+    repo_root = Path(__file__).resolve().parents[1]
+    pyproject = tomllib.loads((repo_root / "pyproject.toml").read_text(encoding="utf-8"))
+    force_include = pyproject["tool"]["hatch"]["build"]["targets"]["wheel"]["force-include"]
+    expected_refs = {
+        "skills/stylus/references/cli_mcp_reference.md": "asr/_data/references/cli_mcp_reference.md",
+        "skills/stylus/references/principles.md": "asr/_data/references/principles.md",
+        "skills/stylus/references/fluency_constitution.md": "asr/_data/references/fluency_constitution.md",
+    }
+    for src_rel, dst_rel in expected_refs.items():
+        assert force_include.get(src_rel) == dst_rel
+        assert (repo_root / src_rel).is_file()
+
+    # 2. Repo resolution finds all 3 references in sorted order
+    repo_refs = resolve_packaged_reference_paths()
+    assert [p.name for p in repo_refs] == [
+        "cli_mcp_reference.md",
+        "fluency_constitution.md",
+        "principles.md",
+    ]
+
+    # 3. Missing _REPO_REFERENCE_PATH falls back cleanly to _PACKAGED_REFERENCE_PATH.parent/*.md
+    fake_pkg_dir = tmp_path / "site-packages" / "asr" / "_data" / "references"
+    fake_pkg_dir.mkdir(parents=True)
+    for fname in ("cli_mcp_reference.md", "principles.md", "fluency_constitution.md"):
+        (fake_pkg_dir / fname).write_text(f"# Packaged {fname}\n", encoding="utf-8")
+
+    monkeypatch.setattr(
+        asr_installer,
+        "_REPO_REFERENCE_PATH",
+        tmp_path / "missing_repo" / "references" / "cli_mcp_reference.md",
+    )
+    monkeypatch.setattr(
+        asr_installer,
+        "_PACKAGED_REFERENCE_PATH",
+        fake_pkg_dir / "cli_mcp_reference.md",
+    )
+    pkg_refs = resolve_packaged_reference_paths()
+    assert [p.name for p in pkg_refs] == [
+        "cli_mcp_reference.md",
+        "fluency_constitution.md",
+        "principles.md",
+    ]
+
+    # 4. Dry-run records all 3 targets without writing any file
+    home = tmp_path / "home"
+    ws = tmp_path / "ws"
+    home.mkdir()
+    ws.mkdir()
+    rep_dry = install_agent_integrations(
+        agent="claude", scope="project", workspace=ws, home_dir=home, dry_run=True
+    )
+    dry_names = sorted(Path(p).name for p in rep_dry.actions[0].extra_reference_paths)
+    assert dry_names == ["cli_mcp_reference.md", "fluency_constitution.md", "principles.md"]
+    assert list(ws.iterdir()) == []
+
+    # 5. Real install copies all 3 references/*.md cleanly
+    rep_real = install_agent_integrations(
+        agent="claude", scope="project", workspace=ws, home_dir=home
+    )
+    installed_names = sorted(Path(p).name for p in rep_real.actions[0].extra_reference_paths)
+    assert installed_names == ["cli_mcp_reference.md", "fluency_constitution.md", "principles.md"]
+    for p_str in rep_real.actions[0].extra_reference_paths:
+        assert Path(p_str).is_file()
 
 
 def test_bundled_skill_markdown_bodies_under_antigravity_truncation_limit() -> None:

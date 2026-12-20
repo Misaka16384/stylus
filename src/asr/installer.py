@@ -142,6 +142,15 @@ def resolve_packaged_reference_path() -> Path | None:
     return None
 
 
+def resolve_packaged_reference_paths() -> list[Path]:
+    """Resolve all companion `references/*.md` files (repo `skills/stylus/references/` first, then wheel `asr/_data/references/`)."""
+    if _REPO_REFERENCE_PATH.is_file():
+        return sorted(p for p in _REPO_REFERENCE_PATH.parent.glob("*.md") if p.is_file())
+    if _PACKAGED_REFERENCE_PATH.is_file():
+        return sorted(p for p in _PACKAGED_REFERENCE_PATH.parent.glob("*.md") if p.is_file())
+    return []
+
+
 def skill_target_path(agent: str, scope: str, *, home_dir: Path, workspace: Path) -> Path:
     """Return the standard `SKILL.md` install path for `(agent, scope)`."""
     if scope not in VALID_SCOPES:
@@ -452,7 +461,7 @@ def install_agent_integrations(
     setup_skill_source: Path | None = None,
     reference_source: Path | None = None,
 ) -> AgentInstallReport:
-    """Install Stylus `SKILL.md` (plus `references/cli_mcp_reference.md` and `stylus-setup/SKILL.md` when available) and optional MCP config."""
+    """Install Stylus `SKILL.md` (plus `references/*.md` and `stylus-setup/SKILL.md` when available) and optional MCP config."""
     scope_norm = scope.strip().lower()
     if scope_norm not in VALID_SCOPES:
         raise ValueError(f"Invalid --scope '{scope}'. Expected one of: {', '.join(VALID_SCOPES)}.")
@@ -477,16 +486,15 @@ def install_agent_integrations(
         else None
     )
 
-    src_reference = (
-        reference_source
-        if reference_source is not None
-        else resolve_packaged_reference_path()
-    )
-    reference_content = (
-        src_reference.read_text(encoding="utf-8")
-        if src_reference is not None and src_reference.is_file()
-        else None
-    )
+    if reference_source is not None:
+        ref_sources = [reference_source] if reference_source.is_file() else []
+    else:
+        ref_sources = resolve_packaged_reference_paths()
+    ref_payloads: list[tuple[str, str]] = [
+        (ref_p.name, ref_p.read_text(encoding="utf-8"))
+        for ref_p in ref_sources
+        if ref_p.is_file()
+    ]
 
     actions: list[AgentInstallAction] = []
     for agent_name in resolved:
@@ -523,9 +531,9 @@ def install_agent_integrations(
         s_status = _install_skill_file(s_target, skill_content, dry_run=dry_run)
 
         extra_refs: list[str] = []
-        if reference_content is not None and src_reference is not None:
-            ref_target = s_target.parent / "references" / src_reference.name
-            _install_skill_file(ref_target, reference_content, dry_run=dry_run)
+        for ref_name, ref_content in ref_payloads:
+            ref_target = s_target.parent / "references" / ref_name
+            _install_skill_file(ref_target, ref_content, dry_run=dry_run)
             extra_refs.append(str(ref_target))
 
         extra_skills: list[str] = []
