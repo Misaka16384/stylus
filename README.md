@@ -3,7 +3,7 @@
 > **Whole-Manuscript LaTeX Readability Reviewer & Fidelity-Tiered Style-First Drafting Engine for Theoretical Physics**
 > Powered by **Comet 4.0** (*COndensed Matter Exposition Transformer*) — **`Comet-4.0-L-12B`** (PRL) & **`Comet-4.0-B-12B`** (PRB/PRX)
 
-[![Release](https://img.shields.io/badge/release-v5.3.0-blue)](https://github.com/Misaka16384/stylus/releases/latest)
+[![Release](https://img.shields.io/badge/release-v5.3.1-blue)](https://github.com/Misaka16384/stylus/releases/latest)
 [![License](https://img.shields.io/badge/license-Apache--2.0-green)](LICENSE)
 [![Python](https://img.shields.io/badge/python-%3E%3D3.11-blue)](#installation--agent-plugin-setup)
 [![Platforms](https://img.shields.io/badge/platform-Windows%20%7C%20macOS%20%7C%20Linux-lightgrey)](#local-serving-quickstart-llama-server-multi-lora)
@@ -34,9 +34,9 @@ After installing the plugin (reload/restart the Antigravity App once so **Stylus
 > [!IMPORTANT]
 > **Installing via an AI Coding Agent / Subagent?** Follow these 4 rules so you always install the latest plugin release (not old cached code or the weights-only tag):
 > 1. **Prefer the host agent's native plugin command above** (e.g., in Antigravity run `agy plugin install https://github.com/Misaka16384/stylus`) rather than running interactive `stylus setup` (which prompts on stdin and writes loose `skills/` + `mcp_config.json` files unless `--native-plugin` is passed).
-> 2. **Always install Stylus CODE from `main` or the latest release (`v5.3.0`) — NEVER `git checkout v5.0.0`!** GitHub Release `v5.0.0` is strictly the **shared Comet 4.0 weights archive** (`.gguf` LoRAs have not changed since `v5.0.0`, so newer `v5.1.x`–`v5.3.x` code releases intentionally attach 0 duplicate GGUF binaries).
-> 3. **Bypass stale `uv` caches on upgrades:** use `uvx --refresh --from "git+https://github.com/Misaka16384/stylus.git" ...` or `uv tool install --force --reinstall "git+https://github.com/Misaka16384/stylus.git"`.
-> 4. **Verify version before finishing:** confirm `agy plugin list` reports `stylus (enabled, 5.3.0)` and/or `stylus --version` reports `Stylus 5.3.0`.
+> 2. **Always install Stylus CODE from `main` or the latest release (`v5.3.1`) — NEVER `git checkout v5.0.0`!** GitHub Release `v5.0.0` is strictly the **shared Comet 4.0 weights archive** (`.gguf` LoRAs have not changed since `v5.0.0`, so newer `v5.1.x`–`v5.3.x` code releases intentionally attach 0 duplicate GGUF binaries).
+> 3. **Bypass stale `uv` caches on upgrades:** run `stylus upgrade` (or `uvx --refresh --from "git+https://github.com/Misaka16384/stylus.git" stylus upgrade` / `uv tool install --force --reinstall "git+https://github.com/Misaka16384/stylus.git"`).
+> 4. **Verify version before finishing:** confirm `agy plugin list` reports `stylus (enabled, 5.3.1)` and/or `stylus --version` reports `Stylus 5.3.1`.
 
 ### Step 2 — Pick your Compute Path
 
@@ -142,8 +142,13 @@ Install (or force-upgrade) globally as a `uv` tool from `main` (works from any m
 
 ```bash
 uv tool install --force --reinstall "git+https://github.com/Misaka16384/stylus.git"
-stylus --version   # Stylus 5.3.0 (Comet-4.0-L-12B / Comet-4.0-B-12B)
+stylus --version   # Stylus 5.3.1 (Comet-4.0-L-12B / Comet-4.0-B-12B)
 stylus --help
+
+# One-command cross-platform & multi-agent upgrade (CLI + uvx cache + native plugins + loose skills; preserves Comet weights & GPU config):
+stylus upgrade --check    # check GitHub Releases without modifying anything
+stylus upgrade --dry-run  # preview every planned upgrade step
+stylus upgrade            # upgrade everything detected on this machine
 ```
 
 Or clone the repository (recommended if you want local `models/`, custom `configs/styles.yaml`, or tests):
@@ -189,7 +194,7 @@ Zero-clone MCP JSON config (paste into **Claude Code, Cursor, Antigravity, Codex
 
 ### 4. Antigravity Install & Windows Troubleshooting
 
-1. **Windows Safe Upgrade Sequence (preventing `stylus-mcp.exe` folder-lock errors):** On Windows, the running `stylus-mcp.exe` process holds the plugin directory as its current working directory (`cwd`), which can cause in-place `agy plugin uninstall` / reinstall to fail with `Access is denied`. Always disable first so `stylus-mcp` exits cleanly:
+1. **One-Command Safe Upgrade (`stylus upgrade`) & Windows Lock Prevention:** Run **`stylus upgrade`** (works across Windows, macOS, and Linux for Antigravity, Claude Code, Gemini CLI, Codex, Cursor, Copilot, Windsurf, OpenCode, and `uv tool`/`uvx` — local Comet weights & `config.json` are preserved; `detect-env` also runs a 24h-cached, offline-safe update check that can be muted with `STYLUS_NO_UPDATE_CHECK=1`). On Windows, `stylus upgrade` updates clean Git-backed plugin checkouts in-place (`git merge --ff-only`) to avoid `stylus-mcp.exe` folder locks, and falls back to the safe disable sequence below if needed:
    ```powershell
    agy plugin disable stylus
    # Wait ~2s for stylus-mcp to exit (or close Antigravity), then:
@@ -215,7 +220,7 @@ Zero-clone MCP JSON config (paste into **Claude Code, Cursor, Antigravity, Codex
 
 ## Comet 4.0 Model Weights (Weights Archive on `v5.0.0`)
 
-> **Code vs. Weights Versioning:** Always install Stylus **code/plugin** from `main` or the [latest release (`v5.3.0`)](https://github.com/Misaka16384/stylus/releases/latest) — **never** check out tag `v5.0.0` for the CLI/plugin. The Comet 4.0 LoRA `.gguf` binaries have not changed since `v5.0.0` and stay hosted on `v5.0.0` as the shared weights archive.
+> **Code vs. Weights Versioning:** Always install Stylus **code/plugin** from `main` or the [latest release (`v5.3.1`)](https://github.com/Misaka16384/stylus/releases/latest) — **never** check out tag `v5.0.0` for the CLI/plugin. The Comet 4.0 LoRA `.gguf` binaries have not changed since `v5.0.0` and stay hosted on `v5.0.0` as the shared weights archive.
 
 **Comet 4.0** (*COndensed Matter Exposition Transformer*) consists of lightweight `r=16` `f16` GGUF LoRA adapters trained on **`google/gemma-4-12B` Base** (**Apache-2.0 — Base ONLY, never `-it`!**) with Dimension-0 premise-fidelity RLAIF, prose-only punctuation alignment, and native `### PREV_END` cross-paragraph continuity, verified across 270 strict double-blind A/B items against `Comet-3.7-L` / `Comet-3.6-B`:
 

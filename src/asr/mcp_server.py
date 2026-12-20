@@ -200,8 +200,9 @@ def build_mcp_server(config_path: Path | None = None):
     async def detect_environment(
         workspace_dir: str = ".",
         check_server: bool = True,
+        check_updates: bool | None = None,
     ) -> str:
-        """Detect Stylus workspace mode (`draft_only` | `physanchor_static` | `physanchor_full`), `.asr-rules.yaml`, PDF renderer, and Comet inference server status."""
+        """Detect Stylus workspace mode (`draft_only` | `physanchor_static` | `physanchor_full`), `.asr-rules.yaml`, PDF renderer, Comet inference server status, and 24h-cached Stylus release updates."""
         ws = Path(workspace_dir)
         if not ws.exists():
             _fail(f"Workspace path not found: {workspace_dir}")
@@ -211,6 +212,7 @@ def build_mcp_server(config_path: Path | None = None):
                 workspace_dir,
                 config_path=resolved_config_path,
                 check_server=check_server,
+                check_updates=check_updates,
             )
         except (OSError, ValueError, RuntimeError) as exc:
             _fail(f"Failed to detect environment: {exc}")

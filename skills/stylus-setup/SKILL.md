@@ -1,7 +1,7 @@
 ---
 name: stylus-setup
 description: >-
-  First-time onboarding and hardware triage for Stylus (v5.3.0): detect OS,
+  First-time onboarding and hardware triage for Stylus (v5.3.1): detect OS,
   GPU vendor/VRAM (NVIDIA CUDA, AMD/Intel Vulkan) or Apple Silicon RAM, llama-server
   devices & persistent calibrated config, Colab CLI, and installed coding agents; clarify
   that Phase 1 whole-manuscript review needs zero GPU; and guide the user step-by-step to
@@ -10,7 +10,7 @@ description: >-
 license: Apache-2.0
 compatibility: Requires Python >=3.11 and uv (or pip) for stylus CLI / stylus-mcp.
 ---
-# Stylus Setup (v5.3.0) — First-Time Onboarding & Hardware Triage
+# Stylus Setup (v5.3.1) — First-Time Onboarding & Hardware Triage
 
 Guide a first-time Stylus user from zero to productive in under a minute. Always detect the local environment first, lead with zero-GPU immediate value, and recommend the single best compute path for their hardware without dumping every backend at once.
 
@@ -31,7 +31,7 @@ Inspect and summarize the detected state in 3–5 concise bullets:
 1. **Platform & Hardware:** `os_name`, `arch`, `gpu_name`, `gpu_vendor` (`nvidia` CUDA / `amd`·`intel` Vulkan / `apple` Metal), `gpu_vram_gb`, `system_ram_gb`, `llama_devices` (from `llama-server --list-devices`).
 2. **Local Runtime, Persistent Config & Weights:** `llama_server_path` *(plus vendor-tailored `llama_install_hint` if missing)*, `user_config_path`, `calibrated_device`, `calibrated_ngl`, and `local_models` (`base_gguf`, `prl_lora`, `prb_lora` — auto-resolved across workspaces from persistent config).
 3. **Phase-1 Readiness, Cloud CLI & Live Server:** `phase1_ready` *(always `true`)*, `colab_cli_path`, `server_reachable`, and `serving_backend`.
-4. **Auto-Recommendation:** `recommended_backend` (`local_gpu_12gb`, `local_gpu_8gb`, `apple_silicon_24gb`, `apple_silicon_16gb`, `colab`, or `colab_or_hf_space`), `recommended_quant` (`Q4_K_M` or `IQ4_XS`), and `recommended_preset` (`12gb`, `8gb`, `default`, `apple-16gb`, or `cpu`).
+4. **Auto-Recommendation & Updates:** `recommended_backend` (`local_gpu_12gb`, `local_gpu_8gb`, `apple_silicon_24gb`, `apple_silicon_16gb`, `colab`, or `colab_or_hf_space`), `recommended_quant` (`Q4_K_M` or `IQ4_XS`), `recommended_preset` (`12gb`, `8gb`, `default`, `apple-16gb`, `cpu`), and 24h-cached release check (`stylus_version`, `latest_version`, `update_available`, `upgrade_command`). If `update_available: true`, offer `stylus upgrade` (preserves Comet weights & GPU calibration).
 
 If `server_reachable` is already `true` with both Comet LoRAs loaded, congratulate the user—Stylus is fully ready for both Phase 1 and Phase 2 via `/stylus` (`skills/stylus/SKILL.md`).
 
@@ -120,7 +120,8 @@ Best when the user has no qualifying local GPU and has a **Google AI Pro / Ultra
 
 ## Step 4 — Install or Upgrade Stylus in Coding Agents (Optional)
 
-- **Google Antigravity:** `agy plugin install https://github.com/Misaka16384/stylus` *(reload or restart the Antigravity App once for Stylus to appear in Customizations -> Installed; skills & MCP tools work immediately in new turns. On Windows upgrades, run `agy plugin disable stylus`, wait ~2s for `stylus-mcp.exe` to exit, then `agy plugin uninstall stylus` and `agy plugin install ...`.)*
+- **1-Command Cross-Platform & Multi-Agent Upgrade:** Run `stylus upgrade` (or `uvx --refresh --from "git+https://github.com/Misaka16384/stylus.git" stylus upgrade`; add `--check` or `--dry-run` to preview). Automatically updates `uv tool` CLI, refreshes `uvx` cache, upgrades detected native plugins (Antigravity in-place `git pull` or safe `disable -> uninstall -> install`, Claude Code, Gemini CLI, Codex), and refreshes loose skills (`Cursor`/`Copilot`/`Windsurf`/`OpenCode`) while preserving Comet 4.0 weights & `config.json`.
+- **Google Antigravity:** `agy plugin install https://github.com/Misaka16384/stylus` *(reload or restart the Antigravity App once for Stylus to appear in Customizations -> Installed; skills & MCP tools work immediately in new turns. On Windows upgrades, prefer `stylus upgrade` or run `agy plugin disable stylus`, wait ~2s for `stylus-mcp.exe` to exit, then `agy plugin uninstall stylus` and `agy plugin install ...`.)*
 - **Claude Code:** `claude plugin marketplace add Misaka16384/stylus && claude plugin install stylus@stylus-plugins`
 - **OpenAI Codex:** `codex plugin marketplace add Misaka16384/stylus`
 - **Gemini CLI:** `gemini extensions install https://github.com/Misaka16384/stylus`

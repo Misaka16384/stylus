@@ -24,6 +24,7 @@ from typing import Any
 
 import httpx
 
+from asr import __version__
 from asr.calibration import list_llama_devices
 from asr.colab import detect_colab_cli
 from asr.config import (
@@ -35,6 +36,7 @@ from asr.config import (
 from asr.hf_space import DEFAULT_API_NAME, normalize_space_url
 from asr.pdf_render import detect_pdf_renderer
 from asr.rules import find_project_rules
+from asr.updater import check_for_update
 from asr.user_config import UserConfig, load_user_config_with_source
 
 _PCI_VENDOR_MAP: dict[int, str] = {
@@ -85,6 +87,12 @@ class EnvReport:
     calibrated_ngl: int | None = None
     preferred_backend: str | None = None
     llama_devices: list[dict[str, Any]] = field(default_factory=list)
+    stylus_version: str = __version__
+    latest_version: str | None = None
+    update_available: bool = False
+    update_release_url: str | None = None
+    upgrade_command: str = ""
+    update_check_source: str = "disabled"
 
     def __post_init__(self) -> None:
         if not self.os_name and self.platform_os:
@@ -1013,6 +1021,7 @@ def detect_environment(
     config_path: Path | str | None = None,
     check_server: bool = True,
     server_timeout: float = 2.0,
+    check_updates: bool | None = None,
 ) -> EnvReport:
     """Detect workspace PhysAnchor availability, host platform/backend, and inference server status."""
     ws_path = Path(workspace_dir).resolve()
@@ -1204,6 +1213,33 @@ def detect_environment(
     else:
         notes.append("Skipped inference server health check (check_server=False).")
 
+    # Throttled (24h cached) non-blocking release check; skipped under pytest unless explicitly requested.
+    run_upd_check = (
+        (not bool(os.environ.get("PYTEST_CURRENT_TEST")))
+        if check_updates is None
+        else bool(check_updates)
+    )
+    if run_upd_check:
+        upd = check_for_update(current_version=__version__)
+        latest_version = upd.latest_version
+        update_available = upd.update_available
+        update_release_url = upd.release_url
+        upgrade_command = upd.upgrade_command
+        update_check_source = upd.source
+        if upd.update_available and upd.latest_version:
+            rel_hint = f" ({upd.release_url})" if upd.release_url else ""
+            notes.append(
+                f"Stylus update available: {__version__} -> {upd.latest_version}{rel_hint}. "
+                f"Run `{upd.upgrade_command}` to upgrade CLI, plugins, and skills "
+                "(local Comet weights and GPU calibration are preserved)."
+            )
+    else:
+        latest_version = None
+        update_available = False
+        update_release_url = None
+        upgrade_command = "stylus upgrade"
+        update_check_source = "disabled"
+
     return EnvReport(
         mode=mode,
         workspace_dir=str(ws_path),
@@ -1239,6 +1275,12 @@ def detect_environment(
         calibrated_ngl=calibrated_ngl,
         preferred_backend=preferred_backend,
         llama_devices=llama_devices,
+        stylus_version=__version__,
+        latest_version=latest_version,
+        update_available=update_available,
+        update_release_url=update_release_url,
+        upgrade_command=upgrade_command,
+        update_check_source=update_check_source,
     )
 
 
@@ -1246,6 +1288,13 @@ def format_environment_human(report: EnvReport, *, check_server: bool = True) ->
     """Format `EnvReport` concisely for interactive CLI users (`stylus detect-env --no-json`)."""
     lines: list[str] = []
     serving_backend = getattr(report, "serving_backend", "llama_server")
+    lines.append(f"stylus: {getattr(report, 'stylus_version', __version__)}")
+    if getattr(report, "update_available", False) and getattr(report, "latest_version", None):
+        cmd_hint = getattr(report, "upgrade_command", "stylus upgrade") or "stylus upgrade"
+        lines.append(
+            f"update available: {getattr(report, 'stylus_version', __version__)} -> {report.latest_version} "
+            f"(run `{cmd_hint}`)"
+        )
     lines.append(f"mode: {report.mode}")
     lines.append(f"workspace: {report.workspace_dir}")
     if report.platform_os or report.arch:

@@ -82,6 +82,11 @@ from asr.setup_wizard import (
     format_setup_report_human,
     run_setup_wizard,
 )
+from asr.updater import (
+    VALID_UPGRADE_CHANNELS,
+    format_upgrade_report_human,
+    run_upgrade,
+)
 from asr.user_config import load_user_config
 from asr.validator import validate_candidate
 
@@ -820,6 +825,13 @@ def detect_env_cmd(
             help="Probe configured inference server health and loaded Comet LoRA adapters.",
         ),
     ] = True,
+    check_updates: Annotated[
+        Optional[bool],
+        typer.Option(
+            "--check-updates/--no-check-updates",
+            help="Check GitHub Releases for newer Stylus versions (24h cached; set STYLUS_NO_UPDATE_CHECK=1 to disable).",
+        ),
+    ] = None,
     as_json: Annotated[
         bool,
         typer.Option("--json/--no-json", help="Emit JSON report (default) or concise human-readable summary."),
@@ -835,6 +847,7 @@ def detect_env_cmd(
         workspace,
         config_path=config_path,
         check_server=check_server,
+        check_updates=check_updates,
     )
     if as_json:
         typer.echo(json.dumps(report.to_dict(), indent=2, ensure_ascii=False))
@@ -2886,6 +2899,123 @@ def install_agent_cmd(
         typer.echo(json.dumps(report.to_dict(), indent=2, ensure_ascii=False))
     else:
         typer.echo(format_install_report_human(report))
+
+
+@app.command("upgrade", rich_help_panel=PANEL_SERVING)
+def upgrade_cmd(
+    check_only: Annotated[
+        bool,
+        typer.Option(
+            "--check",
+            help="Check GitHub Releases for a newer Stylus version without modifying anything.",
+        ),
+    ] = False,
+    dry_run: Annotated[
+        bool,
+        typer.Option(
+            "--dry-run",
+            help="Preview planned CLI, native plugin, and loose-skill upgrade steps without executing them.",
+        ),
+    ] = False,
+    channel: Annotated[
+        str,
+        typer.Option(
+            "--channel",
+            help="Release channel: stable (latest GitHub Release tag, default) | main (bleeding-edge main branch).",
+        ),
+    ] = "stable",
+    agent: Annotated[
+        str,
+        typer.Option(
+            "--agent",
+            "-a",
+            help=(
+                "Agents/plugins to refresh: auto (only already-installed plugins/skills, default) | "
+                "none | antigravity | claude | gemini | codex | cursor | copilot | windsurf | opencode | generic | all."
+            ),
+        ),
+    ] = "auto",
+    scope: Annotated[
+        str,
+        typer.Option(
+            "--scope",
+            "-s",
+            help="Plugin/skill scope: user (default) | project (inside --workspace).",
+        ),
+    ] = "user",
+    workspace: Annotated[
+        Path,
+        typer.Option(
+            "--workspace",
+            "-w",
+            help="Workspace directory when --scope project is used (default: '.').",
+        ),
+    ] = Path("."),
+    skip_cli: Annotated[
+        bool,
+        typer.Option(
+            "--skip-cli",
+            help="Skip upgrading the global `uv tool` CLI / `uvx` cache (refresh plugins/skills only).",
+        ),
+    ] = False,
+    skip_plugins: Annotated[
+        bool,
+        typer.Option(
+            "--skip-plugins",
+            help="Skip refreshing native agent plugins and loose skills (upgrade CLI/runtime only).",
+        ),
+    ] = False,
+    force: Annotated[
+        bool,
+        typer.Option(
+            "--force",
+            help="Run upgrade/re-sync steps even when already on the latest release (never clobbers dirty git checkouts).",
+        ),
+    ] = False,
+    as_json: Annotated[
+        bool,
+        typer.Option("--json/--no-json", help="Emit structured JSON report or concise human-readable summary."),
+    ] = False,
+) -> None:
+    """Check for updates and upgrade Stylus CLI, native agent plugins, and loose skills (preserves Comet weights & GPU config)."""
+    chan_norm = channel.strip().lower()
+    if chan_norm not in VALID_UPGRADE_CHANNELS:
+        valid = ", ".join(VALID_UPGRADE_CHANNELS)
+        typer.echo(f"Error: invalid --channel '{channel}'. Expected one of: {valid}.", err=True)
+        raise typer.Exit(code=2)
+
+    scope_norm = scope.strip().lower()
+    if scope_norm not in VALID_SCOPES:
+        valid = ", ".join(VALID_SCOPES)
+        typer.echo(f"Error: invalid --scope '{scope}'. Expected one of: {valid}.", err=True)
+        raise typer.Exit(code=2)
+
+    try:
+        report = run_upgrade(
+            channel=chan_norm,
+            agent=agent,
+            scope=scope_norm,
+            workspace=workspace,
+            check_only=check_only,
+            dry_run=dry_run,
+            force=force,
+            skip_cli=skip_cli,
+            skip_plugins=skip_plugins,
+        )
+    except ValueError as exc:
+        typer.echo(f"Error: {exc}", err=True)
+        raise typer.Exit(code=2)
+    except OSError as exc:
+        typer.echo(f"Error: upgrade failed: {exc}", err=True)
+        raise typer.Exit(code=1)
+
+    if as_json:
+        typer.echo(json.dumps(report.to_dict(), indent=2, ensure_ascii=False))
+    else:
+        typer.echo(format_upgrade_report_human(report))
+
+    if not report.ok:
+        raise typer.Exit(code=1)
 
 
 @app.command("download-models", rich_help_panel=PANEL_SERVING)

@@ -1,4 +1,4 @@
-# Stylus v5.3.0 — Extended CLI, MCP & Protocol Reference
+# Stylus v5.3.1 — Extended CLI, MCP & Protocol Reference
 
 Companion reference for [`../SKILL.md`](../SKILL.md) (kept external so `SKILL.md` stays well under agent 24 KB context limits). See also [`principles.md`](principles.md) for the six positive writing principles (`P1`–`P6`) and [`fluency_constitution.md`](fluency_constitution.md) for Phase 2 Step 2 candidate selection. Every `stylus` / `stylus-mcp` invocation also works identically under the legacy `asr` / `asr-mcp` aliases.
 
@@ -7,8 +7,8 @@ Companion reference for [`../SKILL.md`](../SKILL.md) (kept external so `SKILL.md
 ## 1. Environment Detection, Persistent Config & Serving (`detect_environment` / `stylus serve`)
 
 ```text
-CLI: stylus detect-env [WORKSPACE] [--no-check-server] [--json | --no-json]
-MCP: detect_environment(workspace_dir=".", check_server=True)
+CLI: stylus detect-env [WORKSPACE] [--no-check-server] [--no-check-updates] [--json | --no-json]
+MCP: detect_environment(workspace_dir=".", check_server=True, check_updates=None)
 ```
 
 Key returned JSON fields:
@@ -31,6 +31,7 @@ Key returned JSON fields:
 | `server_reachable`, `serving_backend` | Live reachability of configured `llama_server`, `openai_compat`, or `hf_space` endpoint |
 | `recommended_backend` | `local_gpu_12gb`, `local_gpu_8gb`, `apple_silicon_24gb`, `apple_silicon_16gb`, `colab`, or `colab_or_hf_space` |
 | `recommended_quant`, `recommended_preset` | Base GGUF quant (`Q4_K_M` or `IQ4_XS`) and `serve-cmd` preset (`12gb`, `8gb`, `default`, `apple-16gb`, `cpu`) |
+| `stylus_version`, `latest_version`, `update_available`, `update_release_url`, `upgrade_command`, `update_check_source` | 24h-cached GitHub Releases version check (stored in `update_check.json` beside `config.json`; offline-safe; disable via `STYLUS_NO_UPDATE_CHECK=1` or `--no-check-updates`) |
 
 ### Persistent User/Plugin Config, Active Calibration & 1-Command `stylus serve`
 
@@ -48,11 +49,18 @@ Key returned JSON fields:
 - Defaults to fast datacenter download of SHA-256-verified official `v5.0.0` Comet 4.0 LoRAs on Colab (local upload only when `--prl-lora` / `--prb-lora` are explicitly passed).
 - `stylus colab-serve tunnel --transport auto|ssh|exec_bridge`: in `auto` mode probes OpenSSH `ProxyCommand` (`colab ssh --proxy-mode`) and automatically falls back to a private loopback `exec_bridge` HTTP forwarder (`127.0.0.1:8080` → Colab `127.0.0.1:18080`) when SSH returns HTTP 403.
 
-### Native Plugin Awareness & Windows Antigravity Safe Upgrade
+### Native Plugin Awareness & 1-Command Cross-Platform Upgrade (`stylus upgrade`)
 
 When running `stylus setup` or `stylus install-agent`, Stylus checks for existing native plugin installs (Google Antigravity `~/.gemini/config/plugins/stylus` or `<ws>/.agents/plugins/stylus`, Claude Code `~/.claude/plugins/`, OpenAI Codex `~/.codex/plugins/`, Gemini CLI `~/.gemini/extensions/stylus/`). When present, Stylus skips writing duplicate loose `SKILL.md` / `references/` / MCP config files and reports `skill_status: "managed_by_native_plugin"` and `mcp_status: "managed_by_native_plugin"` alongside `native_plugin_path` (pass `--force` only to intentionally override).
 
-- **Windows Antigravity Safe Upgrade:** Because `stylus-mcp.exe` holds the plugin directory as `cwd`, disable before uninstalling: `agy plugin disable stylus` → wait ~2s → `agy plugin uninstall stylus` → `agy plugin install https://github.com/Misaka16384/stylus`. Reload/restart the Antigravity App once for Stylus to appear in Customizations -> Installed (skills & MCP tools work immediately in new turns).
+```text
+CLI: stylus upgrade [--check] [--dry-run] [--channel stable|main] [--agent auto|none|...]
+                    [--scope user|project] [--workspace DIR] [--skip-cli] [--skip-plugins]
+                    [--force] [--json | --no-json]
+```
+
+- **Cross-Platform & Multi-Agent:** Upgrades global `uv tool` CLI (pinned to latest release tag on `--channel stable`), refreshes `uvx` cache for `.mcp.json`/`mcp.json`, updates detected native plugins (Antigravity clean Git checkouts via in-place `git fetch --tags && git merge --ff-only` to bypass Windows `stylus-mcp.exe` folder locks, non-Git installs via `agy plugin disable -> uninstall -> install -> enable` with Windows TLS/lock retries; Claude Code via `claude plugin update stylus@stylus-plugins`; Gemini CLI via `gemini extensions update stylus`; Codex via Git pull or marketplace hint), and refreshes loose skills (`Cursor`/`Copilot`/`Windsurf`/`OpenCode`/`Generic`) without touching existing MCP configs, local Comet 4.0 weights, or calibrated `config.json`.
+- **Safe opt-out / offline:** Set `STYLUS_NO_UPDATE_CHECK=1` to disable automatic 24h update checks in `detect-env`. Never overwrites a dirty git plugin checkout.
 
 ---
 

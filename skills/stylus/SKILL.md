@@ -1,7 +1,7 @@
 ---
 name: stylus
 description: >-
-  Stylus (v5.3.0) — Review, restructure, and draft theoretical physics LaTeX manuscripts
+  Stylus (v5.3.1) — Review, restructure, and draft theoretical physics LaTeX manuscripts
   guided by 6 positive writing principles (P1-P6), Pre-Phase 1.5 Reader-Path & Simulated
   Human-Reader audit, standalone glossary/domain screening, Layer V1+V2 PDF legibility,
   compile-loop verification, and fidelity-tiered PRL/PRB/PRX prose with ### PREV_END
@@ -9,7 +9,7 @@ description: >-
 license: Apache-2.0
 compatibility: Requires Python >=3.11 and uv (or pip) for stylus CLI / stylus-mcp.
 ---
-# Stylus (v5.3.0) — Upstream Agent Protocol (Comet-4.0-L-12B & Comet-4.0-B-12B)
+# Stylus (v5.3.1) — Upstream Agent Protocol (Comet-4.0-L-12B & Comet-4.0-B-12B)
 
 You are the **Brain** (`P1`–`P6` positive writing principles, Reader-Path planning, Main+Appendix+SM visibility review, PDF/figure review, Phase 1.5 causality & register gate, lossless Skeleton IR with `[[...]]` locks, Fluency-guided Tier-0 selection, guided redraft, claim audit, compile-loop gate).
 The deterministic `stylus` CLI / `stylus-mcp` server (**13 tools**; legacy aliases `asr` / `asr-mcp`) is the **Guardrail**.
@@ -45,7 +45,8 @@ Local `llama-server` (or Colab / HF Space) + **Comet 4.0** (`google/gemma-4-12B`
 ## Step 0: Auto-Detect Environment (`stylus detect-env`) [MANDATORY]
 
 - **CLI / MCP:** `stylus detect-env [WORKSPACE]` / `detect_environment(workspace_dir=".", check_server=True)` *(flags in [references/cli_mcp_reference.md](references/cli_mcp_reference.md))*.
-- Inspect `mode` (`draft_only` | `physanchor_static` | `physanchor_full`), `project_rules_path`, `pdf_renderer`, GPU/calibration (`gpu_vendor`, `gpu_vram_gb`, `calibrated_device`, `calibrated_ngl`, `local_models`, `server_reachable`, `recommended_backend`/`_preset`).
+- Inspect `mode` (`draft_only` | `physanchor_static` | `physanchor_full`), `project_rules_path`, `pdf_renderer`, GPU/calibration (`gpu_vendor`, `gpu_vram_gb`, `calibrated_device`, `calibrated_ngl`, `local_models`, `server_reachable`, `recommended_backend`/`_preset`), and 24h-cached release updates (`update_available`, `latest_version`, `upgrade_command`).
+- **If `update_available: true`:** Briefly mention `latest_version` and offer to run `upgrade_command` (`stylus upgrade`) after user approval (local Comet weights & GPU config are untouched).
 - **If `server_reachable: false`:** Never silently write raw journal prose without Comet. Run zero-GPU Phase 1 (`scan-paper`, `render-pages`, `check-build`, `audit`/`lint`) now and direct the user to `/stylus-setup` (`skills/stylus-setup/SKILL.md`) for Local GPU/Mac (`stylus setup` -> `stylus serve`), Colab (`stylus colab-serve`), or HF Spaces (`--backend hf_space`).
 
 ---
@@ -165,7 +166,7 @@ Compare **Phase-1.5-clean original** vs candidate (**re-run after any repair**; 
 
 | Step | CLI (`stylus`) | MCP Tool (`stylus-mcp`) |
 |---|---|---|
-| Setup & serve | `stylus setup` / `serve` / `colab-serve` | *(CLI; or `/stylus-setup`)* |
+| Setup & serve | `stylus setup` / `upgrade` / `serve` / `colab-serve` | *(CLI; or `/stylus-setup`)* |
 | Step 0 Env | `stylus detect-env [WORKSPACE]` | `detect_environment` |
 | Styles | `stylus styles [--json]` | `list_styles` |
 | Phase 1 / Step 4 Scan | `stylus scan-paper main.tex [--sm ...] --export-context ...` | `scan_latex_paper` |
