@@ -416,6 +416,7 @@ class PaperScanReport:
     terminology_duplicate_clues: list[dict[str, Any]] = field(default_factory=list)
     non_standard_glossary: list[dict[str, Any]] = field(default_factory=list)
     non_physics_domain_clues: list[dict[str, Any]] = field(default_factory=list)
+    unexplained_specialist_terms: list[dict[str, Any]] = field(default_factory=list)
     skim_view: dict[str, Any] = field(default_factory=dict)
     reader_path_clues: dict[str, Any] = field(default_factory=dict)
     # Summary
@@ -3776,6 +3777,7 @@ def scan_paper(
     terminology_duplicate_clues = list(glossary_res.get("terminology_duplicate_clues", []))
     non_standard_glossary = list(glossary_res.get("non_standard_glossary", []))
     non_physics_domain_clues = list(glossary_res.get("non_physics_domain_clues", []))
+    unexplained_specialist_terms = list(glossary_res.get("unexplained_specialist_terms", []))
     glossary_counts = glossary_res.get("counts") or {}
 
     skim_view = build_skim_view(
@@ -3852,6 +3854,9 @@ def scan_paper(
     )
     struct_summary["non_physics_domain_counts"] = dict(
         glossary_counts.get("non_physics_domain_counts", {})
+    )
+    struct_summary["total_unexplained_specialist_terms"] = int(
+        glossary_counts.get("total_unexplained_specialist_terms", len(unexplained_specialist_terms))
     )
     struct_summary["total_skim_view_entries"] = int(
         skim_view.get("total_entries", len(skim_view.get("entries") or ()))
@@ -4005,6 +4010,7 @@ def scan_paper(
         terminology_duplicate_clues=terminology_duplicate_clues,
         non_standard_glossary=non_standard_glossary,
         non_physics_domain_clues=non_physics_domain_clues,
+        unexplained_specialist_terms=unexplained_specialist_terms,
         skim_view=skim_view,
         reader_path_clues=reader_path_clues,
         total_word_counts=word_counts,

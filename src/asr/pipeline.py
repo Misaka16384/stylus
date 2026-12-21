@@ -12,9 +12,13 @@ import time
 from dataclasses import asdict, dataclass, field
 
 from asr.audit import (
+    FIDELITY_BLOCKING_ALERT_CODES,
     HIGH_RISK_ALERT_CODES,
     evaluate_candidate_drift,
     extract_mandatory_premises,
+    extract_term_glosses,
+    has_prose_qualifier_equivalence_family,
+    is_gloss_preserved_in_prose,
     is_prose_qualifier_present,
 )
 from asr.backend import (
@@ -255,14 +259,79 @@ def _check_auto_locked_prose(text: str, terms: list[str]) -> list[str]:
     return [t for t in terms if not is_prose_qualifier_present(t, text, is_clean_prose=False)]
 
 
-def _check_structured_premises(text: str, items: list[str]) -> list[str]:
-    """Return structured/math must-preserve items absent from `text`."""
+def _identify_gloss_premises(
+    items: list[str],
+    *,
+    original: str | None = None,
+    skeleton: str | None = None,
+) -> set[str]:
+    """Return lowercased premise strings in `items` known to be author term glosses."""
+    if not items:
+        return set()
+    known_glosses: set[str] = set()
+    for src in (original, skeleton):
+        if src and src.strip():
+            for gl in extract_term_glosses(src):
+                known_glosses.add(re.sub(r"\s+", " ", gl.gloss.strip()).lower())
+    matched: set[str] = set()
+    for raw in items:
+        norm = re.sub(r"\s+", " ", raw.strip()).lower()
+        if not norm:
+            continue
+        if norm in known_glosses or bool(extract_term_glosses(raw)):
+            matched.add(norm)
+    return matched
+
+
+def _check_structured_premises(
+    text: str,
+    items: list[str],
+    *,
+    gloss_items_lower: set[str] | None = None,
+) -> list[str]:
+    """Return structured/math must-preserve items absent from `text`.
+
+    Short non-gloss prose qualifiers (<= 3 words) require exact matching, whereas known
+    author term glosses (any length, including `normal (ultraweakly continuous)` or
+    `ultraweakly continuous`) and multi-word explanatory clauses (>= 4 alphabetic words)
+    also accept smooth appositive rephrasing that preserves their core defining stems
+    (and any embedded math entities).
+    """
     missing: list[str] = []
+    gloss_set = gloss_items_lower or set()
     for item in items:
+        item_norm = re.sub(r"\s+", " ", item.strip()).lower()
+        is_known_gloss = item_norm in gloss_set
         if _is_pure_prose_term(item):
-            if not check_forbidden_terms(text, [item]):
-                missing.append(item)
-        elif not _premise_present_in_chunk(item, text):
+            if check_forbidden_terms(text, [item]) or is_prose_qualifier_present(
+                item, text, is_clean_prose=False
+            ):
+                continue
+            item_words = re.findall(r"[A-Za-z]{2,}", item)
+            if (is_known_gloss or len(item_words) >= 4) and is_gloss_preserved_in_prose(item, text):
+                continue
+            missing.append(item)
+        else:
+            if _premise_present_in_chunk(item, text):
+                continue
+            # For glosses containing both math and prose explanation, allow natural
+            # rephrasing once all embedded math entities are conserved.
+            m_item = mask_text(item, mask_numbers=True, preserve_comments=True)
+            item_prose = re.sub(r"<[A-Z]+_[1-9]\d*>", " ", m_item.masked)
+            if is_known_gloss or len(re.findall(r"[A-Za-z]{2,}", item_prose)) >= 4:
+                m_text = mask_text(text, mask_numbers=True, preserve_comments=True)
+                item_math_vals = {
+                    raw.strip()
+                    for tok, raw in m_item.mapping.items()
+                    if tok.startswith(("<MATH_", "<DMATH_"))
+                }
+                math_ok = all(
+                    _premise_present_in_chunk(raw_m, text)
+                    for raw_m in item_math_vals
+                )
+                cand_prose = re.sub(r"<[A-Z]+_[1-9]\d*>", " ", m_text.masked)
+                if math_ok and is_gloss_preserved_in_prose(item_prose, cand_prose):
+                    continue
             missing.append(item)
     return missing
 
@@ -303,11 +372,12 @@ def _extract_missing_premises_summary(
         for alert in top.drift_alerts:
             code = str(alert.get("code", ""))
             severity = str(alert.get("severity", ""))
-            if severity != "high" or code not in HIGH_RISK_ALERT_CODES:
+            if severity != "high" or code not in FIDELITY_BLOCKING_ALERT_CODES:
                 continue
             orig_matches = alert.get("original_matches") or []
             if code in (
                 "DROPPED_CONDITION",
+                "DROPPED_TERM_GLOSS",
                 "MISSING_MATH_QUALIFIER",
                 "MISSING_LOCKED_TERM",
                 "CONCEPT_SUBSTITUTION",
@@ -364,6 +434,11 @@ def _evaluate_raw_candidates(
     """Run safe auto-repair, validation, drift & prev_bleed audit, forbidden-term check, and tiering."""
     passed: list[PassedCandidate] = []
     rejected: list[RejectedCandidate] = []
+    gloss_must_preserve_lower = _identify_gloss_premises(
+        structured_must_preserve,
+        original=reference_text,
+        skeleton=clean_skeleton,
+    )
 
     for rc in raw_candidates:
         cand_idx = index_offset + rc.index
@@ -397,7 +472,11 @@ def _evaluate_raw_candidates(
         for term in [
             *missing_proj_pred_terms,
             *_check_auto_locked_prose(restored_text, auto_locked_prose),
-            *_check_structured_premises(restored_text, structured_must_preserve),
+            *_check_structured_premises(
+                restored_text,
+                structured_must_preserve,
+                gloss_items_lower=gloss_must_preserve_lower,
+            ),
         ]:
             if term.lower() not in seen_missing:
                 seen_missing.add(term.lower())
@@ -423,7 +502,7 @@ def _evaluate_raw_candidates(
         high_drift_codes = [
             a.code
             for a in drift_alert_objs
-            if a.severity == "high" and a.code in HIGH_RISK_ALERT_CODES
+            if a.severity == "high" and a.code in FIDELITY_BLOCKING_ALERT_CODES
         ]
         high_drift_count = len(high_drift_codes)
         repair_drift_codes = (
@@ -1098,7 +1177,23 @@ async def redraft_paragraph(
     skeleton_no_weights, _ = extract_skeleton_weights(skeleton, drop_cut_candidates=False)
     inlined_skeleton = inline_missing_premises_into_skeleton(skeleton_no_weights, cleaned_missing)
     prose_missing, _structured_missing = _split_prose_and_structured_terms(cleaned_missing)
-    merged_locked = _merge_locked_terms(list(locked_terms or []), prose_missing)
+    gloss_premises_lower = _identify_gloss_premises(
+        cleaned_missing,
+        original=original,
+        skeleton=skeleton_no_weights,
+    )
+    # Lock short verbatim qualifiers (<= 3 words); known author term glosses (any length),
+    # multi-word clauses, and equivalence-family qualifiers (`need not`, `trivial center`, etc.)
+    # stay enforced via `must_preserve` (`is_prose_qualifier_present`) + drift checks so Comet
+    # can weave equivalent phrasings smoothly into prose.
+    short_prose_missing = [
+        p
+        for p in prose_missing
+        if len(re.findall(r"[A-Za-z]{2,}", p)) <= 3
+        and re.sub(r"\s+", " ", p.strip()).lower() not in gloss_premises_lower
+        and not has_prose_qualifier_equivalence_family(p)
+    ]
+    merged_locked = _merge_locked_terms(list(locked_terms or []), short_prose_missing)
 
     resp = await draft_paragraph(
         inlined_skeleton,

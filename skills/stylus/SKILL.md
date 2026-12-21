@@ -20,8 +20,8 @@ Local `llama-server` (or Colab / HF Space) + **Comet 4.0** (`google/gemma-4-12B`
 > [!IMPORTANT]
 > **Layer 1 First — Read [references/principles.md](references/principles.md) BEFORE Writing or Editing:**
 > 1. **Principles Win Over Soft Checks:** Whenever any soft readability alert conflicts with **`P1`–`P6`**, **the principle wins**.
-> 2. **Visibility Lens Only (Scripts Run AFTER Narrative Edits):** Whole-manuscript scans and locators report factual `observations`, `inventory`, `clues`, counts, and `file:line` excerpts—with **zero soft pass/fail verdicts, zero soft `error` blockers, and zero `check-build` `status` downgrades**. For narrative edits, write from `P1`–`P6` + Reader-Path first, then run scripts *afterward* as locators rather than the editing target.
-> 3. **Fact-Hygiene & Boundary:** Strict hard gates apply **only** to LaTeX/entity conservation, `hard_passed`, `fidelity_passed`, 100% `ENTAILED` claims, `page_limit_exceeded`, and compile-clean TeX. **Stylus** owns readability, narrative focus, progressive disclosure, notation ergonomics, terminology uniformity/idiomaticity, visual architecture, and LaTeX/caption/build hygiene; **PhysAnchor** owns formal proof completeness, numerical plot/data filters, and mathematical equivalence behind prose analogies. **NEVER** police figure color palettes or apply anti-AI paranoia rules.
+> 2. **Visibility Lens Only (Scripts Run AFTER Narrative Edits):** Whole-manuscript scans and locators report factual `observations`, `inventory`, `clues`, counts, and `file:line` excerpts—**zero soft pass/fail verdicts, zero soft blockers, zero `check-build` downgrades**. For narrative edits, write from `P1`–`P6` + Reader-Path first, then run scripts afterward as locators.
+> 3. **Fact-Hygiene & Boundary:** Strict hard gates apply **only** to LaTeX/entity conservation, `hard_passed`, `fidelity_passed`, 100% `ENTAILED` claims, `page_limit_exceeded`, and compile-clean TeX. **Stylus** owns readability, narrative focus, progressive disclosure, notation/terminology ergonomics, visual architecture, and LaTeX/caption/build hygiene; **PhysAnchor** owns formal proof completeness and numerical filters. **NEVER** police figure colors or apply anti-AI paranoia rules.
 
 ### Six Positive Writing Principles (`P1`–`P6`) — Quick Summary *(full rules, exceptions & examples: [references/principles.md](references/principles.md))*
 - **`P1` Progressive disclosure & working memory:** Detail only when needed (SM for Letters, later sections for long papers); quote known results instead of half-rederiving; 2–3 word re-anchor after distant symbol gaps (~250w/2-sec Main, ~500w SM); shallow prerequisite stack.
@@ -68,7 +68,7 @@ Readability checks map to `P1`–`P6` or Fact-Hygiene below. Unbacked numeric he
 
 | Principle / Gate | Visibility Locators (`scan-paper`, `render-pages`, `check-build`) |
 |---|---|
-| **`P1` Progressive Disclosure** | `PROGRESSIVE_DISCLOSURE_AUDIT`, `main_symbol_decay_clues` (250w/2-sec), `sm_notation_divergences`, `UNSPECIFIC_SM_CITE`, `SM_SYMBOL_REANCHOR_REMINDER` (500w SM), `SM_ORPHAN_SECTION`, `SM_HEADING_FRAGMENTATION`, `COMPARISON_TABLE_REVIEW`, `core_symbol_audit`, `cohesion_alerts` |
+| **`P1` Progressive Disclosure** | `PROGRESSIVE_DISCLOSURE_AUDIT`, `unexplained_specialist_terms`, `main_symbol_decay_clues` (250w/2-sec), `sm_notation_divergences`, `UNSPECIFIC_SM_CITE`, `SM_SYMBOL_REANCHOR_REMINDER` (500w SM), `SM_ORPHAN_SECTION`, `SM_HEADING_FRAGMENTATION`, `COMPARISON_TABLE_REVIEW`, `core_symbol_audit`, `cohesion_alerts` |
 | **`P2` Purpose & Pivots** | `skim_view` (leads + captions), `narrative_and_lexical_clues` (`flat_pivot`, `dangling_this`), `MOTIVATION_BRIDGE_AND_RECIPE`, `ANALOGY_OBJECT_CHECK` |
 | **`P3` Bandwidth Hierarchy** | `symbol_heavy_stretches`, `PDF_TEXT_VS_CAPTION_SYNC` (`figure_abbr_clues`), `FIGURE_FORWARD_SPOILER`, **Layer V1** & **Layer V2** (`render-pages`) |
 | **`P4` Result & Intuition** | `main_theorem_arrival`, `structure_alerts` (`BURIED_MAIN_RESULT`, `FORMALISM_WALL`), `THEOREM_SELF_CONTAINMENT` |
@@ -80,7 +80,7 @@ Readability checks map to `P1`–`P6` or Fact-Hygiene below. Unbacked numeric he
 
 - **CLI / MCP:** `stylus render-pages main.pdf --out ./_asr_pages [--pages 1-8]` / `render_pdf_for_visual_review(...)`.
 - **Layer V1:** overflows, clipped floats, tiny ticks, overlapping legends, label mismatches (`PDF_TEXT_VS_CAPTION_SYNC`).
-- **Layer V2 (8 items — never police color palettes):** (1) `VISUAL_HIERARCHY`; (2) `SELF_EVIDENCE_AND_LEGEND_TAX`; (3) `MINIMAL_DATA_FOCUS`; (4) `CROSS_PANEL_ENCODING_CONSISTENCY` (incl. consistent row-order & semantic color-encoding across schematic/flowchart branches); (5) `FLOWCHART_GRAMMAR_AND_CLUTTER` (diamond decision nodes, **100% theorem-label coverage across branches**, no author-year/`SM Sx` clutter); (6) `SLOT_VALUE_AND_INLINE_FIT`; (7) `AXIS_AND_CALLOUT_ALIGNMENT`; (8) `FIRST_PAGE_ANCHOR_CHECK`.
+- **Layer V2 (8 items — never police colors):** (1) `VISUAL_HIERARCHY`; (2) `SELF_EVIDENCE_AND_LEGEND_TAX`; (3) `MINIMAL_DATA_FOCUS`; (4) `CROSS_PANEL_ENCODING_CONSISTENCY` (incl. cross-branch row-order & semantic color consistency); (5) `FLOWCHART_GRAMMAR_AND_CLUTTER` (diamond decision nodes, **100% theorem-label coverage**, no author-year/`SM Sx` clutter); (6) `SLOT_VALUE_AND_INLINE_FIT`; (7) `AXIS_AND_CALLOUT_ALIGNMENT`; (8) `FIRST_PAGE_ANCHOR_CHECK`.
 
 ---
 
@@ -89,7 +89,8 @@ Readability checks map to `P1`–`P6` or Fact-Hygiene below. Unbacked numeric he
 Run **two author-confirmed steps** before Phase 2 skeleton locking:
 
 ### A. Reader-Path & Simulated Human-Reader Confirmation Table
-Read sequentially as a **time-constrained adjacent-subfield physicist** (finite working memory, no backward flipping). Confirm this table with the author before Phase 2; place each paragraph's confirmed purpose in the **first `[POINTS]` bullet** (no new Comet skeleton header):
+- **Cold-Start Independent Reader Subagent:** Never self-grade self-containment inside a long derivation session (familiarity bias hides undefined jargon). Spawn a **fresh zero-history read-only Reader Subagent** given **only the `.tex` manuscript** to read from a **standard physics graduate-student baseline**, flagging undefined specialist terms (cross-checking `unexplained_specialist_terms`) and prerequisite leaps (`⑧`); prompt in [references/cli_mcp_reference.md](references/cli_mcp_reference.md).
+- Read sequentially as a **time-constrained adjacent-subfield physicist** (finite working memory, no backward flipping). Confirm this table with the author before Phase 2; place each paragraph's confirmed purpose in the **first `[POINTS]` bullet** (no new Comet skeleton header):
 
 | Para | ① Purpose & why here | ② Must know now | ③ Can wait / SM | ④ Figure instead? | ⑤ 1 word/sym for 2 things? | ⑥ Recall distance | ⑦ Bandwidth channel | ⑧ Implicit prerequisite stack |
 |---|---|---|---|---|---|---|---|---|
@@ -136,10 +137,10 @@ Audit and prune the raw source paragraph **before** Skeleton IR locking:
    [LOCKED_TERMS]
    - (optional supplement to inline [[...]] markers)
    ```
-   - Wrap exact proper nouns/qualifiers outside `$...$` in `[[...]]` or `[LOCKED_TERMS]`; `--auto-lock-premises` (`True`) locks mandatory modality & algebraic qualifiers (`need not`/`may fail to`, `irreducible`, `faithful`, `primitive`, `injective`, `quasi-equivalent`, `factors through`, `extends uniquely to`, `multiplicity-free`, `variational`, `whenever`, etc.) while keeping legal inflection/voice & weak-modality paraphrases (`need not` ↔ `does not necessarily`) zero-FP. Define reusable project-wide `locked_terms` & inflection-safe `locked_predicates` (with optional `forbid_substitutes`) in `.asr-rules.yaml`, and preview active locks/citation bindings with **`stylus inspect-locks draft.tex`**.
-   - **Dense multi-citation proof hygiene:** Keep every `\cite[...]{...}` / `\ref{...}` tightly bound to its exact atomic claim inside `[POINTS]`—**never** float citations into `[CONDITIONS]` or merge distinct cited claims into one bullet. Split ultra-dense multi-citation proof blocks by logical sub-steps before drafting; `check-skeleton --strict-alerts` and `draft`/`audit --strict-alerts` hard-block cross-sentence/intra-sentence citation swaps, detachment & sliding (`ENTITY_BINDING_SHIFT`).
+   - Wrap exact terms outside `$...$` in `[[...]]` or `[LOCKED_TERMS]`; `--auto-lock-premises` (`True`) guards weak/strong negation modality (`need not` ↔ `does not necessarily`, zero-FP) & algebraic qualifiers (`irreducible`, `faithful`, `primitive`, `injective`, `quasi-equivalent`, `factors through`, `extends uniquely to`, `multiplicity-free`, `whenever`). Preserve author inline term glosses (`normal (ultraweakly continuous)`, `i.e.`, `namely`, `by X we mean`; unpacking `(...)` passes, deletion triggers `DROPPED_TERM_GLOSS` -> `missing_premises`). Configure `locked_terms`/`locked_predicates` in `.asr-rules.yaml`, feed `canonical_glossary`/`approved_rephrases` to `forbidden_terms`, and preview locks/glosses/cites via **`stylus inspect-locks draft.tex`**.
+   - **Multi-citation proof hygiene:** Keep every `\cite[...]{...}` / `\ref{...}` beside its atomic claim in `[POINTS]` (never float into `[CONDITIONS]` or merge distinct cited claims); split dense multi-citation proofs by sub-steps (`check-skeleton --strict-alerts` and `draft`/`audit` block swaps/detachment via `ENTITY_BINDING_SHIFT`).
    - *(Optional PhysAnchor)* `stylus from-physanchor path/to/physanchor.toml [--eval-json frontier.json] --nodes <IDS> --role <role>` (exit `4` blocks `REFUTED` nodes).
-3. **MANDATORY Step-1 Gate:** `stylus check-skeleton -o draft.tex -s skeleton.txt [--strict-alerts]` / `check_skeleton_draft(..., strict_alerts=True)` *(exit `2` on fail; returns `density_assessment` + `suggested_split`; use `--strict-alerts` on dense proofs to block modality/predicate/citation drift before drafting)*.
+3. **MANDATORY Step-1 Gate:** `stylus check-skeleton -o draft.tex -s skeleton.txt [--strict-alerts]` / `check_skeleton_draft(..., strict_alerts=True)` *(exit `2` on fail; returns `density_assessment` + `suggested_split`; pass `--strict-alerts` on dense proofs to block modality/verb/gloss/cite drift early)*.
 
 ### Step 2: Drafting, Batch SM & Fluency-Guided Selection
 
@@ -151,7 +152,7 @@ Audit and prune the raw source paragraph **before** Skeleton IR locking:
 
 Compare **Phase-1.5-clean original** vs candidate (**re-run after any repair**; MCP defaults `strict_alerts=True`):
 - `stylus audit -o draft.tex -t cand.tex [-s skeleton.txt] --style <prl|prb_prx> [--strict-alerts]` / `audit_latex_rewrite(...)`.
-- **Accept ONLY when:** `hard_passed: true` & `fidelity_passed: true`, zero high-risk `drift_alerts` (14 classes in [references/cli_mcp_reference.md](references/cli_mcp_reference.md), incl. weak-vs-strong `NEGATION_SHIFT`, precision-verb `CONCEPT_SUBSTITUTION`, algebraic `DROPPED_CONDITION`, project `MISSING_LOCKED_TERM`, and citation/ref `ENTITY_BINDING_SHIFT`), `claim_checklist` **100% `ENTAILED`** (explicitly verifying modality, math verbs, and citation-to-claim binding), and advisory `mentor_lint` (`mentor_lint_draft`) reviewed. *(In `physanchor_full` mode, run `physanchor lint && physanchor coverage`.)*
+- **Accept ONLY when:** `hard_passed: true` & `fidelity_passed: true`, zero high-risk `drift_alerts` (15 classes in [references/cli_mcp_reference.md](references/cli_mcp_reference.md), incl. weak/strong `NEGATION_SHIFT`, precision-verb `CONCEPT_SUBSTITUTION`, algebraic `DROPPED_CONDITION`, `DROPPED_TERM_GLOSS`, project `MISSING_LOCKED_TERM`, and cite/ref `ENTITY_BINDING_SHIFT`), `claim_checklist` **100% `ENTAILED`** (verifying modality, math verbs, glosses, and cite binding), and `mentor_lint` reviewed. *(In `physanchor_full`, run `physanchor lint && physanchor coverage`.)*
 
 ### Step 4: Post-Draft Context Refresh, Glossary Deduplication, `skim_view` & Compile Gate
 
