@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "stylus-asr"
-version = "5.3.2"
+version = "5.3.3"
 description = "Stylus — Deterministic whole-manuscript LaTeX readability reviewer and Style-First drafting engine for theoretical physics, powered by Comet (COndensed Matter Exposition Transformer)."
 readme = "README.md"
 license = {text = "Apache-2.0"}

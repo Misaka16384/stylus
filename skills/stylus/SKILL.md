@@ -1,7 +1,7 @@
 ---
 name: stylus
 description: >-
-  Stylus (v5.3.2) — Review, restructure, and draft theoretical physics LaTeX manuscripts
+  Stylus (v5.3.3) — Review, restructure, and draft theoretical physics LaTeX manuscripts
   guided by 6 positive writing principles (P1-P6), Pre-Phase 1.5 Reader-Path & Simulated
   Human-Reader audit, standalone glossary/domain screening, Layer V1+V2 PDF legibility,
   compile-loop verification, and fidelity-tiered PRL/PRB/PRX prose with ### PREV_END
@@ -9,7 +9,7 @@ description: >-
 license: Apache-2.0
 compatibility: Requires Python >=3.11 and uv (or pip) for stylus CLI / stylus-mcp.
 ---
-# Stylus (v5.3.2) — Upstream Agent Protocol (Comet-4.0-L-12B & Comet-4.0-B-12B)
+# Stylus (v5.3.3) — Upstream Agent Protocol (Comet-4.0-L-12B & Comet-4.0-B-12B)
 
 You are the **Brain** (`P1`–`P6` positive writing principles, Reader-Path planning, Main+Appendix+SM visibility review, PDF/figure review, Phase 1.5 causality & register gate, lossless Skeleton IR with `[[...]]` locks, Fluency-guided Tier-0 selection, guided redraft, claim audit, compile-loop gate).
 The deterministic `stylus` CLI / `stylus-mcp` server (**13 tools**; legacy aliases `asr` / `asr-mcp`) is the **Guardrail**.

@@ -16,6 +16,7 @@ import itertools
 import re
 import shutil
 import subprocess
+import unicodedata
 from collections import Counter
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
@@ -536,13 +537,101 @@ _FMT_MACRO_RE = re.compile(
 )
 _STRAY_TEX_CMD_RE = re.compile(r"\\[A-Za-z]+\*?")
 
+# General LaTeX diacritic / accent normalization (never touches control words like `\cite`, `\vec`, `\url`)
+_TEX_DOTLESS_IJ_ACCENT_RE = re.compile(
+    r"\{\\(?:['`^\"~=.]|[uvHcdbrk](?:\s+|(?=[{\\])))\s*(?:\{\\([ij])\}|\\([ij]))\s*\}|"
+    r"(?<!\\)\\(?:['`^\"~=.]|[uvHcdbrk](?:\s+|(?=\{)))\s*(?:\{\\([ij])\}|\\([ij])\b)"
+)
+_TEX_SYMBOL_ACCENT_RE = re.compile(
+    r"\{\\['`^\"~=.](?:\{([A-Za-z])\}|\s*([A-Za-z]))\}|"
+    r"(?<!\\)\\['`^\"~=.](?:\{([A-Za-z])\}| ?([A-Za-z]))"
+)
+_TEX_LETTER_ACCENT_RE = re.compile(
+    r"\{\\[uvHcdbrk](?:\{([A-Za-z])\}|\s+([A-Za-z]))\}|"
+    r"(?<!\\)\\[uvHcdbrk](?:\{([A-Za-z])\}|[ \t]+([A-Za-z]))|"
+    r"\{\\t\{([A-Za-z]{2})\}\}|(?<!\\)\\t\{([A-Za-z]{2})\}"
+)
+_TEX_SPECIAL_LETTER_MAP: dict[str, str] = {
+    "l": "l",
+    "L": "L",
+    "o": "o",
+    "O": "O",
+    "aa": "a",
+    "AA": "A",
+    "ae": "ae",
+    "AE": "AE",
+    "oe": "oe",
+    "OE": "OE",
+    "ss": "ss",
+    "SS": "SS",
+    "i": "i",
+    "j": "j",
+}
+_TEX_SPECIAL_LETTER_RE = re.compile(
+    r"\{\\(l|L|o|O|aa|AA|ae|AE|oe|OE|ss|SS|i|j)\}|"
+    r"(?<!\\)\\(l|L|o|O|aa|AA|ae|AE|oe|OE|ss|SS)(?:\{\}|[ \t]+(?=[A-Za-z])|(?![A-Za-z]))|"
+    r"(?<!\\)\\([ij])\{\}"
+)
+_UNICODE_SPECIAL_LETTERS: dict[str, str] = {
+    "ł": "l",
+    "Ł": "L",
+    "ø": "o",
+    "Ø": "O",
+    "ß": "ss",
+    "ẞ": "SS",
+    "æ": "ae",
+    "Æ": "AE",
+    "œ": "oe",
+    "Œ": "OE",
+    "đ": "d",
+    "Đ": "D",
+    "ð": "d",
+    "Ð": "D",
+}
+
+
+def _normalize_tex_accents(text: str) -> str:
+    """Fold LaTeX accent macros (`moir\\'e`, `R{\\'e}nyi`, `Erd\\H{o}s`, `\\v Cech`, `Jamio\\l kowski`,
+    `Gau\\ss`) and Unicode alphabetic diacritics (`moiré`, `Rényi`, `ß`) to plain ASCII letters without
+    altering math operators (e.g. `≠`, `≤`, `≥`) or LaTeX control words (`\\cite`, `\\vec`, `\\url`)."""
+    if not text:
+        return text
+    s = text
+    if "\\" in s:
+        s = _TEX_DOTLESS_IJ_ACCENT_RE.sub(
+            lambda m: next((g for g in m.groups() if g), ""), s
+        )
+        s = _TEX_SYMBOL_ACCENT_RE.sub(
+            lambda m: next((g for g in m.groups() if g), ""), s
+        )
+        s = _TEX_LETTER_ACCENT_RE.sub(
+            lambda m: next((g for g in m.groups() if g), ""), s
+        )
+        s = _TEX_SPECIAL_LETTER_RE.sub(
+            lambda m: _TEX_SPECIAL_LETTER_MAP.get(next((g for g in m.groups() if g), ""), ""), s
+        )
+    if not s.isascii():
+        out_chars: list[str] = []
+        for ch in s:
+            if ch in _UNICODE_SPECIAL_LETTERS:
+                out_chars.append(_UNICODE_SPECIAL_LETTERS[ch])
+            elif ord(ch) > 127 and ch.isalpha():
+                decomp = unicodedata.normalize("NFKD", ch)
+                out_chars.append("".join(c for c in decomp if unicodedata.category(c) != "Mn"))
+            else:
+                out_chars.append(ch)
+        s = "".join(out_chars)
+    return s
+
 
 def _clean_prose_for_drift(masked_text: str, *, strip_ir_tags: bool = False) -> str:
-    """Return plain prose text with placeholders, IR tags, and LaTeX command names cleaned."""
+    """Return plain prose text with placeholders, IR tags, accents, and LaTeX command names cleaned."""
     s = PLACEHOLDER_RE.sub(" PH ", masked_text)
     if strip_ir_tags:
         s = ROLE_LINE_RE.sub(" ", s)
         s = IR_TAG_RE.sub(" ", s)
+    # Normalize TeX accents before unwrapping formatting macros (so `\emph{R{\'e}nyi}` unwraps cleanly)
+    s = _normalize_tex_accents(s)
     # Unwrap simple text-formatting macros (handle one level of nesting)
     for _ in range(2):
         s = _FMT_MACRO_RE.sub(r"\1", s)
@@ -574,6 +663,12 @@ _WEAK_NEG_RE = re.compile(
 # Clause-initial `In general, <subject> does/do/is/are/will not ...` (comma excludes `in general relativity`)
 _CLAUSE_INITIAL_IN_GENERAL_NEG_RE = re.compile(
     r"(\bin\s+general\s*,[^.!?;:\n]{0,80}?)\b((?:do|does|did|is|are|was|were|will|would)\s+not)\b",
+    re.IGNORECASE,
+)
+# Clause-final `<aux> not <predicate> in general` (excludes `in general relativity` and stops at clause breaks)
+_CLAUSE_FINAL_IN_GENERAL_NEG_RE = re.compile(
+    r"\b((?:do|does|did|is|are|was|were|will|would)\s+not|cannot|can\s+not)\b"
+    r"([^.!?;:\n,()]{1,80}?)\bin\s+general\b(?!\s+relativity\b)",
     re.IGNORECASE,
 )
 # Unambiguous mathematical/physics morphological negations equivalent to `not <stem>`
@@ -688,16 +783,232 @@ def _strip_not_only_idiom(prose: str) -> str:
 
 
 _NOT_FOLLOWING_STEM_RE = re.compile(r"(?:[ \t]+|[ \t]*\n[ \t]*)([A-Za-z]{3,}(?:-[A-Za-z]+)*)\b")
+_NEG_BRIDGE_ADV = r"(?:yet|still|even|already|well|fully|truly|ever|[A-Za-z]{3,}ly)"
+_NEG_BRIDGE_FRAG = (
+    rf"(?:{_NEG_BRIDGE_ADV}\s+)?"
+    r"(?:(?:be|been|being|get|gotten|remain|stay|become)\s+)?"
+    rf"(?:{_NEG_BRIDGE_ADV}(?:\s+and\s+{_NEG_BRIDGE_ADV})?\s+){{0,2}}"
+)
+_NEG_PRED_BRIDGE_RE = re.compile(
+    rf"(?:[ \t]+|[ \t]*\n[ \t]*){_NEG_BRIDGE_FRAG}([A-Za-z]{{3,}}(?:-[A-Za-z]+)*)\b",
+    re.IGNORECASE,
+)
+_NEG_PRED_TRIGGER_TOKS: frozenset[str] = frozenset(
+    {"not", "do not", "does not", "did not", "cannot", "can not", "never", "no longer", "neither", "nor"}
+)
+# Non-negating `un-` words (Latin `uni-`, prepositions, reversative actions, contrastives) that
+# must NEVER participate in dynamic `un<stem> <-> not <stem>` reconciliation.
+_NON_NEG_UN_WORDS: frozenset[str] = frozenset(
+    {
+        "unable",  # handled as impossibility predicate in `_OBSTRUCTION_PREDICATE_RE`
+        "unary",
+        "unbraid",
+        "unbraided",
+        "unbraiding",
+        "uncover",
+        "uncovered",
+        "uncovering",
+        "under",
+        "underestimate",
+        "underestimated",
+        "underestimates",
+        "underestimating",
+        "undergo",
+        "undergoes",
+        "undergoing",
+        "undergone",
+        "underlain",
+        "underlay",
+        "underlie",
+        "underlies",
+        "underlying",
+        "underneath",
+        "underpin",
+        "underpinned",
+        "underpinning",
+        "underpins",
+        "underscore",
+        "underscored",
+        "underscores",
+        "underscoring",
+        "understand",
+        "understanding",
+        "understands",
+        "understood",
+        "undertake",
+        "undertaken",
+        "undertakes",
+        "undertaking",
+        "undo",
+        "undone",
+        "unearth",
+        "unearthed",
+        "unearthing",
+        "unfold",
+        "unfolded",
+        "unfolding",
+        "uniaxial",
+        "unidirectional",
+        "unification",
+        "unified",
+        "unifies",
+        "unify",
+        "unifying",
+        "uniform",
+        "uniformity",
+        "uniformly",
+        "unimodal",
+        "union",
+        "unions",
+        "unique",
+        "uniquely",
+        "uniqueness",
+        "unit",
+        "unital",
+        "unitary",
+        "unite",
+        "united",
+        "unites",
+        "uniting",
+        "units",
+        "unity",
+        "univalent",
+        "universal",
+        "universality",
+        "universally",
+        "universe",
+        "unleash",
+        "unleashed",
+        "unleashing",
+        "unless",
+        "unlike",
+        "unlikely",
+        "unlock",
+        "unlocked",
+        "unlocking",
+        "unmask",
+        "unmasked",
+        "unmasking",
+        "unpack",
+        "unpacked",
+        "unpacking",
+        "unplug",
+        "unplugged",
+        "unravel",
+        "unraveled",
+        "unraveling",
+        "unrest",
+        "unroll",
+        "unrolled",
+        "unrolling",
+        "unseat",
+        "unseated",
+        "unsettle",
+        "unsettled",
+        "untangle",
+        "untangled",
+        "untie",
+        "untied",
+        "until",
+        "unveil",
+        "unveiled",
+        "unwind",
+        "unwinding",
+        "unwound",
+        "unwrap",
+        "unwrapped",
+        "unwrapping",
+    }
+)
+_IRREGULAR_PARTICIPLE_BASES: dict[str, tuple[str, ...]] = {
+    "broken": ("break", "breaks", "broke"),
+    "seen": ("see", "sees", "saw"),
+    "known": ("know", "knows", "knew"),
+    "written": ("write", "writes", "wrote"),
+    "driven": ("drive", "drives", "drove"),
+    "frozen": ("freeze", "freezes", "froze"),
+    "chosen": ("choose", "chooses", "chose"),
+    "bound": ("bind", "binds"),
+    "found": ("find", "finds"),
+    "held": ("hold", "holds"),
+    "split": ("splits",),
+    "shown": ("show", "shows", "showed"),
+    "grown": ("grow", "grows", "grew"),
+    "drawn": ("draw", "draws", "drew"),
+    "woven": ("weave", "weaves", "wove"),
+    "taken": ("take", "takes", "took"),
+    "given": ("give", "gives", "gave"),
+    "shaken": ("shake", "shakes", "shook"),
+    "proven": ("prove", "proves", "proved"),
+}
+# Unnegated obstruction / impossibility predicates semantically equivalent to strong prohibition (`cannot`, `not allowed`)
+_OBSTRUCTION_PREDICATE_RE = re.compile(
+    r"\b(?:"
+    r"preclud(?:e|es|ed|ing)"
+    r"|forbid(?:s|ding|den)?|forbade"
+    r"|prevent(?:s|ed|ing)?"
+    r"|prohibit(?:s|ed|ing)?"
+    r"|rul(?:e|es|ed|ing)\s+(?:out\b|(?:(?:the|a|an|this|that|these|those|such|any|it|them|all)\s+)?[A-Za-z0-9-]+(?:\s+[A-Za-z0-9-]+){0,3}\s+out\b)"
+    r"|exclud(?:e|es|ed)(?!-)"
+    r"|(?:is|are|was|were|be|been|being)\s+(?:(?:not|never|yet|still|also|[A-Za-z]{2,}ly)\s+){0,3}barred"
+    r"|(?:do|does|did|will|would|can|could|may|might|must|shall|should|need|to|never|also|strictly|completely|effectively)\s+(?:(?:not|never|[A-Za-z]{2,}ly)\s+){0,2}bars?"
+    r"|bar(?:s|red|ring)?\s+(?:the\s+|a\s+|an\s+|any\s+)?[A-Za-z][A-Za-z0-9-]*(?:\s+[A-Za-z0-9-]+){0,4}\s+from"
+    r"|impossib(?:le|ility)"
+    r"|unable"
+    r")\b",
+    re.IGNORECASE,
+)
+# Left-side clause-local epistemic/scope hedges governing a general negation (`likely lack` -> `may not generally`)
+# Negative lookbehind prevents adjectival `the/a/most likely <noun> does not ...` from acting as a hedge.
+_EPISTEMIC_HEDGE_LEFT_ALL_RE = re.compile(
+    r"(?<!\bthe\s)(?<!\ba\s)(?<!\ban\s)(?<!\bthis\s)(?<!\bthat\s)(?<!\bthese\s)(?<!\bthose\s)"
+    r"(?<!\bmost\s)(?<!\bmore\s)(?<!\bless\s)(?<!\bvery\s)(?<!\bits\s)(?<!\btheir\s)(?<!\bour\s)\blikely\b|"
+    r"\b(?:"
+    r"probably|presumably|possibly|potentially|arguably|plausibly|seemingly|apparently|"
+    r"may|might|could(?!\s+not\b)|generally|typically|usually|in\s+general(?!\s+relativity\b)"
+    r")\b",
+    re.IGNORECASE,
+)
+# Tighter left-side modal-only hedge set for reverse (`weak_neg` -> hedged `general`) so
+# `need not -> likely/typically/usually does not` stays strictly blocked
+_EPISTEMIC_HEDGE_LEFT_MODAL_RE = re.compile(
+    r"\b(?:may|might|could(?!\s+not\b))\b",
+    re.IGNORECASE,
+)
+# Right-side clause-local universal-scope adverbs (`does not hold in general`, `does not hold necessarily`)
+_NEG_RIGHT_SCOPE_RE = re.compile(
+    r"\b(?:in\s+general(?!\s+relativity\b)|necessarily|always|generally)\b",
+    re.IGNORECASE,
+)
+_UNLIKELY_RE = re.compile(r"\bunlikely\b", re.IGNORECASE)
+_NEG_CLAUSE_BREAK_RE = re.compile(
+    r"[.!?;:\n,()]|"
+    r"\b(?:and|but|while|whereas|that|which|who|whom|whose|where|when|whenever|"
+    r"if|unless|until|because|since|although|though|before|after|whether|so\s+that)\b",
+    re.IGNORECASE,
+)
+_NEITHER_PRECEDING_COPULA_RE = re.compile(
+    r"\b(?:is|are|was|were|be|been|being|remain(?:s|ed)?|becom(?:e|es|ing)|became|seem(?:s|ed)?|appear(?:s|ed)?)"
+    r"(?:\s+[A-Za-z]{2,}ly)?\s*$",
+    re.IGNORECASE,
+)
+_NEITHER_INNER_VERB_RE = re.compile(
+    r"\b(?:is|are|was|were|has|have|had|do|does|did|can|could|may|might|must|will|would|shall|should|"
+    r"remain(?:s|ed)?|stay(?:s|ed)?|becom(?:e|es)|became|get(?:s)?|got)\b",
+    re.IGNORECASE,
+)
 
 
 def _extract_negation_profile(
     prose: str,
-) -> tuple[dict[str, int], Counter[str], Counter[str], list[str], str]:
-    """Extract negation sub-group counts, `non-<X>` terms, `not <stem>` stems, surface tokens, and cleaned text."""
+) -> tuple[dict[str, int], Counter[str], Counter[str], Counter[str], list[str], str]:
+    """Extract negation sub-group counts, `non-<X>` terms, `not <stem>` stems, general negated
+    predicate stems, surface tokens, and cleaned text."""
     surface: list[str] = []
     counts = {"general": 0, "weak_neg": 0, "vanish": 0, "nonzero": 0, "contrast": 0}
     prefixes: Counter[str] = Counter()
     not_stems: Counter[str] = Counter()
+    neg_pred_stems: Counter[str] = Counter()
 
     work = _strip_not_only_idiom(prose)
 
@@ -719,6 +1030,18 @@ def _extract_negation_profile(
         return m.group(1) + " "
 
     work = _CLAUSE_INITIAL_IN_GENERAL_NEG_RE.sub(_consume_in_general_neg, work)
+
+    # Also treat same-clause `does/do/is/are/cannot ... in general` as weak negation (`\neg\forall`)
+    def _consume_final_in_general_neg(m: re.Match[str]) -> str:
+        # Guard against crossing a subordinating clause boundary between `not` and `in general`
+        if _NEG_CLAUSE_BREAK_RE.search(m.group(2)):
+            return m.group(0)
+        counts["weak_neg"] += 1
+        neg_part = re.sub(r"\s+", " ", m.group(1).strip().lower())
+        surface.append(f"{neg_part} ... in general")
+        return " " + m.group(2) + " "
+
+    work = _CLAUSE_FINAL_IN_GENERAL_NEG_RE.sub(_consume_final_in_general_neg, work)
 
     # Handle `does not vanish` / `never vanishes` -> equivalent to `nonzero`
     def _consume_double_neg(m: re.Match[str]) -> str:
@@ -747,7 +1070,7 @@ def _extract_negation_profile(
         surface.append(m.group(0).lower())
 
     for m in _GENERAL_NEG_RE.finditer(work):
-        tok = m.group(0).lower()
+        tok = re.sub(r"\s+", " ", m.group(0).strip().lower())
         counts["general"] += 1
         surface.append(tok)
         if tok == "not":
@@ -756,12 +1079,174 @@ def _extract_negation_profile(
                 stem = m_stem.group(1).lower()
                 if not stem.startswith("non-") and stem not in _NON_SPELL_NORM:
                     not_stems[stem] += 1
+        if tok in _NEG_PRED_TRIGGER_TOKS:
+            m_pred = _NEG_PRED_BRIDGE_RE.match(work, m.end())
+            if m_pred:
+                p_stem = m_pred.group(1).lower()
+                if not p_stem.startswith("non-") and p_stem not in _NON_SPELL_NORM:
+                    neg_pred_stems[p_stem] += 1
 
     for m in _CONTRAST_NEG_RE.finditer(work):
         counts["contrast"] += 1
         surface.append(m.group(0).lower())
 
-    return counts, prefixes, not_stems, surface, work
+    return counts, prefixes, not_stems, neg_pred_stems, surface, work
+
+
+def _stem_inflection_forms(stem: str) -> set[str]:
+    """Return general English verbal/participial surface forms corresponding to `stem`."""
+    forms: set[str] = {stem}
+    # Normalize British/American -ise/-ize variants
+    if re.search(r"is(?:ed|ing|es|e|able)$", stem):
+        forms.add(re.sub(r"is(ed|ing|es|e|able)$", r"iz\1", stem))
+    elif re.search(r"iz(?:ed|ing|es|e|able)$", stem):
+        forms.add(re.sub(r"iz(ed|ing|es|e|able)$", r"is\1", stem))
+    for base_stem in list(forms):
+        irreg = _IRREGULAR_PARTICIPLE_BASES.get(base_stem)
+        if irreg:
+            forms.update(irreg)
+        if base_stem.endswith("ied") and len(base_stem) >= 6:
+            base_y = base_stem[:-3] + "y"
+            forms.update({base_y, base_stem[:-3] + "ies"})
+        elif base_stem.endswith("ed") and len(base_stem) >= 5:
+            forms.update({base_stem[:-1], base_stem[:-1] + "s", base_stem[:-2], base_stem[:-2] + "s"})
+            if len(base_stem) >= 6 and base_stem[-3] == base_stem[-4] and base_stem[-3].isalpha():
+                forms.update({base_stem[:-3], base_stem[:-3] + "s"})
+        elif base_stem.endswith("ing") and len(base_stem) >= 6:
+            base = base_stem[:-3]
+            forms.update({base, base + "s", base + "e", base + "es", base + "ed"})
+    return {f for f in forms if len(f) >= 3}
+
+
+def _reconcile_dynamic_un_negations(
+    un_side_prose: str,
+    neg_side_prose: str,
+    neg_side_work: str,
+    neg_side_pred_stems: Counter[str],
+    neg_side_cnt: dict[str, int],
+    un_side_cnt: dict[str, int],
+) -> None:
+    """Reconcile surplus unnegated morphological `un<stem>` / `un-<stem>` words against explicit
+    negations of `<stem>` (`not <stem>`, `do/does not <stem>`, `cannot be <stem>`, elliptical
+    `not <stem>, nor <aux> ...`, and subject-coordinated `neither X nor Y <aux> <stem>`)."""
+    if neg_side_cnt["general"] <= un_side_cnt["general"]:
+        return
+
+    def _collect_un_words(prose: str) -> tuple[Counter[str], Counter[str]]:
+        tot_cnt: Counter[str] = Counter()
+        unneg_cnt: Counter[str] = Counter()
+        for m in re.finditer(r"\bun-?([a-z]{4,})\b", prose, re.IGNORECASE):
+            stem = m.group(1).lower()
+            w = f"un{stem}"
+            if w in _NON_NEG_UN_WORDS:
+                continue
+            tot_cnt[w] += 1
+            if not is_negated_in_clause(prose, m.start()):
+                unneg_cnt[w] += 1
+        return tot_cnt, unneg_cnt
+
+    un_tot, un_unneg = _collect_un_words(un_side_prose)
+    if not un_unneg:
+        return
+    other_un_tot, _ = _collect_un_words(neg_side_prose)
+    neg_sents = [s for s in re.split(r"[.!?;\n]+", neg_side_work) if s.strip()]
+
+    for un_word in sorted(un_unneg.keys()):
+        if neg_side_cnt["general"] <= un_side_cnt["general"]:
+            break
+        surplus = max(0, min(un_unneg[un_word], un_tot[un_word] - other_un_tot.get(un_word, 0)))
+        if surplus <= 0:
+            continue
+        stem = un_word[2:]
+        forms = _stem_inflection_forms(stem)
+        avail_neg = sum(neg_side_pred_stems.get(f, 0) for f in forms)
+
+        stem_alt = "|".join(re.escape(f) for f in sorted(forms))
+        direct_pat = re.compile(
+            rf"\b(?:not|do\s+not|does\s+not|did\s+not|cannot|can\s+not|never|no\s+longer)\s+{_NEG_BRIDGE_FRAG}(?:{stem_alt})\b",
+            re.IGNORECASE,
+        )
+        neither_nor_pat = re.compile(
+            rf"\bneither\b([^.!?;:\n]{{1,100}})\bnor\b([^.!?;:\n]{{1,80}})\b(?:{stem_alt})\b",
+            re.IGNORECASE,
+        )
+
+        for sent in neg_sents:
+            # Elliptical `... are not [adv] renormalized, nor/and neither is the spin sector` shares `<stem>`
+            m_dir = direct_pat.search(sent)
+            if m_dir is not None and not re.search(
+                r"\bneither\b[^.!?;:\n]{1,100}\bnor\b", sent, re.IGNORECASE
+            ):
+                tail = sent[m_dir.end() :]
+                avail_neg += len(
+                    re.findall(
+                        r"\b(?:nor|and\s+neither)\s+(?:is|are|was|were|do|does|did|has|have|had|can|could|will|would)\b",
+                        tail,
+                        re.IGNORECASE,
+                    )
+                )
+            # Subject-coordinated `Neither X nor Y is [adv] <stem>` carries 2 general negations on `<stem>`,
+            # EXCLUDING predicate coordination (`X is neither A nor <stem>`, `Neither X is A nor is Y <stem>`).
+            for m_nn in neither_nor_pat.finditer(sent):
+                prefix_before_neither = sent[: m_nn.start()]
+                between_neither_nor = m_nn.group(1)
+                between_nor_stem = m_nn.group(2)
+                if _NEITHER_PRECEDING_COPULA_RE.search(prefix_before_neither):
+                    continue
+                if _NEITHER_INNER_VERB_RE.search(between_neither_nor):
+                    continue
+                # Require a verb/copula between `nor <NP2>` and `<stem>`, and skip if `nor` directly bridged `<stem>`
+                if not _NEITHER_INNER_VERB_RE.search(between_nor_stem):
+                    continue
+                if _NEG_PRED_BRIDGE_RE.fullmatch(between_nor_stem + stem):
+                    continue
+                avail_neg += 2
+
+        paired = min(surplus, avail_neg, neg_side_cnt["general"] - un_side_cnt["general"])
+        if paired > 0:
+            neg_side_cnt["general"] -= paired
+
+
+def _count_unnegated_and_total(prose: str, pattern: re.Pattern[str]) -> tuple[int, int]:
+    """Return `(total_matches, unnegated_matches)` of `pattern` in `prose`."""
+    total = 0
+    unneg = 0
+    for m in pattern.finditer(prose):
+        total += 1
+        if not is_negated_in_clause(prose, m.start()) and not re.search(
+            r"\b(?:not|never|no)\b", m.group(0), re.IGNORECASE
+        ):
+            unneg += 1
+    return total, unneg
+
+
+def _count_hedged_general_negations(
+    work: str,
+    left_hedge_re: re.Pattern[str],
+    right_scope_re: re.Pattern[str] = _NEG_RIGHT_SCOPE_RE,
+) -> int:
+    """Count `_GENERAL_NEG_RE` hits in `work` governed by a same-clause left epistemic/modal hedge
+    or a same-clause right universal-scope adverb (`in general`, `necessarily`, `always`, `generally`)."""
+    hedged = 0
+    for m in _GENERAL_NEG_RE.finditer(work):
+        # Find local simple-clause boundaries around `m` (stops at punctuation, coordinators, & subordinators)
+        left_start = max(0, m.start() - 80)
+        left_slice = work[left_start : m.start()]
+        last_brk = None
+        for brk in _NEG_CLAUSE_BREAK_RE.finditer(left_slice):
+            last_brk = brk
+        if last_brk is not None:
+            left_slice = left_slice[last_brk.end() :]
+
+        right_end = min(len(work), m.end() + 60)
+        right_slice = work[m.end() : right_end]
+        first_brk = _NEG_CLAUSE_BREAK_RE.search(right_slice)
+        if first_brk is not None:
+            right_slice = right_slice[: first_brk.start()]
+
+        if left_hedge_re.search(left_slice) or right_scope_re.search(right_slice):
+            hedged += 1
+    return hedged
 
 
 def _split_skeleton_points_and_conditions_prose(
@@ -817,8 +1302,8 @@ def _check_negation_shift(
     orig_skel_parts: tuple[str, str] | None = None,
     cand_skel_parts: tuple[str, str] | None = None,
 ) -> DriftAlert | None:
-    o_cnt, o_pref, o_not_stems, o_surf, o_work = _extract_negation_profile(orig_prose)
-    c_cnt, c_pref, c_not_stems, c_surf, c_work = _extract_negation_profile(cand_prose)
+    o_cnt, o_pref, o_not_stems, o_neg_pred, o_surf, o_work = _extract_negation_profile(orig_prose)
+    c_cnt, c_pref, c_not_stems, c_neg_pred, c_surf, c_work = _extract_negation_profile(cand_prose)
 
     # 1. Detect dynamic closed-up `non<stem>` forms not in `_NON_SPELL_NORM` (e.g. `nonstabilizer`)
     def _collect_dynamic_closed_non(
@@ -861,9 +1346,9 @@ def _check_negation_shift(
             o_cnt["general"] -= paired
             o_pref[pref] += paired
 
-    # 3. Reconcile exact morphological negations (`not bounded` <-> `unbounded`, `not finite` <-> `infinite`, etc.)
+    # 3. Reconcile irregular morphological negations (`not finite` <-> `infinite`, `not reducible` <-> `irreducible`, etc.)
     for stem, n_cnt in o_not_stems.items():
-        alts = _MORPH_NEG_EQUIVALENTS.get(stem)
+        alts = tuple(a for a in _MORPH_NEG_EQUIVALENTS.get(stem, ()) if a != f"un{stem}")
         if not alts or o_cnt["general"] <= c_cnt["general"]:
             continue
         alt_pat = re.compile(r"\b(?:" + "|".join(re.escape(a) for a in alts) + r")\b", re.IGNORECASE)
@@ -873,7 +1358,7 @@ def _check_negation_shift(
             o_cnt["general"] -= paired
 
     for stem, n_cnt in c_not_stems.items():
-        alts = _MORPH_NEG_EQUIVALENTS.get(stem)
+        alts = tuple(a for a in _MORPH_NEG_EQUIVALENTS.get(stem, ()) if a != f"un{stem}")
         if not alts or c_cnt["general"] <= o_cnt["general"]:
             continue
         alt_pat = re.compile(r"\b(?:" + "|".join(re.escape(a) for a in alts) + r")\b", re.IGNORECASE)
@@ -882,17 +1367,70 @@ def _check_negation_shift(
         if paired > 0:
             c_cnt["general"] -= paired
 
+    # 3b. Dynamic morphological `un<stem> <-> not <stem>` reconciliation (both directions,
+    # safe against non-negating `un-` words, negated `un<stem>`, and supporting elliptical `nor` / `neither...nor`)
+    _reconcile_dynamic_un_negations(orig_prose, cand_prose, c_work, c_neg_pred, c_cnt, o_cnt)
+    _reconcile_dynamic_un_negations(cand_prose, orig_prose, o_work, o_neg_pred, o_cnt, c_cnt)
+
+    # 3c. Reconcile unnegated obstruction/impossibility verbs (`precludes/forbids/prevents/prohibits/rules out/excludes/bars/unable`)
+    # against explicit strong negation (`cannot`, `not`, etc.); total-count surplus guard keeps
+    # `does not forbid -> forbids` polarity inversions strictly blocked.
+    if o_cnt["general"] != c_cnt["general"]:
+        o_obstr_tot, o_obstr_unneg = _count_unnegated_and_total(orig_prose, _OBSTRUCTION_PREDICATE_RE)
+        c_obstr_tot, c_obstr_unneg = _count_unnegated_and_total(cand_prose, _OBSTRUCTION_PREDICATE_RE)
+        if c_cnt["general"] > o_cnt["general"]:
+            surplus = max(0, min(o_obstr_unneg, o_obstr_tot - c_obstr_tot))
+            paired = min(surplus, c_cnt["general"] - o_cnt["general"])
+            if paired > 0:
+                c_cnt["general"] -= paired
+        elif o_cnt["general"] > c_cnt["general"]:
+            surplus = max(0, min(c_obstr_unneg, c_obstr_tot - o_obstr_tot))
+            paired = min(surplus, o_cnt["general"] - c_cnt["general"])
+            if paired > 0:
+                o_cnt["general"] -= paired
+
+    # 3d. Reconcile epistemic-hedged general negation (`likely lack`, `may lack`, `probably does not`,
+    # `generally lack`, `does not ... in general`, `unlikely`) <-> `weak_neg` (`may not`, `may not generally`,
+    # `does not generally`), while keeping true `\neg\forall -> \forall\neg` collapses (`need not -> does not/no longer`,
+    # `need not -> likely/typically does not`, `need not -> unlikely`) and unhedged `does not -> may not` strictly blocked.
+    if c_cnt["weak_neg"] > o_cnt["weak_neg"] and o_cnt["general"] > c_cnt["general"]:
+        o_hedged = _count_hedged_general_negations(o_work, _EPISTEMIC_HEDGE_LEFT_ALL_RE)
+        c_hedged = _count_hedged_general_negations(c_work, _EPISTEMIC_HEDGE_LEFT_ALL_RE)
+        surplus = max(0, o_hedged - c_hedged)
+        paired = min(surplus, c_cnt["weak_neg"] - o_cnt["weak_neg"], o_cnt["general"] - c_cnt["general"])
+        if paired > 0:
+            o_cnt["general"] -= paired
+            o_cnt["weak_neg"] += paired
+    elif o_cnt["weak_neg"] > c_cnt["weak_neg"] and c_cnt["general"] > o_cnt["general"]:
+        o_hedged = _count_hedged_general_negations(o_work, _EPISTEMIC_HEDGE_LEFT_MODAL_RE)
+        c_hedged = _count_hedged_general_negations(c_work, _EPISTEMIC_HEDGE_LEFT_MODAL_RE)
+        surplus = max(0, c_hedged - o_hedged)
+        paired = min(surplus, o_cnt["weak_neg"] - c_cnt["weak_neg"], c_cnt["general"] - o_cnt["general"])
+        if paired > 0:
+            c_cnt["general"] -= paired
+            c_cnt["weak_neg"] += paired
+
+    # Forward-only `unlikely` -> `weak_neg` (`is unlikely to exhibit` -> `may not exhibit`);
+    # reverse (`need not` -> `is unlikely to`) stays blocked as a certainty/likelihood escalation.
+    if c_cnt["weak_neg"] > o_cnt["weak_neg"]:
+        o_unl_tot, o_unl_unneg = _count_unnegated_and_total(orig_prose, _UNLIKELY_RE)
+        c_unl_tot, _ = _count_unnegated_and_total(cand_prose, _UNLIKELY_RE)
+        surplus = max(0, min(o_unl_unneg, o_unl_tot - c_unl_tot))
+        paired = min(surplus, c_cnt["weak_neg"] - o_cnt["weak_neg"])
+        if paired > 0:
+            c_cnt["weak_neg"] -= paired
+
     # 4. Deduplicate `nonzero` counts echoed across both `[POINTS]` and `[CONDITIONS]`/`[CAVEATS]`
     # in Skeleton IR so natural prose merging (`2 -> 1` or `1 -> 2`) does not false-positive
     # while true drops (`>=1 -> 0`) remain hard-blocked.
     if orig_skel_parts is not None and o_cnt["nonzero"] > c_cnt["nonzero"] > 0:
-        p_cnt, _, _, _, _ = _extract_negation_profile(orig_skel_parts[0])
-        cd_cnt, _, _, _, _ = _extract_negation_profile(orig_skel_parts[1])
+        p_cnt, _, _, _, _, _ = _extract_negation_profile(orig_skel_parts[0])
+        cd_cnt, _, _, _, _, _ = _extract_negation_profile(orig_skel_parts[1])
         if p_cnt["nonzero"] >= 1 and cd_cnt["nonzero"] >= 1 and p_cnt["nonzero"] <= c_cnt["nonzero"] <= o_cnt["nonzero"]:
             o_cnt["nonzero"] = c_cnt["nonzero"]
     if cand_skel_parts is not None and c_cnt["nonzero"] > o_cnt["nonzero"] > 0:
-        p_cnt, _, _, _, _ = _extract_negation_profile(cand_skel_parts[0])
-        cd_cnt, _, _, _, _ = _extract_negation_profile(cand_skel_parts[1])
+        p_cnt, _, _, _, _, _ = _extract_negation_profile(cand_skel_parts[0])
+        cd_cnt, _, _, _, _, _ = _extract_negation_profile(cand_skel_parts[1])
         if p_cnt["nonzero"] >= 1 and cd_cnt["nonzero"] >= 1 and p_cnt["nonzero"] <= o_cnt["nonzero"] <= c_cnt["nonzero"]:
             c_cnt["nonzero"] = o_cnt["nonzero"]
 
@@ -2707,7 +3245,18 @@ _CITE_REF_BINDING_STOPWORDS: frozenset[str] = frozenset(
     }
 )
 _CLAUSE_PRIMARY_SPLIT_RE = re.compile(
-    r"[;:]\s+|(?:\s*(?:---|—)\s+)|,\s+(?:and|but|while|whereas|yet|although|though|since|because)\b\s*|\b(?:while|whereas)\b\s*",
+    r"[;:]\s+|(?:\s*(?:---|—)\s+)|,\s+(?:but|while|whereas|yet|although|though|since|because)\b\s*|\b(?:while|whereas)\b\s*",
+    re.IGNORECASE,
+)
+# In Skeleton IR, bullet-opening `Heading: body` colons belong to a single claim and must not
+# be blindly split on `:`; multi-citation finite-clause colons are handled in the secondary pass.
+_CLAUSE_PRIMARY_SPLIT_SKEL_RE = re.compile(
+    r";\s+|(?:\s*(?:---|—)\s+)|,\s+(?:but|while|whereas|yet|although|though|since|because)\b\s*|\b(?:while|whereas)\b\s*",
+    re.IGNORECASE,
+)
+_CLAUSE_SUB_COMMA_SPLIT_RE = re.compile(
+    r",\s+(?=(?:with|where|via|along\s+with|together\s+with|as\s+well\s+as|"
+    r"followed\s+by|complemented\s+by|[a-z]{3,}ing)\b)",
     re.IGNORECASE,
 )
 _CLAUSE_SUB_LINKER_SPLIT_RE = re.compile(
@@ -2716,7 +3265,34 @@ _CLAUSE_SUB_LINKER_SPLIT_RE = re.compile(
     re.IGNORECASE,
 )
 _ATTRIBUTION_LEADIN_RE = re.compile(
-    r"^\s*(?:by|from|following|per|in|as\s+(?:shown\s+)?in|see|cf\.?)\b",
+    r"^\s*(?:and\s+)?(?:by|from|following|per|as\s+(?:shown\s+)?in|see|cf\.?|"
+    r"in\s+(?:ref\.?|refs\.?|sec\.?|secs\.?|section|eq\.?|eqs\.?|equation|fig\.?|figs\.?|figure|"
+    r"app\.?|appendix|table|tab\.?|thm\.?|theorem|lem\.?|lemma|prop\.?|proposition|"
+    r"def\.?|definition|cor\.?|corollary|<CITE_|<REF_|\\(?:cite|ref|eqref|cref|Cref|autoref)))\b",
+    re.IGNORECASE,
+)
+# Unambiguous finite verbs / copulas / auxiliaries ONLY — deliberately excludes past-participle
+# adjectives (`extended`, `fixed`, `derived`, `defined`, `required`, `obtained`) and noun homographs
+# (`factors`, `scales`, `studies`, `needs`) that routinely appear in verbless bullet headings.
+_FINITE_CLAUSE_VERB_RE = re.compile(
+    r"\b(?:is|are|was|were|has|have|had|do|does|did|can|could|may|might|must|will|would|shall|should|"
+    r"vanish(?:es)?|commut(?:e|es)|impl(?:y|ies)|satisf(?:y|ies)|prov(?:e|es)|yield(?:s)?|"
+    r"forbid(?:s)?|forbade|preclud(?:e|es)|prevent(?:s)?|prohibit(?:s)?|exclud(?:e|es)|"
+    r"requir(?:e|es)|depend(?:s)?|remain(?:s)?|becom(?:e|es)|admit(?:s)?|exhibit(?:s)?|"
+    r"obey(?:s)?|converg(?:e|es)|diverg(?:e|es)|establish(?:es)?|demonstrat(?:e|es)|"
+    r"obtain(?:s)?|deriv(?:e|es)|comput(?:e|es)|defin(?:e|es)|construct(?:s)?|consider(?:s)?|"
+    r"analyz(?:e|es)|examin(?:e|es)|explor(?:e|es))\b",
+    re.IGNORECASE,
+)
+_STANDALONE_PAREN_CITE_LEAD_RE = re.compile(
+    r"^\(\s*(?:see|cf\.?|compare|also|for\s+(?:details|a\s+proof|proof|discussion)|details\s+in|"
+    r"ref\.?|refs\.?|eq\.?|eqs\.?|fig\.?|figs\.?|sec\.?|secs\.?|"
+    r"app\.?|appendix|lemma|lem\.?|thm\.?|theorem|prop\.?|proposition|cor\.?|corollary|"
+    r"def\.?|definition|<CITE_|<REF_|\\(?:cite|ref|eqref|cref|Cref|autoref))",
+    re.IGNORECASE,
+)
+_SKEL_SECTION_HEADER_RE = re.compile(
+    r"^\s*\[(ROLE|TRANSITION|POINTS|CONDITIONS|CAVEATS|LOCKED_TERMS)\](.*)$",
     re.IGNORECASE,
 )
 _SKEL_HEADER_LINE_RE = re.compile(
@@ -2832,17 +3408,41 @@ def _coalesce_clause_parts(parts: list[str], *, mask_numbers: bool = True) -> li
         stem_cnt = sum(1 for k in w if k.startswith("w:"))
         return has_math or (acr_cnt + stem_cnt) >= 2
 
+    def _cr_ids(u_text: str) -> set[str]:
+        return {pin_id for pin_id, _, _ in _extract_raw_cite_ref_records(u_text, mask_numbers=mask_numbers)}
+
     coalesced: list[str] = []
     i = 0
     n_parts = len(cleaned)
     while i < n_parts:
         cur = cleaned[i]
         if not _is_substantive(cur):
-            if i + 1 < n_parts and (not coalesced or _ATTRIBUTION_LEADIN_RE.match(cur)):
+            is_leadin = bool(_ATTRIBUTION_LEADIN_RE.match(cur))
+            if i + 1 < n_parts and (not coalesced or is_leadin):
+                # Do not swallow a non-leadin clause carrying its own anchor & distinct citation
+                # forward into a neighboring clause that owns a disjoint citation (e.g. `in systems~<CITE_2>, with ... <CITE_3>`).
+                if not is_leadin:
+                    cur_w = sum(_extract_clause_anchor_weights(cur, mask_numbers=mask_numbers).values())
+                    cur_cr = _cr_ids(cur)
+                    nxt_cr = _cr_ids(cleaned[i + 1])
+                    if cur_w >= 1.0 and cur_cr and nxt_cr and cur_cr.isdisjoint(nxt_cr):
+                        coalesced.append(cur)
+                        i += 1
+                        continue
                 cleaned[i + 1] = f"{cur} {cleaned[i + 1]}".strip()
                 i += 1
                 continue
             if coalesced:
+                # Likewise do not swallow a non-leadin anchored cited clause backward into a
+                # preceding clause owning a disjoint citation (`... <CITE_1>; in systems~<CITE_2>, with ... <CITE_3>`).
+                if not is_leadin:
+                    cur_w = sum(_extract_clause_anchor_weights(cur, mask_numbers=mask_numbers).values())
+                    cur_cr = _cr_ids(cur)
+                    prev_cr = _cr_ids(coalesced[-1])
+                    if cur_w >= 1.0 and cur_cr and prev_cr and cur_cr.isdisjoint(prev_cr):
+                        coalesced.append(cur)
+                        i += 1
+                        continue
                 coalesced[-1] = f"{coalesced[-1]} {cur}".strip()
                 i += 1
                 continue
@@ -2851,23 +3451,117 @@ def _coalesce_clause_parts(parts: list[str], *, mask_numbers: bool = True) -> li
     return [c for c in coalesced if c]
 
 
-def _split_sentence_into_clauses(sent: str, *, mask_numbers: bool = True) -> list[str]:
+def _split_comma_and_clauses(masked_part: str) -> list[str]:
+    """Split on `, and ` ONLY when it separates independent clauses (never Oxford-comma NP lists)."""
+    out: list[str] = []
+    start = 0
+    for m in re.finditer(r",\s+and\b\s*", masked_part, re.IGNORECASE):
+        left = masked_part[start : m.start()]
+        seg = left.rsplit(",", 1)[-1]
+        seg_prose = _clean_prose_for_drift(seg, strip_ir_tags=True)
+        has_cr_left = bool(re.search(r"<(?:CITE|REF)_[1-9]\d*>", left))
+        has_verb_seg = bool(_FINITE_CLAUSE_VERB_RE.search(seg_prose))
+        has_clause_subj_seg = bool(
+            re.search(r"\b(?:we|they|it|there|this|these|those)\b", seg_prose, re.IGNORECASE)
+        )
+        if has_cr_left or has_verb_seg or has_clause_subj_seg:
+            chunk = left.strip()
+            if chunk:
+                out.append(chunk)
+            start = m.end()
+    tail = masked_part[start:].strip()
+    if tail:
+        out.append(tail)
+    return out or [masked_part.strip()]
+
+
+def _ends_with_near_cite_ref(masked_chunk: str) -> bool:
+    """Return True if a CITE/REF placeholder sits near the end of `masked_chunk` (<=3 trailing words)."""
+    last_end = -1
+    for m in PLACEHOLDER_RE.finditer(masked_chunk):
+        if m.group(0).startswith(("<CITE_", "<REF_")):
+            last_end = m.end()
+    if last_end < 0:
+        return False
+    tail = PLACEHOLDER_RE.sub(" ", masked_chunk[last_end:])
+    return len(re.findall(r"[A-Za-z]{2,}", tail)) <= 3
+
+
+def _is_standalone_paren_cite_sent(clause: str, *, mask_numbers: bool = True) -> bool:
+    """Return True for short parenthetical citation-pointer sentences like `(See Lemma C.5 of <CITE_1>.)`."""
+    s = clause.strip()
+    if len(s) < 6 or not s.startswith("(") or not s.endswith(")"):
+        return False
+    if _scan_balanced(s, 0, "(", ")") != len(s):
+        return False
+    if not _STANDALONE_PAREN_CITE_LEAD_RE.match(s):
+        return False
+    m_res = mask_text(s, mask_numbers=mask_numbers, preserve_comments=False)
+    if any(tok.startswith(("<MATH_", "<DMATH_")) for tok in extract_placeholders(m_res.masked)):
+        return False
+    if prose_word_count(m_res.masked) > 12:
+        return False
+    return bool(_extract_raw_cite_ref_records(s, mask_numbers=mask_numbers))
+
+
+def _split_sentence_into_clauses(
+    sent: str,
+    *,
+    mask_numbers: bool = True,
+    is_skeleton: bool = False,
+) -> list[str]:
     """Partition one sentence into substantive claim clauses while keeping co-cited refs unified."""
     m_res = mask_text(sent, mask_numbers=mask_numbers, preserve_comments=False)
     masked = m_res.masked
 
-    raw_parts = [p.strip() for p in _CLAUSE_PRIMARY_SPLIT_RE.split(masked) if p and p.strip()]
+    primary_re = _CLAUSE_PRIMARY_SPLIT_SKEL_RE if is_skeleton else _CLAUSE_PRIMARY_SPLIT_RE
+    raw_primary = [p.strip() for p in primary_re.split(masked) if p and p.strip()]
+    raw_parts: list[str] = []
+    for rp in raw_primary:
+        raw_parts.extend(_split_comma_and_clauses(rp))
     if not raw_parts:
         raw_parts = [masked.strip()]
 
-    # Secondary split on bare ` and ` and tertiary split on `, ` ONLY when one chunk carries >=2
-    # distinct CITE/REF tokens and splitting yields >=2 substantive independent clauses.
-    expanded: list[str] = []
+    def _chunk_cr_sets(chunks: list[str]) -> list[set[str]]:
+        return [
+            {pin_id for pin_id, _, _ in _extract_raw_cite_ref_records(u, mask_numbers=mask_numbers)}
+            for u in chunks
+        ]
+
+    # Secondary splits ONLY when one chunk carries >=2 distinct CITE/REF tokens and splitting
+    # separates citations into >=2 distinct substantive clauses.
+    unmasked_parts: list[str] = []
     for part in raw_parts:
         cr_tokens = [
             tok for tok in extract_placeholders(part) if tok.startswith(("<CITE_", "<REF_"))
         ]
         if len(set(cr_tokens)) >= 2:
+            # 1. Explicit participial/prepositional sub-clause comma boundary (`, with ...`, `, where ...`, `, <verb>ing ...`)
+            sub_comma_chunks = [c.strip() for c in _CLAUSE_SUB_COMMA_SPLIT_RE.split(part) if c.strip()]
+            if len(sub_comma_chunks) >= 2:
+                unmasked_sc = [unmask_text(c, m_res.mapping, strict=False) for c in sub_comma_chunks]
+                coalesced_sc = _coalesce_clause_parts(unmasked_sc, mask_numbers=mask_numbers)
+                if len(coalesced_sc) >= 2:
+                    sc_cr = _chunk_cr_sets(coalesced_sc)
+                    sc_with_cr = [s for s in sc_cr if s]
+                    if len(sc_with_cr) >= 2 and len(set().union(*sc_with_cr)) >= 2:
+                        unmasked_parts.extend(coalesced_sc)
+                        continue
+
+            # 2. General comma boundary (`, `) separating independent cited clauses
+            comma_chunks = [c.strip() for c in re.split(r",\s+", part) if c.strip()]
+            if len(comma_chunks) >= 2:
+                unmasked_commas = [unmask_text(c, m_res.mapping, strict=False) for c in comma_chunks]
+                coalesced_commas = _coalesce_clause_parts(unmasked_commas, mask_numbers=mask_numbers)
+                if len(coalesced_commas) >= 2:
+                    cr_per_clause = _chunk_cr_sets(coalesced_commas)
+                    clauses_with_cr = [s for s in cr_per_clause if s]
+                    if len(clauses_with_cr) >= 2 and len(set().union(*clauses_with_cr)) >= 2:
+                        unmasked_parts.extend(coalesced_commas)
+                        continue
+
+            # 3. Bare ` and ` ONLY when it separates >=2 distinct citations across real clause boundaries
+            # (never hijacking internal noun-phrase coordination like `local algebras and superselection sectors`)
             sub_chunks = [c.strip() for c in re.split(r"\s+\band\b\s+", part, flags=re.IGNORECASE) if c.strip()]
             if len(sub_chunks) >= 2:
                 unmasked_subs = [unmask_text(c, m_res.mapping, strict=False) for c in sub_chunks]
@@ -2875,46 +3569,66 @@ def _split_sentence_into_clauses(sent: str, *, mask_numbers: bool = True) -> lis
                     sum(_extract_clause_anchor_weights(u, mask_numbers=mask_numbers).values())
                     for u in unmasked_subs
                 ]
-                if all(w >= 3.0 for w in sub_weights):
-                    expanded.extend(sub_chunks)
-                    continue
-
-            comma_chunks = [c.strip() for c in re.split(r",\s+", part) if c.strip()]
-            if len(comma_chunks) >= 2:
-                unmasked_commas = [unmask_text(c, m_res.mapping, strict=False) for c in comma_chunks]
-                coalesced_commas = _coalesce_clause_parts(unmasked_commas, mask_numbers=mask_numbers)
-                if len(coalesced_commas) >= 2:
-                    cr_per_clause = [
-                        {
-                            pin_id
-                            for pin_id, _, _ in _extract_raw_cite_ref_records(u, mask_numbers=mask_numbers)
-                        }
-                        for u in coalesced_commas
-                    ]
-                    clauses_with_cr = [s for s in cr_per_clause if s]
-                    if len(clauses_with_cr) >= 2 and len(set().union(*clauses_with_cr)) >= 2:
-                        expanded.extend(coalesced_commas)
+                sub_cr = _chunk_cr_sets(unmasked_subs)
+                sub_with_cr = [s for s in sub_cr if s]
+                if (
+                    all(w >= 3.0 for w in sub_weights)
+                    and len(sub_with_cr) >= 2
+                    and len(set().union(*sub_with_cr)) >= 2
+                ):
+                    finite_cr_chunks = sum(
+                        1
+                        for u, s in zip(unmasked_subs, sub_cr)
+                        if s and _FINITE_CLAUSE_VERB_RE.search(_clean_prose_for_drift(u, strip_ir_tags=True))
+                    )
+                    near_end_pre_and = any(
+                        _ends_with_near_cite_ref(mc)
+                        for mc, s in zip(sub_chunks[:-1], sub_cr[:-1])
+                        if s
+                    )
+                    if finite_cr_chunks >= 2 or near_end_pre_and:
+                        unmasked_parts.extend(unmasked_subs)
                         continue
 
+            # 4. Explicit purpose / consequence linkers (`to establish`, `whence`, `yielding`, ...)
             linker_chunks = [c.strip() for c in _CLAUSE_SUB_LINKER_SPLIT_RE.split(part) if c.strip()]
             if len(linker_chunks) >= 2:
                 unmasked_linkers = [unmask_text(c, m_res.mapping, strict=False) for c in linker_chunks]
                 coalesced_linkers = _coalesce_clause_parts(unmasked_linkers, mask_numbers=mask_numbers)
                 if len(coalesced_linkers) >= 2:
-                    cr_per_l = [
-                        {
-                            pin_id
-                            for pin_id, _, _ in _extract_raw_cite_ref_records(u, mask_numbers=mask_numbers)
-                        }
-                        for u in coalesced_linkers
-                    ]
+                    cr_per_l = _chunk_cr_sets(coalesced_linkers)
                     l_with_cr = [s for s in cr_per_l if s]
                     if len(l_with_cr) >= 2 and len(set().union(*l_with_cr)) >= 2:
-                        expanded.extend(coalesced_linkers)
+                        unmasked_parts.extend(coalesced_linkers)
                         continue
-        expanded.append(part)
 
-    unmasked_parts = [unmask_text(c, m_res.mapping, strict=False).strip() for c in expanded]
+            # 5. In Skeleton IR only, allow splitting on `:` ONLY when BOTH sides are full finite-verb
+            # clauses carrying distinct citations (never splitting bullet-opening `Heading: body`)
+            if is_skeleton:
+                colon_chunks = [c.strip() for c in re.split(r":\s+", part) if c.strip()]
+                if len(colon_chunks) >= 2:
+                    unmasked_col = [unmask_text(c, m_res.mapping, strict=False) for c in colon_chunks]
+                    col_weights = [
+                        sum(_extract_clause_anchor_weights(u, mask_numbers=mask_numbers).values())
+                        for u in unmasked_col
+                    ]
+                    col_cr = _chunk_cr_sets(unmasked_col)
+                    col_with_cr = [s for s in col_cr if s]
+                    finite_col = sum(
+                        1
+                        for u, s in zip(unmasked_col, col_cr)
+                        if s and _FINITE_CLAUSE_VERB_RE.search(_clean_prose_for_drift(u, strip_ir_tags=True))
+                    )
+                    if (
+                        all(w >= 3.0 for w in col_weights)
+                        and len(col_with_cr) >= 2
+                        and len(set().union(*col_with_cr)) >= 2
+                        and finite_col >= 2
+                    ):
+                        unmasked_parts.extend(unmasked_col)
+                        continue
+        unmasked_parts.append(unmask_text(part, m_res.mapping, strict=False).strip())
+
     return _coalesce_clause_parts(unmasked_parts, mask_numbers=mask_numbers)
 
 
@@ -2922,30 +3636,85 @@ def _split_claim_clauses(
     text: str,
     *,
     is_skeleton: bool = False,
+    points_only: bool = False,
     mask_numbers: bool = True,
 ) -> list[str]:
     """Split prose or Skeleton IR into atomic claim clauses for citation/ref binding checks."""
     norm = _normalize_newlines(text).strip()
     if not norm:
         return []
+
+    def _append_sentence_clauses(target: list[str], sent: str, *, skel: bool) -> None:
+        sent_clauses = _split_sentence_into_clauses(sent, mask_numbers=mask_numbers, is_skeleton=skel)
+        if (
+            target
+            and len(sent_clauses) == 1
+            and _is_standalone_paren_cite_sent(sent_clauses[0], mask_numbers=mask_numbers)
+        ):
+            target[-1] = f"{target[-1]} {sent_clauses[0]}".strip()
+        else:
+            target.extend(sent_clauses)
+
     if is_skeleton:
         cleaned, _ = extract_locked_terms(norm)
-        clauses: list[str] = []
+        has_points_header = bool(re.search(r"(?im)^\s*\[POINTS\]", cleaned))
+        cur_sec: str | None = None
+        sec_lines: list[tuple[str | None, str]] = []
         for raw_ln in cleaned.splitlines():
             s = raw_ln.strip()
-            if not s or _SKEL_HEADER_LINE_RE.match(s):
+            if not s:
+                continue
+            hm = _SKEL_SECTION_HEADER_RE.match(s)
+            if hm:
+                cur_sec = hm.group(1).upper()
+                rest = hm.group(2).strip()
+                if not rest:
+                    continue
+                s = rest
+            if cur_sec in ("ROLE", "LOCKED_TERMS"):
                 continue
             s = IR_TAG_RE.sub("", s).strip()
             s = re.sub(r"^[-*•]\s+", "", s).strip()
-            if not s:
-                continue
+            if s:
+                sec_lines.append((cur_sec, s))
+
+        # Collect citation/ref IDs owned by `[POINTS]` so `[TRANSITION]` lines carrying exclusive
+        # citations remain protected against swaps while citation-less / echoed `[TRANSITION]`,
+        # `[CONDITIONS]`, and `[CAVEATS]` lines never compete with `[POINTS]` claims.
+        points_cr_ids: set[str] = set()
+        if points_only and has_points_header:
+            for sec, s in sec_lines:
+                if sec == "POINTS":
+                    points_cr_ids.update(
+                        pin_id for pin_id, _, _ in _extract_raw_cite_ref_records(s, mask_numbers=mask_numbers)
+                    )
+
+        clauses: list[str] = []
+        for sec, s in sec_lines:
+            if points_only:
+                if sec in ("CONDITIONS", "CAVEATS"):
+                    continue
+                if sec == "TRANSITION":
+                    trans_ids = {
+                        pin_id for pin_id, _, _ in _extract_raw_cite_ref_records(s, mask_numbers=mask_numbers)
+                    }
+                    if not trans_ids or (has_points_header and trans_ids.issubset(points_cr_ids)):
+                        continue
+                elif has_points_header and sec != "POINTS":
+                    continue
+            elif sec in ("TRANSITION", "CONDITIONS", "CAVEATS"):
+                # In `check_skeleton_drift` (`cand_is_skeleton=True`), only keep non-`[POINTS]`
+                # bullets that actually carry a citation/ref so detached citations floated into
+                # `[CONDITIONS]` are caught without letting prose-only condition bullets compete.
+                if not _extract_raw_cite_ref_records(s, mask_numbers=mask_numbers):
+                    continue
             for sent in _split_raw_sentences(s, mask_numbers=mask_numbers):
-                clauses.extend(_split_sentence_into_clauses(sent, mask_numbers=mask_numbers))
+                _append_sentence_clauses(clauses, sent, skel=True)
         return clauses
 
     clauses = []
     for sent in _split_raw_sentences(norm, mask_numbers=mask_numbers):
-        clauses.extend(_split_sentence_into_clauses(sent, mask_numbers=mask_numbers))
+        _append_sentence_clauses(clauses, sent, skel=False)
     return clauses
 
 
@@ -2982,8 +3751,18 @@ def _check_citation_ref_binding(
     mask_numbers: bool = True,
 ) -> tuple[list[str], list[str], list[str]]:
     """Detect cross-sentence, intra-sentence clause, and sliding citation/ref misbindings."""
-    orig_clauses = _split_claim_clauses(orig_raw, is_skeleton=orig_is_skeleton, mask_numbers=mask_numbers)
-    cand_clauses = _split_claim_clauses(cand_raw, is_skeleton=cand_is_skeleton, mask_numbers=mask_numbers)
+    orig_clauses = _split_claim_clauses(
+        orig_raw,
+        is_skeleton=orig_is_skeleton,
+        points_only=orig_is_skeleton,
+        mask_numbers=mask_numbers,
+    )
+    cand_clauses = _split_claim_clauses(
+        cand_raw,
+        is_skeleton=cand_is_skeleton,
+        points_only=False,
+        mask_numbers=mask_numbers,
+    )
     if len(orig_clauses) < 2 or len(cand_clauses) < 2:
         return [], [], []
 
@@ -3503,7 +4282,7 @@ _PLOT_STYLE_ALL_WORDS: frozenset[str] = _PLOT_STYLE_ANCHOR_WORDS | frozenset(
 )
 
 _TRAILING_CITE_REF_PAREN_RE = re.compile(
-    r"(?:<(?:CITE|REF)_[1-9]\d*>[\s,.;:]*)+$"
+    r"(?:<(?:CITE|REF|LABEL)_[1-9]\d*>[\s,.;:]*)+$"
 )
 
 _PAREN_GLOSS_LEADIN_RE = re.compile(
@@ -3524,20 +4303,23 @@ _APP_COMMA_STOP_WORDS = (
     r"modes?|phases?|fields?|sets?|groups?|representations?"
 )
 
-_APPOSITIVE_GLOSS_RE = re.compile(
-    r"(?:,\s*|(?:---|--|—)\s*)"
-    r"(?:\bi\.e\.(?![A-Za-z])|\b(?:namely|meaning|that\s+is(?:\s+to\s+say)?)\b)[,\s:]*"
-    r"((?:[^,.;!?\n—\)]|,(?!\s*(?:(?:"
-    + _APP_COMMA_STOP_WORDS
-    + r")\b|<[A-Z]+_[1-9]\d*>|[A-Za-z-]+\s*[.;!?]))){4,220}?)"
-    r"(?=(?:,\s*(?:(?:"
-    + _APP_COMMA_STOP_WORDS
-    + r")\b|<[A-Z]+_[1-9]\d*>|[A-Za-z-]+\s*[.;!?])|;|---|--|—|\.(?!\d)|\)|$))",
+_APP_COMMA_STOP_RE = re.compile(
+    r",\s*(?:(?:" + _APP_COMMA_STOP_WORDS + r")\b|<[A-Z]+_[1-9]\d*>|[A-Za-z-]+\s*[.;!?])",
+    re.IGNORECASE,
+)
+_DEF_COMMA_STOP_RE = re.compile(
+    r",\s*(?:where|which|and\s+hence|and\s+thus|so\s+that)\b",
     re.IGNORECASE,
 )
 
-_EMDASH_APPOSITIVE_GLOSS_RE = re.compile(
-    r"(?:---|—)\s*((?:a|an|the)\s+[^.;!?\n—]{8,180}?)\s*(?:---|—)",
+_APPOSITIVE_GLOSS_PREFIX_RE = re.compile(
+    r"(?:,\s*|(?:---|--|—)\s*)"
+    r"(?:\bi\.e\.(?![A-Za-z])|\b(?:namely|meaning|that\s+is(?:\s+to\s+say)?)\b)[,\s:]*",
+    re.IGNORECASE,
+)
+
+_EMDASH_APPOSITIVE_PREFIX_RE = re.compile(
+    r"(?:---|—)\s*(?=(?:a|an|the)\s+)",
     re.IGNORECASE,
 )
 _EMDASH_META_ASIDE_RE = re.compile(
@@ -3548,34 +4330,31 @@ _EMDASH_META_ASIDE_RE = re.compile(
     re.IGNORECASE,
 )
 
-_BY_MEAN_GLOSS_RE = re.compile(
+_BY_MEAN_PREFIX_RE = re.compile(
     r"\bby\s+(?:the\s+term\s+|the\s+|a\s+|an\s+)?"
     r"((?:<MATH_[1-9]\d*>-[A-Za-z][A-Za-z0-9\s'-]{0,40}?|[A-Za-z][A-Za-z0-9\s'-]{1,45}?))"
-    r"(?:\s*<MATH_[1-9]\d*>)?\s*,?\s*we\s+mean\s+"
-    r"([^.;!?\n—]{6,220}?)(?=(?:;|---|--|—|\.(?!\d)|$))",
+    r"(?:\s*<MATH_[1-9]\d*>)?\s*,?\s*we\s+mean\s+",
     re.IGNORECASE,
 )
 
-_DEFINED_AS_GLOSS_RE = re.compile(
+_DEFINED_AS_PREFIX_RE = re.compile(
     r"(?:^|[.;!?]\s+|\n)\s*"
     r"(?:(?:Here|Specifically|Formally|Precisely|Recall\s+that|Note\s+that|"
     r"In\s+this\s+(?:paper|work|section))\s*,?\s+)?"
     r"(?:the\s+|a\s+|an\s+)?"
     r"((?:<MATH_[1-9]\d*>-[A-Za-z][A-Za-z0-9\s'-]{0,40}?|[A-Za-z][A-Za-z0-9\s'-]{2,45}?))"
     r"(?:\s*<MATH_[1-9]\d*>)?\s+"
-    r"(?:is|are)\s+defined\s+(?:as|to\s+be)\s+"
-    r"([^.;!?\n—]{6,220}?)(?=(?:,\s*(?:where|which|and\s+hence|and\s+thus|so\s+that)\b|;|---|--|—|\.(?!\d)|$))",
+    r"(?:is|are)\s+defined\s+(?:as|to\s+be)\s+",
     re.IGNORECASE,
 )
 
-_WE_DEFINE_GLOSS_RE = re.compile(
+_WE_DEFINE_PREFIX_RE = re.compile(
     r"(?:^|[.;!?]\s+|\n)\s*"
     r"(?:(?:Here|Specifically|Formally|Precisely)\s*,?\s+)?"
     r"we\s+define\s+(?:the\s+|a\s+|an\s+)"
     r"((?:<MATH_[1-9]\d*>-[A-Za-z][A-Za-z0-9\s'-]{0,40}?|[A-Za-z][A-Za-z0-9\s'-]{2,45}?))"
     r"(?:\s*<MATH_[1-9]\d*>)?\s+"
-    r"(?:as|to\s+be)\s+"
-    r"([^.;!?\n—]{6,220}?)(?=(?:,\s*(?:where|which|and\s+hence|and\s+thus|so\s+that)\b|;|---|--|—|\.(?!\d)|$))",
+    r"(?:as|to\s+be)\s+",
     re.IGNORECASE,
 )
 
@@ -3591,8 +4370,15 @@ _GLOSS_CANON_MAP: dict[str, str] = {
     "analog": "analog",
     "analogs": "analog",
     "analogous": "analog",
+    "analogously": "analog",
+    "neighbour": "neighbor",
+    "neighbours": "neighbor",
+    "neighbouring": "neighbor",
     "neighbourhood": "neighbor",
     "neighbourhoods": "neighbor",
+    "neighbor": "neighbor",
+    "neighbors": "neighbor",
+    "neighboring": "neighbor",
     "neighborhood": "neighbor",
     "neighborhoods": "neighbor",
     "continuous": "continu",
@@ -3612,6 +4398,19 @@ _GLOSS_CANON_MAP: dict[str, str] = {
     "topologies": "topolog",
     "topological": "topolog",
     "topologically": "topolog",
+    "quantity": "quantit",
+    "quantities": "quantit",
+    "approximation": "approximat",
+    "approximations": "approximat",
+    "different": "differ",
+    "differently": "differ",
+    "difference": "differ",
+    "differences": "differ",
+    "accuracy": "accurat",
+    "distance": "distanc",
+    "distances": "distanc",
+    "range": "range",
+    "ranges": "range",
 }
 
 
@@ -3660,12 +4459,159 @@ def _gloss_token_stem(word: str) -> str:
     return w
 
 
+_LABEL_META_PAREN_RE = re.compile(
+    r"^(?:(?:with|for)\s+)?"
+    r"(?:(?:equation|eq\.?|eqs\.?|fig\.?|figs\.?|figure|table|tab\.?|sec\.?|secs\.?|section|"
+    r"app\.?|appendix|thm\.?|theorem|lem\.?|lemma|prop\.?|proposition|def\.?|definition|"
+    r"cor\.?|corollary)\s+)?"
+    r"(?:(?:label(?:ed|s)?|tag(?:ged)?)\s*:?\s*)?"
+    r"<LABEL_[1-9]\d*>(?:\s*(?:,|;|and)\s*<LABEL_[1-9]\d*>)*[\s,.;:]*$",
+    re.IGNORECASE,
+)
+_LABEL_META_INLINE_RE = re.compile(
+    r"\b(?:(?:equation|eq\.?|eqs\.?|fig\.?|figs\.?|figure|table|tab\.?|sec\.?|secs\.?|section|"
+    r"app\.?|appendix|thm\.?|theorem|lem\.?|lemma|prop\.?|proposition|def\.?|definition|"
+    r"cor\.?|corollary)\s+)?(?:label(?:ed|s)?|tag(?:ged)?)\s*:?\s*<LABEL_[1-9]\d*>",
+    re.IGNORECASE,
+)
+_INLINE_CITE_REF_ASIDE_RE = re.compile(
+    r"(?:\b(?:see|cf\.?|compare)\s+)?\b(?:Ref|Refs|Eq|Eqs|Fig|Figs|Sec|Secs|App|Tab|"
+    r"Appendix|Section|Figure|Equation|Table)s?\.?\s*~?\s*<(?:CITE|REF|LABEL)_[1-9]\d*>",
+    re.IGNORECASE,
+)
+
+
+def _is_label_meta_paren(inner_masked: str) -> bool:
+    """Return True if a parenthetical is a LaTeX `<LABEL_k>` meta-annotation rather than a term gloss."""
+    if "<LABEL_" not in inner_masked:
+        return False
+    if _LABEL_META_PAREN_RE.match(inner_masked):
+        return True
+    if _LABEL_META_INLINE_RE.search(inner_masked):
+        rem = _LABEL_META_INLINE_RE.sub(" ", inner_masked)
+        rem = _CITE_REF_PAREN_BOILERPLATE_RE.sub(" ", rem)
+        rem = PLACEHOLDER_RE.sub(" ", rem)
+        rem_words = [w for w in re.findall(r"[A-Za-z]{3,}", rem) if w.lower() not in _GLOSS_STOPWORDS]
+        if len(rem_words) <= 2:
+            return True
+    return False
+
+
+# Conservative domain-general neutral prose synonym equivalence classes for gloss preservation matching
+# (strictly neutral non-technical prose words; never merges distinct physics/math predicates)
+_GLOSS_SYNONYM_GROUPS: tuple[frozenset[str], ...] = (
+    frozenset({"analog", "akin", "similar", "resembl", "comparabl", "counterpart", "reminisc"}),
+    frozenset({"count", "number", "quantit", "amount"}),
+    frozenset({"averag", "mean"}),
+    frozenset({"adjac", "neighbor"}),
+    frozenset({"approx", "approximat"}),
+    frozenset({"rapid", "fast", "quick"}),
+    frozenset({"distinct", "differ"}),
+    frozenset({"precis", "accurat"}),
+    frozenset({"distanc", "range"}),
+    frozenset({"size", "magnitud"}),
+    frozenset({"numer", "multipl"}),
+)
+_GLOSS_SYNONYM_LOOKUP: dict[str, frozenset[str]] = {
+    st: grp for grp in _GLOSS_SYNONYM_GROUPS for st in grp
+}
+
+
+def _trim_unbalanced_parens(body: str) -> str:
+    """Trim any unclosed `(` or unmatched `)` suffix from a gloss body (fallback for malformed input)."""
+    if "(" not in body and ")" not in body:
+        return body
+    stack: list[int] = []
+    for idx, ch in enumerate(body):
+        if ch == "(":
+            stack.append(idx)
+        elif ch == ")":
+            if stack:
+                stack.pop()
+            else:
+                return body[:idx]
+    if stack:
+        return body[: stack[0]]
+    return body
+
+
+def _scan_balanced_gloss_body(
+    work: str,
+    start: int,
+    *,
+    mode: str,
+    min_len: int = 4,
+    max_len: int = 220,
+) -> tuple[str, int] | None:
+    """Scan a gloss body starting at `start` while keeping nested `(...)` balanced so internal
+    `;`/`,`/`.` inside nested parentheticals never truncate the gloss or emit unbalanced `(`."""
+    n = len(work)
+    limit = min(n, start + max_len)
+    depth = 0
+    i = start
+
+    while i < limit:
+        ch = work[i]
+        if ch == "(":
+            depth += 1
+            i += 1
+            continue
+        if ch == ")":
+            if depth > 0:
+                depth -= 1
+                i += 1
+                continue
+            # Closing an outer parenthetical that wraps this gloss trigger
+            break
+        if depth == 0:
+            if mode == "emdash":
+                if work.startswith("---", i):
+                    body = work[start:i]
+                    if len(body.strip()) >= min_len:
+                        return body, i + 3
+                    return None
+                if ch == "—":
+                    body = work[start:i]
+                    if len(body.strip()) >= min_len:
+                        return body, i + 1
+                    return None
+                if ch in ".;!?\n":
+                    return None
+            else:
+                if ch in ";!?\n—" or work.startswith("---", i) or work.startswith("--", i):
+                    break
+                if ch == "." and not (i + 1 < n and work[i + 1].isdigit()):
+                    break
+                if ch == ",":
+                    if mode == "appositive" and _APP_COMMA_STOP_RE.match(work, i):
+                        break
+                    if mode == "defined_as" and _DEF_COMMA_STOP_RE.match(work, i):
+                        break
+        i += 1
+
+    if mode == "emdash":
+        return None
+
+    raw_body = work[start:i]
+    span_end = i
+    if depth > 0:
+        trimmed = _trim_unbalanced_parens(raw_body)
+        span_end = start + len(trimmed)
+        raw_body = trimmed
+
+    if len(raw_body.strip()) < min_len:
+        return None
+    return raw_body, span_end
+
+
 def _extract_gloss_stems(text: str) -> list[str]:
     """Extract ordered, deduplicated content-word stems from prose text (ignoring math, placeholders & stopwords)."""
     work = text
     if "$" in work or r"\(" in work or r"\[" in work or r"\begin{" in work:
         work = mask_text(work, mask_numbers=False, preserve_comments=False).masked
-    cleaned = PLACEHOLDER_RE.sub(" ", work)
+    cleaned = _INLINE_CITE_REF_ASIDE_RE.sub(" ", work)
+    cleaned = PLACEHOLDER_RE.sub(" ", cleaned)
+    cleaned = _normalize_tex_accents(cleaned)
     for _ in range(2):
         cleaned = _FMT_MACRO_RE.sub(r"\1", cleaned)
     cleaned = _STRAY_TEX_CMD_RE.sub(" ", cleaned)
@@ -3701,6 +4647,9 @@ def is_gloss_preserved_in_prose(
     def _stem_matched(st: str) -> bool:
         if st in cand_stems:
             return True
+        syns = _GLOSS_SYNONYM_LOOKUP.get(st)
+        if syns and any(syn in cand_stems for syn in syns):
+            return True
         if len(st) >= 6:
             return any(
                 (cs.startswith(st) or st.startswith(cs))
@@ -3721,8 +4670,15 @@ def is_gloss_preserved_in_prose(
         unique_stems = [st for st in core_stems if st not in outside_stems]
         if unique_stems:
             matched_unique = sum(1 for st in unique_stems if _stem_matched(st))
-            if len(unique_stems) <= 2:
-                if matched_unique < len(unique_stems):
+            if len(unique_stems) == 1:
+                if matched_unique < 1:
+                    return False
+            elif len(unique_stems) == 2:
+                # When a >=3-stem gloss already passes >=65% core recall, outside-prose overlap
+                # shrinking unique_stems to 2 must not eliminate the 1-word paraphrase allowance;
+                # still require >=1/2 unique stems so pure outside-prose spillover (0/2) stays blocked.
+                req_unique = 1 if len(core_stems) >= 3 else 2
+                if matched_unique < req_unique:
                     return False
             elif matched_unique / len(unique_stems) < 0.65:
                 return False
@@ -3794,19 +4750,41 @@ def _extract_preceding_term_phrase(
     return " ".join(kept)
 
 
-def extract_term_glosses(
-    text: str,
-    *,
-    mask_res: MaskResult | None = None,
-    mask_numbers: bool = True,
+def _split_skeleton_gloss_sections(masked_text: str) -> tuple[str, str] | None:
+    """If `masked_text` is a Skeleton IR with both `[POINTS]` and `[CONDITIONS]`/`[CAVEATS]`,
+    return `(points_masked, cond_masked)` so restated condition glosses can be deduplicated and
+    `[POINTS]` outside-prose checks are not contaminated by `[CONDITIONS]` echoes."""
+    low = masked_text.lower()
+    if "[points]" not in low or ("[conditions]" not in low and "[caveats]" not in low):
+        return None
+    points_lines: list[str] = []
+    cond_lines: list[str] = []
+    cur_sec: str | None = None
+    for ln in _normalize_newlines(masked_text).splitlines():
+        hm = _SKEL_SECTION_HEADER_RE.match(ln)
+        if hm:
+            cur_sec = hm.group(1).upper()
+            rest = hm.group(2).strip()
+            if rest:
+                if cur_sec in ("CONDITIONS", "CAVEATS"):
+                    cond_lines.append(rest)
+                elif cur_sec in ("POINTS", "TRANSITION"):
+                    points_lines.append(rest)
+            continue
+        if cur_sec in ("CONDITIONS", "CAVEATS"):
+            cond_lines.append(ln)
+        elif cur_sec in ("POINTS", "TRANSITION"):
+            points_lines.append(ln)
+    if not points_lines or not cond_lines:
+        return None
+    return "\n".join(points_lines), "\n".join(cond_lines)
+
+
+def _extract_glosses_from_prepared(
+    work: str,
+    mapping: dict[str, str],
 ) -> list[TermGloss]:
-    """Extract author-written inline term definitions/glosses from raw or masked LaTeX prose."""
-    m_res = (
-        mask_res
-        if mask_res is not None
-        else mask_text(_normalize_newlines(text).strip(), mask_numbers=mask_numbers, preserve_comments=False)
-    )
-    work = _prepare_masked_for_gloss_scan(m_res.masked)
+    """Scan prepared masked prose text for inline term glosses."""
     if not work.strip():
         return []
 
@@ -3814,16 +4792,33 @@ def extract_term_glosses(
     covered_spans: list[tuple[int, int]] = []
     seen_gloss_keys: set[str] = set()
 
-    def _overlaps(s: int, e: int) -> bool:
-        return any(not (e <= cs or s >= ce) for cs, ce in covered_spans)
+    def _can_register_span(s: int, e: int, *, allow_supersede_paren: bool = False) -> list[int] | None:
+        """Return indices of strictly-contained inner `paren` glosses to supersede, or None if blocked."""
+        supersede: list[int] = []
+        for idx, gl in enumerate(glosses):
+            cs, ce = gl.span
+            if e <= cs or s >= ce:
+                continue
+            if allow_supersede_paren and gl.pattern == "paren" and s <= cs and ce <= e:
+                supersede.append(idx)
+            else:
+                return None
+        return supersede
 
-    def _register(term: str, raw_body_masked: str, pattern: str, span: tuple[int, int]) -> None:
+    def _register(
+        term: str,
+        raw_body_masked: str,
+        pattern: str,
+        span: tuple[int, int],
+        *,
+        supersede_indices: list[int] | None = None,
+    ) -> None:
         body_clean = raw_body_masked.strip(" \t\r\n,;:—–-")
-        if not body_clean or _is_cite_or_ref_paren(body_clean):
+        if not body_clean or _is_cite_or_ref_paren(body_clean) or _is_label_meta_paren(body_clean):
             return
         if prose_word_count(body_clean) > 35:
             return
-        clean_term = unmask_text(term.strip(), m_res.mapping, strict=False).strip()
+        clean_term = unmask_text(term.strip(), mapping, strict=False).strip()
         term_stems = set(_extract_gloss_stems(clean_term))
         core_stems = [st for st in _extract_gloss_stems(body_clean) if st not in term_stems]
         if pattern in ("appositive", "by_mean"):
@@ -3831,13 +4826,18 @@ def extract_term_glosses(
                 return
         elif len(core_stems) < 2:
             return
-        unmasked_gloss = unmask_text(body_clean, m_res.mapping, strict=False)
+        unmasked_gloss = unmask_text(body_clean, mapping, strict=False)
         unmasked_gloss = re.sub(r"\s+", " ", unmasked_gloss).strip(" ,;:")
         if not unmasked_gloss:
             return
         key = unmasked_gloss.lower()
         if key in seen_gloss_keys:
             return
+        if supersede_indices:
+            for idx in sorted(supersede_indices, reverse=True):
+                old_gl = glosses.pop(idx)
+                covered_spans.pop(idx)
+                seen_gloss_keys.discard(old_gl.gloss.lower())
         seen_gloss_keys.add(key)
         covered_spans.append(span)
         glosses.append(
@@ -3867,6 +4867,7 @@ def extract_term_glosses(
                 if (
                     inner
                     and not _is_cite_or_ref_paren(inner)
+                    and not _is_label_meta_paren(inner)
                     and not re.fullmatch(r"[A-Z0-9-]{2,8}s?", inner)
                     and not re.fullmatch(r"[a-zA-Z0-9]{1,3}|[ivxIVX]{1,4}", inner)
                     and not _NON_GLOSS_PAREN_PREFIX_RE.match(inner)
@@ -3875,7 +4876,7 @@ def extract_term_glosses(
                 ):
                     term = _extract_preceding_term_phrase(
                         work[max(0, i - 90) : i],
-                        mapping=m_res.mapping,
+                        mapping=mapping,
                     )
                     if term:
                         body = _PAREN_GLOSS_LEADIN_RE.sub("", inner).strip()
@@ -3884,63 +4885,153 @@ def extract_term_glosses(
                 continue
         i += 1
 
-    # 2. Appositive `i.e.` / `namely` / `meaning` / `that is` glosses
-    for m in _APPOSITIVE_GLOSS_RE.finditer(work):
-        if _overlaps(m.start(), m.end()):
+    # 2. Appositive `i.e.` / `namely` / `meaning` / `that is` glosses (balanced-paren scan)
+    for m in _APPOSITIVE_GLOSS_PREFIX_RE.finditer(work):
+        scanned = _scan_balanced_gloss_body(work, m.end(), mode="appositive", min_len=4, max_len=220)
+        if scanned is None:
             continue
-        body = m.group(1).strip()
-        if _NON_GLOSS_PAREN_PREFIX_RE.match(body) or _is_plot_or_layout_paren(body):
+        raw_body, span_end = scanned
+        sup = _can_register_span(m.start(), span_end, allow_supersede_paren=True)
+        if sup is None:
+            continue
+        body = raw_body.strip()
+        if not body or _NON_GLOSS_PAREN_PREFIX_RE.match(body) or _is_plot_or_layout_paren(body):
             continue
         term = _extract_preceding_term_phrase(
             work[max(0, m.start() - 90) : m.start()],
-            mapping=m_res.mapping,
+            mapping=mapping,
         )
         if term:
-            _register(term, body, "appositive", (m.start(), m.end()))
+            _register(term, body, "appositive", (m.start(), span_end), supersede_indices=sup)
 
-    # 2b. Paired em-dash appositive glosses: `<term>---the/a/an <gloss>---`
-    for m in _EMDASH_APPOSITIVE_GLOSS_RE.finditer(work):
-        if _overlaps(m.start(), m.end()):
+    # 2b. Paired em-dash appositive glosses: `<term>---the/a/an <gloss>---` (balanced-paren scan)
+    for m in _EMDASH_APPOSITIVE_PREFIX_RE.finditer(work):
+        scanned = _scan_balanced_gloss_body(work, m.end(), mode="emdash", min_len=8, max_len=180)
+        if scanned is None:
             continue
-        body = m.group(1).strip()
+        raw_body, span_end = scanned
+        sup = _can_register_span(m.start(), span_end, allow_supersede_paren=True)
+        if sup is None:
+            continue
+        body = raw_body.strip()
         if (
-            _NON_GLOSS_PAREN_PREFIX_RE.match(body)
+            not body
+            or _NON_GLOSS_PAREN_PREFIX_RE.match(body)
             or _is_plot_or_layout_paren(body)
             or _EMDASH_META_ASIDE_RE.search(body)
         ):
             continue
         term = _extract_preceding_term_phrase(
             work[max(0, m.start() - 90) : m.start()],
-            mapping=m_res.mapping,
+            mapping=mapping,
         )
         if term:
-            _register(term, body, "appositive", (m.start(), m.end()))
+            _register(term, body, "appositive", (m.start(), span_end), supersede_indices=sup)
 
-    # 3. `By X we mean Y`
-    for m in _BY_MEAN_GLOSS_RE.finditer(work):
-        if _overlaps(m.start(), m.end()):
+    # 3. `By X we mean Y` (balanced-paren scan)
+    for m in _BY_MEAN_PREFIX_RE.finditer(work):
+        scanned = _scan_balanced_gloss_body(work, m.end(), mode="by_mean", min_len=6, max_len=220)
+        if scanned is None:
+            continue
+        raw_body, span_end = scanned
+        sup = _can_register_span(m.start(), span_end, allow_supersede_paren=True)
+        if sup is None:
             continue
         term = m.group(1).strip()
-        body = m.group(2).strip()
-        if _is_valid_explicit_term(term):
-            _register(term, body, "by_mean", (m.start(), m.end()))
+        body = raw_body.strip()
+        if body and _is_valid_explicit_term(term):
+            _register(term, body, "by_mean", (m.start(), span_end), supersede_indices=sup)
 
-    # 4. `X is defined as Y` and `We define X as Y` (prose definitions, ignoring formula-only math definitions)
-    for def_pat in (_DEFINED_AS_GLOSS_RE, _WE_DEFINE_GLOSS_RE):
+    # 4. `X is defined as Y` and `We define X as Y` (prose definitions, balanced-paren scan)
+    for def_pat in (_DEFINED_AS_PREFIX_RE, _WE_DEFINE_PREFIX_RE):
         for m in def_pat.finditer(work):
-            if _overlaps(m.start(), m.end()):
+            scanned = _scan_balanced_gloss_body(work, m.end(), mode="defined_as", min_len=6, max_len=220)
+            if scanned is None:
+                continue
+            raw_body, span_end = scanned
+            sup = _can_register_span(m.start(), span_end, allow_supersede_paren=True)
+            if sup is None:
                 continue
             term = m.group(1).strip()
-            body = m.group(2).strip()
-            if not _is_valid_explicit_term(term):
+            body = raw_body.strip()
+            if not body or not _is_valid_explicit_term(term):
                 continue
             if _NON_GLOSS_PAREN_PREFIX_RE.match(body):
                 continue
             if re.match(r"^(?:the\s+)?<(?:MATH|DMATH)_[1-9]\d*>", body, re.IGNORECASE):
                 continue
-            _register(term, body, "defined_as", (m.start(), m.end()))
+            _register(term, body, "defined_as", (m.start(), span_end), supersede_indices=sup)
 
     return glosses
+
+
+def _extract_term_glosses_with_work(m_res: MaskResult) -> list[tuple[TermGloss, str]]:
+    """Return `(TermGloss, outside_masked)` pairs with `[POINTS]`-vs-`[CONDITIONS]` dedup for Skeleton IR."""
+    sec_split = _split_skeleton_gloss_sections(m_res.masked)
+    if sec_split is None:
+        work = _prepare_masked_for_gloss_scan(m_res.masked)
+        return [
+            (gl, work[: gl.span[0]] + " " + work[gl.span[1] :])
+            for gl in _extract_glosses_from_prepared(work, m_res.mapping)
+        ]
+
+    points_masked, cond_masked = sec_split
+    points_work = _prepare_masked_for_gloss_scan(points_masked)
+    cond_work = _prepare_masked_for_gloss_scan(cond_masked)
+
+    points_glosses = _extract_glosses_from_prepared(points_work, m_res.mapping)
+    cond_glosses_raw = _extract_glosses_from_prepared(cond_work, m_res.mapping)
+
+    # `[POINTS]` glosses isolate `outside_masked` to `[POINTS]` so `[CONDITIONS]` echoes never shrink `unique_stems`.
+    results: list[tuple[TermGloss, str]] = [
+        (gl, points_work[: gl.span[0]] + " " + points_work[gl.span[1] :])
+        for gl in points_glosses
+    ]
+    seen_keys = {gl.gloss.lower() for gl in points_glosses}
+    points_prose_stems = set(_extract_gloss_stems(_clean_prose_for_drift(points_masked, strip_ir_tags=True)))
+    points_gloss_stem_sets = [
+        set(pg.core_stems) | set(_extract_gloss_stems(pg.term))
+        for pg in points_glosses
+    ]
+
+    for cg in cond_glosses_raw:
+        if cg.gloss.lower() in seen_keys:
+            continue
+        if cg.core_stems:
+            # 1. Skip if 100% of defining stems already live in `[POINTS]` prose
+            if all(st in points_prose_stems for st in cg.core_stems):
+                continue
+            # 2. Skip if `cg` restates an existing `[POINTS]` gloss (avoids suppressing unique
+            #    `[CONDITIONS]` glosses that merely share incidental nouns with `[POINTS]`).
+            restates_points_gloss = any(
+                (ov := sum(1 for st in cg.core_stems if st in pg_stems)) == len(cg.core_stems)
+                or (ov >= 2 and (ov / len(cg.core_stems)) >= 0.5)
+                for pg_stems in points_gloss_stem_sets
+            )
+            if restates_points_gloss:
+                continue
+        seen_keys.add(cg.gloss.lower())
+        # Non-deduplicated `[CONDITIONS]` glosses include `points_work` in `outside_masked` so
+        # incidental `[POINTS]` words cannot excuse dropping the unique defining stems of `cg`.
+        cond_outside = points_work + " " + cond_work[: cg.span[0]] + " " + cond_work[cg.span[1] :]
+        results.append((cg, cond_outside))
+
+    return results
+
+
+def extract_term_glosses(
+    text: str,
+    *,
+    mask_res: MaskResult | None = None,
+    mask_numbers: bool = True,
+) -> list[TermGloss]:
+    """Extract author-written inline term definitions/glosses from raw or masked LaTeX prose."""
+    m_res = (
+        mask_res
+        if mask_res is not None
+        else mask_text(_normalize_newlines(text).strip(), mask_numbers=mask_numbers, preserve_comments=False)
+    )
+    return [gl for gl, _ in _extract_term_glosses_with_work(m_res)]
 
 
 def _check_dropped_term_gloss(
@@ -3950,16 +5041,14 @@ def _check_dropped_term_gloss(
     approved_rephrases: dict[str, str] | None = None,
 ) -> DriftAlert | None:
     """Flag when an author-written inline term gloss from original is silently dropped in candidate."""
-    glosses = extract_term_glosses("", mask_res=orig_res)
-    if not glosses:
+    gloss_items = _extract_term_glosses_with_work(orig_res)
+    if not gloss_items:
         return None
 
-    work = _prepare_masked_for_gloss_scan(orig_res.masked)
     dropped: list[TermGloss] = []
 
-    for gl in glosses:
+    for gl, outside_masked in gloss_items:
         eff_gloss = gl.gloss
-        outside_masked = work[: gl.span[0]] + " " + work[gl.span[1] :]
         outside_prose = _clean_prose_for_drift(outside_masked, strip_ir_tags=True)
 
         # If the glossed TERM itself was retired via `approved_rephrases`, skip its gloss;
@@ -5201,6 +6290,28 @@ _SENT_ABBR_RE = re.compile(
 _BULLET_LINE_RE = re.compile(r"^\s*[-*•]\s+(.+)$")
 
 
+def _dmath_boundary_mode(raw_dmath: str) -> str:
+    """Classify whether a display-math block ends mid-sentence, explicitly ends a sentence, or is neutral."""
+    if not raw_dmath:
+        return "neutral"
+    inner = _extract_math_interior(raw_dmath)
+    inner = _LABEL_IN_MATH_RE.sub(" ", inner)
+    inner = re.sub(r"\\(?:nonumber|notag)\b|\\tag\*?\{[^{}]*\}", " ", inner)
+    inner = re.sub(r"(?:\\(?:quad|qquad|,|;|!|:)|~|\s)+$", "", inner)
+    # Unwrap trailing `\text{...}` / `\mathrm{...}` if present so terminal punctuation inside `\text{...}` is seen
+    m_trail_txt = re.search(r"\\(?:text|textrm|mathrm)\{([^{}]*)\}\s*$", inner)
+    if m_trail_txt:
+        inner = (inner[: m_trail_txt.start()] + " " + m_trail_txt.group(1)).rstrip()
+        inner = re.sub(r"(?:\\(?:quad|qquad|,|;|!|:)|~|\s)+$", "", inner)
+    if not inner:
+        return "neutral"
+    if inner[-1] in ",;:=+-":
+        return "mid_sentence"
+    if inner[-1] in ".!?":
+        return "sentence_end"
+    return "neutral"
+
+
 def _split_raw_sentences(original_text: str, *, mask_numbers: bool = True) -> list[str]:
     """Split raw LaTeX text into sentences while preserving abbreviations and math blocks."""
     text = _normalize_newlines(original_text).strip()
@@ -5210,7 +6321,34 @@ def _split_raw_sentences(original_text: str, *, mask_numbers: bool = True) -> li
     masked = m_res.masked
     protected = _SENT_ABBR_RE.sub(lambda m: m.group(0).replace(".", "_DOT_"), masked)
     protected = ABBR_DOT_RE.sub(lambda m: m.group(0).replace(".", "_DOT_"), protected)
-    raw_chunks = re.split(r"(?<=[.!?])\s+(?=[A-Z0-9(\[<\"'`\\])", protected)
+
+    # Mark sentence boundaries immediately following display-math blocks `<DMATH_k>`
+    def _mark_dmath_break(m: re.Match[str]) -> str:
+        tok = m.group(1)
+        nxt = m.group(2)
+        mode = _dmath_boundary_mode(m_res.mapping.get(tok, ""))
+        if mode == "mid_sentence":
+            return m.group(0)
+        if mode == "sentence_end":
+            return f"{tok}\x1f{nxt}"
+        # Neutral / pre-masked `<DMATH_k>`: split before capitalized new sentence (`By ...`, `(See ...)`)
+        # or equation-reference subject (`(<REF_3>) yields ...`, not trailing `(<REF_3>).`)
+        if re.match(r"^(?:[A-Z]|\([A-Z])", nxt):
+            return f"{tok}\x1f{nxt}"
+        if re.match(r"^\(<(?:REF|CITE)_[1-9]\d*>\)\s+[A-Za-z]{2,}", nxt):
+            return f"{tok}\x1f{nxt}"
+        return m.group(0)
+
+    protected = re.sub(
+        r"(<DMATH_[1-9]\d*>)\s+(\(<(?:REF|CITE)_[1-9]\d*>\)\s+[A-Za-z]{2,}|\([A-Z]|[A-Z0-9(\[<\"'`\\])",
+        _mark_dmath_break,
+        protected,
+    )
+
+    raw_chunks = re.split(
+        r"\x1f|(?:(?<=[.!?])|(?<=[.!?][)\]'\"])|(?<=[.!?]''))\s+(?=[A-Z0-9(\[<\"'`\\])",
+        protected,
+    )
     sentences: list[str] = []
     for chunk in raw_chunks:
         cleaned = chunk.replace("_DOT_", ".").strip()
@@ -5872,7 +7010,8 @@ def audit_draft(
     word_ratio = round(cand_wc / orig_wc, 3) if orig_wc > 0 else 0.0
 
     # Deterministic drift alerts (including context-aware approved_rephrases)
-    orig_prose = _clean_prose_for_drift(orig_m.masked, strip_ir_tags=False)
+    orig_is_skeleton = bool(IR_TAG_RE.search(orig_strip) or LIST_OR_HEADING_RE.search(orig_strip))
+    orig_prose = _clean_prose_for_drift(orig_m.masked, strip_ir_tags=orig_is_skeleton)
     cand_prose = _clean_prose_for_drift(cand_m.masked, strip_ir_tags=False)
     drift_alerts = _run_drift_alerts(
         orig_m,
@@ -5884,8 +7023,8 @@ def audit_draft(
         skeleton_text=skel_norm,
         include_missing_terms=True,
         include_entity_binding=True,
-        include_math_num_binding=True,
-        orig_is_skeleton=False,
+        include_math_num_binding=not orig_is_skeleton,
+        orig_is_skeleton=orig_is_skeleton,
         cand_is_skeleton=False,
         include_paren_patch=True,
         mask_numbers=mask_numbers,
@@ -6039,7 +7178,12 @@ def inspect_text_locks(
             builtin_guarded_predicates.append({"rule": rule_name, "matches": hits})
 
     is_skel = bool(IR_TAG_RE.search(clean_text) or LIST_OR_HEADING_RE.search(clean_text))
-    clauses = _split_claim_clauses(clean_text, is_skeleton=is_skel, mask_numbers=mask_numbers)
+    clauses = _split_claim_clauses(
+        clean_text,
+        is_skeleton=is_skel,
+        points_only=is_skel,
+        mask_numbers=mask_numbers,
+    )
     tracked_refs: list[dict[str, Any]] = []
     seen_cr: set[tuple[int, str]] = set()
     for c_idx, clause in enumerate(clauses, start=1):

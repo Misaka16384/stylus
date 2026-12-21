@@ -2829,6 +2829,450 @@ def test_extended_weak_negation_negated_verbs_adjective_chains_and_citation_stre
     assert "high_drift_alert:ENTITY_BINDING_SHIFT" in srep_strict.hard_errors
 
 
+def test_entity_binding_v533_skeleton_sections_heading_colon_with_subclause_and_sentence_bounds() -> None:
+    """Verify general fixes for ENTITY_BINDING_SHIFT in Skeleton->Candidate & prose sentence boundaries
+    while preserving true cross-claim swaps, intra-sentence swaps, and skeleton citation detachment."""
+    from asr.audit import _split_raw_sentences
+
+    # 1. Skeleton [POINTS]-only filtering + bullet-opening `Heading: body` colon + `;` -> `, with ...`
+    #    + standalone parenthetical citation sentence + `<DMATH_k>` sentence boundary
+    skel = (
+        "[ROLE] context\n"
+        "[TRANSITION] Connect earlier duality results to our lattice formulation.\n"
+        "[POINTS]\n"
+        "- [rigor: context] Overview of Sec. <REF_1>: algebraic construction of local algebras and charge sectors (Definition <REF_2>).\n"
+        "- [rigor: derivation] Non-unique dual lattice model (part <REF_3>): microscopic realization via spin chains.\n"
+        "- [rigor: literature] Entanglement, thermalization, and chaos in gapped and gapless chains <CITE_2>; holographic duals in black holes and curved geometries <CITE_3>.\n"
+        "- [rigor: proof] Correlation decay bound (Lemma A.3 of <CITE_1>) <DMATH_2> By (<REF_4>), the spectral gap remains finite.\n"
+        "[CONDITIONS]\n"
+        "- Applies to local algebras and charge sectors on infinite spin chains.\n"
+        "- Assumes finite-range interactions across gapped and gapless chains.\n"
+        "[CAVEATS]\n"
+        "- Holographic duals require large central charge.\n"
+    )
+    cand_faithful = (
+        "In Section <REF_1>, we give an algebraic construction of local algebras and charge sectors. "
+        "The formal axioms are collected in Definition~<REF_2>. "
+        "We obtain a non-unique dual lattice realization via spin chains (part~<REF_3>). "
+        "Entanglement, thermalization, and chaos have been studied in gapped and gapless chains~<CITE_2>, "
+        "with holographic duals explored in black holes and curved geometries~<CITE_3>. "
+        "The correlation decay bound holds exponentially. (See Lemma A.3 of <CITE_1>.) <DMATH_2> "
+        "By (<REF_4>), the spectral gap remains finite."
+    )
+    alerts_ok = evaluate_candidate_drift(skel, cand_faithful, skeleton_text=skel)
+    assert not any(a.code == "ENTITY_BINDING_SHIFT" for a in alerts_ok), alerts_ok
+
+    # Same skeleton + candidate passed through `audit_draft` must also be zero-FP on ENTITY_BINDING_SHIFT
+    aud_ok = audit_draft(skel, cand_faithful, strict_alerts=True)
+    assert not any(a.code == "ENTITY_BINDING_SHIFT" for a in aud_ok.drift_alerts), aud_ok.drift_alerts
+
+    # 2. True swaps MUST STILL HARD-BLOCK!
+    # 2a. Swapping `<CITE_2>` and `<CITE_3>` across `, with ...`
+    cand_swap_with = cand_faithful.replace("<CITE_2>", "<TMP>").replace("<CITE_3>", "<CITE_2>").replace("<TMP>", "<CITE_3>")
+    assert any(
+        a.code == "ENTITY_BINDING_SHIFT" and a.severity == "high"
+        for a in evaluate_candidate_drift(skel, cand_swap_with, skeleton_text=skel)
+    )
+    # 2b. Swapping `<CITE_1>` (in parenthetical citation sentence) and `<REF_4>` (after `<DMATH_2>`)
+    cand_swap_dmath = cand_faithful.replace("<CITE_1>", "<TMP>").replace("<REF_4>", "<CITE_1>").replace("<TMP>", "<REF_4>")
+    assert any(
+        a.code == "ENTITY_BINDING_SHIFT" and a.severity == "high"
+        for a in evaluate_candidate_drift(skel, cand_swap_dmath, skeleton_text=skel)
+    )
+    # 2c. Swapping `<REF_1>` (section overview) and `<REF_3>` (dual lattice model)
+    cand_swap_sec = cand_faithful.replace("<REF_1>", "<TMP>").replace("<REF_3>", "<REF_1>").replace("<TMP>", "<REF_3>")
+    assert any(
+        a.code == "ENTITY_BINDING_SHIFT" and a.severity == "high"
+        for a in evaluate_candidate_drift(skel, cand_swap_sec, skeleton_text=skel)
+    )
+
+    # 3. Genuine two-claim finite-clause colon swap inside a skeleton bullet MUST STILL HARD-BLOCK!
+    skel_fin_colon = (
+        "[ROLE] derivation\n"
+        "[POINTS]\n"
+        r"- [rigor: proof] The map $\phi$ is injective~\cite[Thm.~1.5]{k1}: the GNS representation $\pi$ is irreducible~\cite[Prop.~1.18]{k2}." "\n"
+    )
+    cand_fin_colon_swap = (
+        r"The map $\phi$ is injective~\cite[Prop.~1.18]{k2}, while the GNS representation $\pi$ is irreducible~\cite[Thm.~1.5]{k1}."
+    )
+    assert any(
+        a.code == "ENTITY_BINDING_SHIFT" and a.severity == "high"
+        for a in evaluate_candidate_drift(skel_fin_colon, cand_fin_colon_swap)
+    )
+
+    # 4. Bare `and` swap in prose (with citation immediately preceding `and`) MUST STILL HARD-BLOCK!
+    orig_bare_and = r"The correlation length $\xi$ in Ref.~\cite{k1} and the gap $\Delta$ in Ref.~\cite{k2} both diverge."
+    cand_bare_and_swap = r"The correlation length $\xi$ in Ref.~\cite{k2} and the gap $\Delta$ in Ref.~\cite{k1} both diverge."
+    assert any(
+        a.code == "ENTITY_BINDING_SHIFT" and a.severity == "high"
+        for a in audit_draft(orig_bare_and, cand_bare_and_swap, strict_alerts=True).drift_alerts
+    )
+
+    # 5. Sentence splitting boundaries for parenthetical citation sentences and display math blocks
+    assert len(_split_raw_sentences("The gap is positive. (See Lemma A.3 of <CITE_1>.) Next we analyze the spectrum.")) == 3
+    assert len(_split_raw_sentences(r"We obtain \begin{equation} E = 0. \end{equation} By Eq.~\eqref{eq:1}, the gap closes.")) == 2
+    assert len(_split_raw_sentences(r"We obtain \begin{equation} E = 0, \end{equation} where $E$ denotes the energy.")) == 1
+    assert len(_split_raw_sentences(r"We obtain \begin{equation} E = 0, \end{equation} Gaussian modes vanish.")) == 1
+    assert len(_split_raw_sentences(r"We obtain \begin{align} E &= 0, \nonumber \end{align} Gaussian modes vanish.")) == 1
+    assert len(_split_raw_sentences(r"We obtain \begin{equation} E = 0, \tag{1} \end{equation} Gaussian modes vanish.")) == 1
+    assert len(_split_raw_sentences("We obtain <DMATH_2> By (<REF_3>), the bound holds.")) == 2
+    assert len(_split_raw_sentences("We obtain <DMATH_2> (<REF_3>) yields the spectral gap.")) == 2
+    assert len(_split_raw_sentences("We obtain <DMATH_2> (<REF_3>).")) == 1
+    assert len(_split_raw_sentences("We obtain <DMATH_2> where <MATH_1> is positive.")) == 1
+
+    # 6. Regression: noun-homograph / past-participle bullet headings (`Extended algebraic factors in Sec. <REF_1>: ...`)
+    #    must NOT split on `:`, Oxford-comma NP lists must NOT split on `, and`, participial sub-clauses
+    #    (`, extending ...`) and short cited clauses after `;` must stay distinct, while exclusive `[TRANSITION]`
+    #    citation swaps and `In Ref. <CITE_1>, ..., and in Ref. <CITE_2>, ...` swaps MUST HARD-BLOCK!
+    skel_hdg_part = (
+        "[ROLE] context\n"
+        "[POINTS]\n"
+        "- [rigor: context] Extended algebraic factors in Sec. <REF_1>: the boundary theory is constructed via Definition <REF_2>.\n"
+        "- [rigor: literature] Entanglement, thermalization, and scrambling in systems <CITE_2>; holographic duals in curved geometries <CITE_3>.\n"
+        "- [rigor: context] Scrambling rates control chaos.\n"
+    )
+    cand_hdg_part = (
+        "In Section <REF_1>, the boundary theory is constructed cleanly. Extended algebraic factors are defined via Definition~<REF_2>. "
+        "Entanglement and thermalization in systems~<CITE_2>, extending to holographic duals in curved geometries~<CITE_3>. "
+        "Scrambling rates control chaos in systems."
+    )
+    assert not any(
+        a.code == "ENTITY_BINDING_SHIFT"
+        for a in evaluate_candidate_drift(skel_hdg_part, cand_hdg_part, skeleton_text=skel_hdg_part)
+    )
+    # Swapping `<CITE_2>` and `<CITE_3>` across `, extending ...` MUST HARD-BLOCK!
+    cand_hdg_part_swap = cand_hdg_part.replace("<CITE_2>", "<TMP>").replace("<CITE_3>", "<CITE_2>").replace("<TMP>", "<CITE_3>")
+    assert any(
+        a.code == "ENTITY_BINDING_SHIFT" and a.severity == "high"
+        for a in evaluate_candidate_drift(skel_hdg_part, cand_hdg_part_swap, skeleton_text=skel_hdg_part)
+    )
+
+    # Exclusive `[TRANSITION]` citation swapped with a `[POINTS]` citation MUST HARD-BLOCK!
+    skel_trans = (
+        "[ROLE] context\n"
+        "[TRANSITION] Extending the duality framework of <CITE_1>, we construct the lattice model.\n"
+        "[POINTS]\n"
+        "- [rigor: derivation] The bulk spectral gap obeys the lower bound of <CITE_2>.\n"
+        "- [rigor: derivation] The edge mode anomaly follows from the classification in <CITE_3>.\n"
+    )
+    cand_trans_swap = (
+        "Extending the duality framework of <CITE_2>, we construct the lattice model. "
+        "The bulk spectral gap obeys the lower bound of <CITE_1>. "
+        "The edge mode anomaly follows from the classification in <CITE_3>."
+    )
+    assert any(
+        a.code == "ENTITY_BINDING_SHIFT" and a.severity == "high"
+        for a in evaluate_candidate_drift(skel_trans, cand_trans_swap, skeleton_text=skel_trans)
+    )
+
+    # `In Ref. \cite{k1}, ..., and in Ref. \cite{k2}, ...` swap MUST HARD-BLOCK!
+    orig_inref = r"In Ref.~\cite{k1}, we found a nonzero gap $\Delta$, and in Ref.~\cite{k2}, we found algebraic decay $\xi$."
+    cand_inref_swap = r"In Ref.~\cite{k2}, we found a nonzero gap $\Delta$, and in Ref.~\cite{k1}, we found algebraic decay $\xi$."
+    assert any(
+        a.code == "ENTITY_BINDING_SHIFT" and a.severity == "high"
+        for a in evaluate_candidate_drift(orig_inref, cand_inref_swap)
+    )
+
+    # Disjoint-citation short clause between `;` and `, with ...` must stay separated (no backward swallow!)
+    from asr.audit import _split_claim_clauses
+
+    short_three = (
+        "Early studies focused on integrable models~<CITE_1>; "
+        "in systems~<CITE_2>, with holographic duals in curved space~<CITE_3>."
+    )
+    assert len(_split_claim_clauses(short_three, is_skeleton=False)) == 3
+    paren_for_details = (
+        "The spectral gap is positive. (For details, see Ref. <CITE_1>.) "
+        "The correlation length decays exponentially <CITE_2>."
+    )
+    assert len(_split_claim_clauses(paren_for_details, is_skeleton=False)) == 2
+
+
+def test_negation_shift_v533_dynamic_un_obstruction_verbs_and_epistemic_hedged_negation() -> None:
+    """Verify general fixes for NEGATION_SHIFT: dynamic morphological `un<stem> <-> not <stem>`
+    (with non-negating `un-` guards), obstruction-verb polarity balance, and epistemic-hedged negation,
+    while keeping all true polarity flips and weak->strong / strong->weak modality shifts hard-blocked."""
+    # 1. Legitimate zero-FP equivalences (unseen theoretical-physics phrasing, both directions)
+    ok_pairs = [
+        (
+            "Unrenormalized velocities govern the charge mode and unrenormalized spin sector controls the gap.",
+            "The velocities governing the charge mode are not renormalized, nor is the spin sector controlling the gap.",
+        ),
+        (
+            "Unscreened Coulomb interactions and unperturbed hopping amplitudes remain active.",
+            "The Coulomb interactions are not screened and the hopping amplitudes are not perturbed.",
+        ),
+        (
+            "The modes are not quantized and the boundary spins are not protected.",
+            "The unquantized modes couple to unprotected boundary spins.",
+        ),
+        (
+            "The impurity is unperturbed and the two chains are uncoupled.",
+            "The impurity is not perturbed and the two chains do not couple.",
+        ),
+        (
+            "Unrenormalized velocities and unrenormalized spin sector determine the velocity ratio.",
+            "Neither the velocities nor the spin sector is renormalized, determining the velocity ratio.",
+        ),
+        (
+            "Strong coupling precludes accurate evaluation of the critical exponent.",
+            "The critical exponent cannot be accurately evaluated at strong coupling.",
+        ),
+        (
+            "The critical exponent cannot be accurately evaluated at strong coupling.",
+            "Strong coupling precludes accurate evaluation of the critical exponent.",
+        ),
+        (
+            "The conservation law prohibits single-particle tunneling across the junction.",
+            "Single-particle tunneling cannot occur across the junction due to the conservation law.",
+        ),
+        (
+            "The spectral bound prevents thermalization in the isolated chain.",
+            "The isolated chain cannot thermalize under the spectral bound.",
+        ),
+        (
+            "The no-go theorem rules out any local counterexample.",
+            "No local counterexample can exist by the no-go theorem.",
+        ),
+        (
+            "Time-reversal symmetry bars elastic backscattering from occurring along the edge.",
+            "Elastic backscattering cannot occur along the edge due to time-reversal symmetry.",
+        ),
+        (
+            "Elastic backscattering is barred by time-reversal symmetry.",
+            "Elastic backscattering cannot occur under time-reversal symmetry.",
+        ),
+        (
+            "Higher-form symmetries likely lack general area-law corrections.",
+            "Higher-form symmetries may not generally exhibit area-law corrections.",
+        ),
+        (
+            "The boundary mode probably cannot survive strong disorder.",
+            "The boundary mode may not survive strong disorder.",
+        ),
+        (
+            "Such lattice models generally lack a local parent Hamiltonian.",
+            "Such lattice models do not generally admit a local parent Hamiltonian.",
+        ),
+        (
+            "The system may not admit a local parent Hamiltonian.",
+            "The system may lack a local parent Hamiltonian.",
+        ),
+        (
+            "The state is unlikely to exhibit long-range order at finite temperature.",
+            "The state may not exhibit long-range order at finite temperature.",
+        ),
+        (
+            "Unrenormalized velocities and unrenormalized spin sector govern the mode.",
+            "The velocities are not fully renormalized, nor is the spin sector.",
+        ),
+        (
+            "Unrenormalized velocities and unrenormalized spin sector control the mode.",
+            "The velocities are not renormalized, and neither is the spin sector.",
+        ),
+        (
+            "Unrenormalized velocities govern the mode.",
+            "The velocities have not yet been renormalized.",
+        ),
+        (
+            "The un-renormalized velocities control the charge sector.",
+            "The velocities controlling the charge sector are not renormalized.",
+        ),
+        (
+            "The symmetry remains unbroken at finite coupling.",
+            "The symmetry does not break at finite coupling.",
+        ),
+        (
+            "The perturbative expansion is unable to capture strong coupling.",
+            "The perturbative expansion cannot capture strong coupling.",
+        ),
+        (
+            "The boundary mode does not survive disorder in general.",
+            "The boundary mode does not generally survive disorder.",
+        ),
+        (
+            "The boundary mode does not generally survive disorder.",
+            "The boundary mode does not survive disorder in general.",
+        ),
+    ]
+    for orig, cand in ok_pairs:
+        alerts = evaluate_candidate_drift(orig, cand)
+        assert not any(
+            a.code == "NEGATION_SHIFT" for a in alerts
+        ), f"Unexpected NEGATION_SHIFT for {orig!r} -> {cand!r}: {alerts}"
+
+    # 2. True polarity flips, non-negating `un-` traps, obstruction inversions, and modality shifts MUST HARD-BLOCK!
+    bad_pairs = [
+        # Weak -> strong collapse (`\neg\forall -> \forall\neg`)
+        (
+            "Higher-form symmetries may not generally exhibit area-law corrections.",
+            "Higher-form symmetries do not exhibit area-law corrections.",
+        ),
+        (
+            "The edge phase need not cancel away from fixed points.",
+            "The edge phase does not cancel away from fixed points.",
+        ),
+        (
+            "The edge phase need not cancel away from fixed points.",
+            "The edge phase likely does not cancel away from fixed points.",
+        ),
+        # Unhedged strong -> weak weakening (including adjectival `general` and cross-clause `may` traps!)
+        (
+            "In a general lattice model, the transfer matrix does not commute with the symmetry.",
+            "In a general lattice model, the transfer matrix may not commute with the symmetry.",
+        ),
+        (
+            "The boundary mode cannot survive strong disorder.",
+            "The boundary mode may not survive strong disorder.",
+        ),
+        (
+            "This bound may hold at small coupling, and the operator does not commute with the Hamiltonian.",
+            "This bound may hold at small coupling, and the operator may not commute with the Hamiltonian.",
+        ),
+        # Positive + `likely` -> negative (`may not`) inversion
+        (
+            "Higher-form symmetries likely exhibit area-law corrections.",
+            "Higher-form symmetries may not exhibit area-law corrections.",
+        ),
+        # Non-negating `un-` traps (`unless`, `under`, `uniform`, `unique`, `unit`, `universal`)
+        (
+            "The energy is smaller unless the coupling vanishes.",
+            "The energy is not less when the coupling vanishes.",
+        ),
+        (
+            "The coupling stays under threshold.",
+            "The coupling is not der threshold.",
+        ),
+        (
+            "The lattice spacing is uniform across the sample.",
+            "The lattice spacing is not iform across the sample.",
+        ),
+        # Double-negation collapse & count mismatch on `un<stem>`
+        (
+            "The perturbation is not unscreened.",
+            "The perturbation is unscreened.",
+        ),
+        (
+            "Unrenormalized velocities control the mode.",
+            "The velocities are not renormalized, nor are the couplings.",
+        ),
+        (
+            "The impurity is unperturbed and the two chains are uncoupled.",
+            "The impurity is not perturbed and the two chains are not local.",
+        ),
+        # Obstruction verb polarity inversions & noun `error bars` trap & weakening to `may not`
+        (
+            "The symmetry does not preclude a gapless phase.",
+            "The symmetry precludes a gapless phase.",
+        ),
+        (
+            "The symmetry does not forbid a gapless phase.",
+            "The symmetry forbids a gapless phase.",
+        ),
+        (
+            "The symmetry does not prevent thermalization.",
+            "The symmetry prevents thermalization.",
+        ),
+        (
+            "The symmetry does not prohibit tunneling.",
+            "The symmetry prohibits tunneling.",
+        ),
+        (
+            "The theorem does not rule out a local counterexample.",
+            "The theorem rules out a local counterexample.",
+        ),
+        (
+            "Backscattering is not barred by symmetry.",
+            "Backscattering is barred by symmetry.",
+        ),
+        (
+            "The symmetry does not bar backscattering.",
+            "Backscattering is barred by symmetry.",
+        ),
+        (
+            "The error bars indicate one standard deviation.",
+            "The error bars do not indicate one standard deviation.",
+        ),
+        (
+            "Strong coupling precludes accurate evaluation of the exponent.",
+            "Strong coupling may not allow accurate evaluation of the exponent.",
+        ),
+        (
+            "The state is not unlikely to vanish.",
+            "The state is unlikely to vanish.",
+        ),
+        # Relative-clause `may`, subordinator `when`, adjectival `likely`, and `need not -> typically/unlikely` traps
+        (
+            "The operator need not commute with a Hamiltonian that may be nonlocal.",
+            "The operator does not commute with a Hamiltonian that may be nonlocal.",
+        ),
+        (
+            "The operator does not commute with a Hamiltonian that may be nonlocal.",
+            "The operator may not commute with a Hamiltonian that may be nonlocal.",
+        ),
+        (
+            "The bound may hold when the gap does not close.",
+            "The bound may hold when the gap may not close.",
+        ),
+        (
+            "The ground state need not be unique.",
+            "The ground state typically is not unique.",
+        ),
+        (
+            "The edge phase need not cancel away from fixed points.",
+            "The edge phase is unlikely to cancel away from fixed points.",
+        ),
+        (
+            "The boundary mode does not survive disorder in general.",
+            "The boundary mode does not survive disorder.",
+        ),
+        (
+            "The likely ground state does not break symmetry.",
+            "The likely ground state may not break symmetry.",
+        ),
+        # Adverb-bridged `barred`, active `never bars`, separable `rule X out`, prepositional `excluding` drop,
+        # negated `un<stem>`, and predicate-coordinated `neither ... nor` escapes
+        (
+            "Backscattering is not strictly barred by symmetry.",
+            "Backscattering is barred by symmetry.",
+        ),
+        (
+            "The symmetry never bars elastic backscattering.",
+            "Elastic backscattering is barred by the symmetry.",
+        ),
+        (
+            "The no-go theorem does not rule this phase out.",
+            "The no-go theorem rules out this phase.",
+        ),
+        (
+            "We sum over all sites excluding the boundary, and the gap closes.",
+            "We sum over all sites, and the gap does not close.",
+        ),
+        (
+            "The perturbation is not unscreened.",
+            "The perturbation is not screened and not local.",
+        ),
+        (
+            "Unrenormalized velocities and unrenormalized couplings appear.",
+            "The system is neither stable nor completely renormalized.",
+        ),
+        (
+            "Unrenormalized velocities and unrenormalized couplings appear.",
+            "Neither velocity is stable nor is the coupling renormalized.",
+        ),
+        (
+            "The method is not unable to capture strong coupling.",
+            "The method is unable to capture strong coupling.",
+        ),
+    ]
+    for orig, cand in bad_pairs:
+        alerts = evaluate_candidate_drift(orig, cand)
+        assert any(
+            a.code == "NEGATION_SHIFT" and a.severity == "high" for a in alerts
+        ), f"Expected HIGH NEGATION_SHIFT for {orig!r} -> {cand!r}; got {alerts}"
+
+
+
 
 
 

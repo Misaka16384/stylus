@@ -1153,4 +1153,173 @@ def test_joint_boost1_boost2_dense_proof_integration() -> None:
     assert audit_unexplained_specialist_terms(next_eq_lines)["unexplained_specialist_terms"] == []
 
 
+def test_dropped_term_gloss_v533_label_meta_accents_nested_parens_conditions_dedup_and_unpacking() -> None:
+    """Verify general fixes for DROPPED_TERM_GLOSS: label meta-annotations, LaTeX/Unicode accents,
+    unbalanced nested parens, skeleton [POINTS]-vs-[CONDITIONS] dedup, and natural gloss paraphrasing."""
+    from asr.audit import _normalize_tex_accents
+
+    # 1. Skeleton label meta-annotations in parentheses MUST NOT be extracted as term glosses
+    for meta_sample in (
+        "We derive the master equation <DMATH_1> (equation label <LABEL_1>) for the spin chain.",
+        "We plot the phase diagram (figure label <LABEL_2>) and summary table (table label <LABEL_3>).",
+        r"The effective action is written below (Hamiltonian equation label \label{eq:eff}).",
+        r"We review the duality map (section label \label{sec:dual}) and lemma (eq. label \label{eq:lem}).",
+        "We solve the saddle-point relation (with label <LABEL_4>, see text) on the lattice.",
+    ):
+        assert extract_term_glosses(meta_sample) == [], f"Label meta leaked as gloss: {meta_sample}"
+
+    # 2. General LaTeX accent-macro & Unicode diacritic normalization (without harming math operators or TeX cmds)
+    assert _normalize_tex_accents(
+        r"E ≠ 0, L ≤ 20, g ≥ 1, ±1, R\'enyi, R{\'e}nyi, Poincar\' e, Schr\"odinger, Erd\H{o}s, \v{C}ech, \v Cech, Jamio\l{}kowski, Jamio\l kowski, M\o ller, Gau\ss, G\aa rding, {\'\i}, moiré, Rényi, Jamiołkowski, ß, æ, œ"
+    ) == (
+        "E ≠ 0, L ≤ 20, g ≥ 1, ±1, Renyi, Renyi, Poincare, Schrodinger, Erdos, Cech, Cech, Jamiolkowski, Jamiolkowski, Moller, Gauss, Garding, i, moire, Renyi, Jamiolkowski, ss, ae, oe"
+    )
+    assert _normalize_tex_accents(
+        r"\cite{a} \vec{x} \url{https://example.org} \underline{u} \ref{eq:1} \begin{equation} \det \ker \label{a} \left( \omega \sigma \alpha"
+    ) == (
+        r"\cite{a} \vec{x} \url{https://example.org} \underline{u} \ref{eq:1} \begin{equation} \det \ker \label{a} \left( \omega \sigma \alpha"
+    )
+    assert is_gloss_preserved_in_prose("Renyi entropy on a flat superlattice", r"R\'enyi entropy on a flat superlattice")
+    assert is_gloss_preserved_in_prose(r"R{\'e}nyi entropy on a flat superlattice", "Renyi entropy on a flat superlattice")
+    assert is_gloss_preserved_in_prose(r"\emph{R{\'e}nyi entropy} on a \v Cech cover", "Renyi entropy on a Cech cover")
+    assert is_gloss_preserved_in_prose(r"Schr\"odinger operator on a \v{C}ech cover", "Schrodinger operator on a Cech cover")
+    assert is_gloss_preserved_in_prose(r"Erd\H{o}s bound for Jamio\l kowski channels", "Erdos bound for Jamiolkowski channels")
+    # Unicode `≠ -> =` must STILL fire SIGN_OR_BOUND_SHIFT!
+    assert any(
+        a.code == "SIGN_OR_BOUND_SHIFT" and a.severity == "high"
+        for a in evaluate_candidate_drift("The spectral gap obeys E ≠ 0.", "The spectral gap obeys E = 0.")
+    )
+
+    # 3. Balanced-parenthesis scanning for appositive/em-dash/definition glosses with nested `( ... ; ... )`
+    nested_samples = (
+        (
+            "We tune to flat bands, i.e., a dispersionless Bloch band <MATH_1> (carrying quantized Berry flux; Ref. <CITE_2>).",
+            "carrying quantized Berry flux",
+        ),
+        (
+            "The excitations form chiral vortices, namely quantized winding defects (with integer charge; see Ref. <CITE_3>).",
+            "with integer charge",
+        ),
+        (
+            "We study a Hilbert space, i.e., a vector space (complete; separable) equipped with an inner product.",
+            "equipped with an inner product",
+        ),
+    )
+    for sample, must_keep_substr in nested_samples:
+        gs = extract_term_glosses(sample)
+        assert gs, f"Expected balanced appositive gloss in: {sample}"
+        assert any(must_keep_substr in g.gloss for g in gs), f"Nested paren gloss truncated: {gs}"
+        for g in gs:
+            assert g.gloss.count("(") == g.gloss.count(")"), f"Unbalanced parens in gloss: {g}"
+
+    # Faithful unpacking of nested `( ... ; Ref. <CITE_k>)` (dropping `"Ref."`) -> 0 FP; dropping nested content -> HARD-BLOCK!
+    orig_nested_ref = "We tune to flat bands, i.e., a dispersionless Bloch band <MATH_1> (carrying quantized Berry flux; Ref. <CITE_2>)."
+    cand_nested_ok = "We tune to flat bands at a dispersionless Bloch band <MATH_1> carrying quantized Berry flux~<CITE_2>."
+    cand_nested_drop = "We tune to flat bands, i.e., a dispersionless Bloch band <MATH_1> <CITE_2>."
+    assert not any(a.code == "DROPPED_TERM_GLOSS" for a in evaluate_candidate_drift(orig_nested_ref, cand_nested_ok))
+    assert any(
+        a.code == "DROPPED_TERM_GLOSS" and a.severity == "high"
+        for a in evaluate_candidate_drift(orig_nested_ref, cand_nested_drop)
+    )
+    # Dropping the tail after a nested `(complete; separable)` parenthetical MUST HARD-BLOCK!
+    orig_hilb = "We study a Hilbert space, i.e., a vector space (complete; separable) equipped with an inner product."
+    cand_hilb_drop_tail = "We study a Hilbert space, i.e., a vector space (complete; separable)."
+    assert any(
+        a.code == "DROPPED_TERM_GLOSS" and a.severity == "high"
+        for a in evaluate_candidate_drift(orig_hilb, cand_hilb_drop_tail)
+    )
+    # Malformed unclosed `(` in source falls back cleanly without unbalanced output
+    malformed_gs = extract_term_glosses("We study a space, i.e., a normed vector space (complete over reals.")
+    assert malformed_gs and malformed_gs[0].gloss.count("(") == malformed_gs[0].gloss.count(")")
+
+    # 4. Skeleton [POINTS]-vs-[CONDITIONS]/[CAVEATS] dedup vs genuinely unique [CONDITIONS] glosses
+    skel_dedup = (
+        "[ROLE] setup\n"
+        "[POINTS]\n"
+        "- [rigor: definition] Topological defects such as skyrmions (winding spin textures in two dimensions) carry quantized charge.\n"
+        "- [rigor: context] The Hamiltonian describes interacting spin chains on a lattice with continuous spectrum for normal states.\n"
+        "[CONDITIONS]\n"
+        "- Valid for normal states (states that are ultraweakly continuous on the spin lattice).\n"
+        "[CAVEATS]\n"
+        "- Applies to skyrmions (generalizing to two-dimensional winding spin textures).\n"
+    )
+    extracted = extract_term_glosses(skel_dedup)
+    assert len(extracted) == 2
+    assert any("winding spin textures" in g.gloss for g in extracted)
+    assert any("ultraweakly continuous" in g.gloss for g in extracted)
+    assert not any("generalizing" in g.gloss for g in extracted)
+
+    cand_keep_both = (
+        "Topological defects such as skyrmions, namely winding spin textures in two dimensions, carry quantized charge. "
+        "The Hamiltonian describes interacting spin chains on a lattice with continuous spectrum for normal, "
+        "ultraweakly continuous states on the spin lattice."
+    )
+    assert not any(a.code == "DROPPED_TERM_GLOSS" for a in evaluate_candidate_drift(skel_dedup, cand_keep_both, skeleton_text=skel_dedup))
+
+    # Dropping the unique [CONDITIONS] gloss (even though it shares `spin` & `lattice` with [POINTS]) MUST STILL BLOCK!
+    cand_drop_cond_gloss = (
+        "Topological defects such as skyrmions, namely winding spin textures in two dimensions, carry quantized charge. "
+        "The Hamiltonian describes interacting spin chains on a lattice with continuous spectrum for normal states."
+    )
+    assert any(
+        a.code == "DROPPED_TERM_GLOSS" and a.severity == "high"
+        for a in evaluate_candidate_drift(skel_dedup, cand_drop_cond_gloss, skeleton_text=skel_dedup)
+    )
+
+    # Dropping the [POINTS] gloss MUST STILL BLOCK!
+    cand_drop_pts_gloss = (
+        "Topological defects such as skyrmions carry quantized charge. "
+        "The Hamiltonian describes interacting spin chains on a lattice with continuous spectrum for normal, "
+        "ultraweakly continuous states on the spin lattice."
+    )
+    assert any(
+        a.code == "DROPPED_TERM_GLOSS" and a.severity == "high"
+        for a in evaluate_candidate_drift(skel_dedup, cand_drop_pts_gloss, skeleton_text=skel_dedup)
+    )
+
+    # 5. Natural gloss unpacking & conservative prose synonyms pass, while real gloss drops stay blocked
+    orig_syn = (
+        r"At density $\rho$, we couple bosonic modes (large count) to a synthetic gauge field "
+        r"(analogous to fermions at density $\rho_0$) with local coupling (average strength $\bar{J}$)."
+    )
+    cand_syn_ok = (
+        r"At density $\rho$, we couple bosonic modes (a large number) to a synthetic gauge field, "
+        r"akin to fermions at density $\rho_0$, with local coupling of mean strength $\bar{J}$."
+    )
+    assert not any(a.code == "DROPPED_TERM_GLOSS" for a in evaluate_candidate_drift(orig_syn, cand_syn_ok))
+
+    # Unseen paraphrase (`echoing`, NOT in synonym table) on a 3-stem gloss whose unique_stems shrank to 2
+    cand_unseen_paraphrase = (
+        r"At density $\rho$, we couple bosonic modes (a large number) to a synthetic gauge field, "
+        r"echoing fermions at density $\rho_0$, with local coupling of mean strength $\bar{J}$."
+    )
+    assert not any(a.code == "DROPPED_TERM_GLOSS" for a in evaluate_candidate_drift(orig_syn, cand_unseen_paraphrase))
+
+    # Additional general domain-neutral prose synonyms (including British spellings)
+    assert is_gloss_preserved_in_prose("rapid decay", "fast decay")
+    assert is_gloss_preserved_in_prose("short distance", "short range")
+    assert is_gloss_preserved_in_prose("distinct sectors", "different sectors")
+    assert is_gloss_preserved_in_prose("high precision", "high accuracy")
+    assert is_gloss_preserved_in_prose("analogously to fermions", "akin to fermions")
+    assert is_gloss_preserved_in_prose("neighbouring sites", "adjacent sites")
+
+    # Genuine gloss deletion (keeping only outside-prose `density`) MUST STILL HARD-BLOCK!
+    cand_syn_drop = (
+        r"At density $\rho$, we couple bosonic modes (a large number) to a synthetic gauge field "
+        r"at density $\rho_0$, with local coupling of mean strength $\bar{J}$."
+    )
+    assert any(
+        a.code == "DROPPED_TERM_GLOSS" and a.severity == "high"
+        for a in evaluate_candidate_drift(orig_syn, cand_syn_drop)
+    )
+
+    # Strict 2-stem technical gloss guards MUST remain intact
+    assert not is_gloss_preserved_in_prose("finitely generated", "finite general")
+    assert not is_gloss_preserved_in_prose("ultraweakly continuous", "normal continuous")
+    assert not is_gloss_preserved_in_prose("large count", "small number")
+    assert not is_gloss_preserved_in_prose("short distance", "long range")
+    assert not is_gloss_preserved_in_prose("rapid decay", "slow decay")
+
+
+
 

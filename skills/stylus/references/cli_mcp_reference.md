@@ -1,4 +1,4 @@
-# Stylus v5.3.2 — Extended CLI, MCP & Protocol Reference
+# Stylus v5.3.3 — Extended CLI, MCP & Protocol Reference
 
 Companion reference for [`../SKILL.md`](../SKILL.md) (kept external so `SKILL.md` stays well under agent 24 KB context limits). See also [`principles.md`](principles.md) for the six positive writing principles (`P1`–`P6`) and [`fluency_constitution.md`](fluency_constitution.md) for Phase 2 Step 2 candidate selection. Every `stylus` / `stylus-mcp` invocation also works identically under the legacy `asr` / `asr-mcp` aliases.
 
