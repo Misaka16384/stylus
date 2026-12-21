@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import re
 from dataclasses import asdict, dataclass, field
+from typing import Any
 
 from asr.masker import (
     CITE_COMMANDS,
@@ -1585,6 +1586,301 @@ def check_forbidden_terms(text: str, forbidden_terms: list[str]) -> list[str]:
     return hits
 
 
+_PREDICATE_FAMILY_GROUPS: tuple[tuple[str, ...], ...] = (
+    ("forbid", "forbids", "forbade", "forbidden", "forbidding"),
+    ("span", "spans", "spanned", "spanning"),
+    ("cancel", "cancels", "canceled", "cancelled", "canceling", "cancelling", "cancellation", "cancellations"),
+    ("hold", "holds", "held", "holding"),
+    ("admit", "admits", "admitted", "admitting"),
+    ("map", "maps", "mapped", "mapping"),
+    ("pin", "pins", "pinned", "pinning"),
+    ("factor", "factors", "factored", "factoring", "factorize", "factorizes", "factorized", "factorizing", "factorization"),
+    ("commute", "commutes", "commuted", "commuting", "commutation"),
+    (
+        "anticommute",
+        "anticommutes",
+        "anticommuted",
+        "anticommuting",
+        "anticommutation",
+        "anti-commute",
+        "anti-commutes",
+        "anti-commuted",
+        "anti-commuting",
+    ),
+    ("annihilate", "annihilates", "annihilated", "annihilating", "annihilation"),
+    ("converge", "converges", "converged", "converging", "convergence"),
+    ("exclude", "excludes", "excluded", "excluding", "exclusion"),
+    ("extend", "extends", "extended", "extending", "extension"),
+    ("preserve", "preserves", "preserved", "preserving", "preservation"),
+    ("stabilize", "stabilizes", "stabilized", "stabilizing", "stabilization"),
+    ("guarantee", "guarantees", "guaranteed", "guaranteeing"),
+    ("imply", "implies", "implied", "implying", "implication"),
+    ("entail", "entails", "entailed", "entailing", "entailment"),
+    ("vanish", "vanishes", "vanished", "vanishing"),
+    ("go", "goes", "went", "gone", "going"),
+    ("lie", "lies", "lay", "lain", "lying"),
+    ("lead", "leads", "led", "leading"),
+    ("break", "breaks", "broke", "broken", "breaking"),
+    ("bind", "binds", "bound", "binding"),
+    ("split", "splits", "splitting"),
+    ("embed", "embeds", "embedded", "embedding"),
+    ("prove", "proves", "proved", "proven", "proving"),
+    ("give", "gives", "gave", "given", "giving"),
+    ("take", "takes", "took", "taken", "taking"),
+    ("leave", "leaves", "left", "leaving"),
+    ("keep", "keeps", "kept", "keeping"),
+    ("send", "sends", "sent", "sending"),
+    ("arise", "arises", "arose", "arisen", "arising"),
+    ("rise", "rises", "rose", "risen", "rising"),
+    ("lose", "loses", "lost", "losing"),
+    ("choose", "chooses", "chose", "chosen", "choosing"),
+    ("build", "builds", "built", "building"),
+    ("show", "shows", "showed", "shown", "showing"),
+    ("find", "finds", "found", "finding"),
+    ("control", "controls", "controlled", "controlling"),
+    ("occur", "occurs", "occurred", "occurring"),
+    ("transfer", "transfers", "transferred", "transferring"),
+    ("permit", "permits", "permitted", "permitting"),
+    ("use", "uses", "used", "using"),
+    ("implement", "implements", "implemented", "implementing", "implementation"),
+    ("obey", "obeys", "obeyed", "obeying"),
+    ("satisfy", "satisfies", "satisfied", "satisfying", "satisfaction"),
+    ("force", "forces", "forced", "forcing"),
+    ("fix", "fixes", "fixed", "fixing"),
+    ("rule", "rules", "ruled", "ruling"),
+    ("intertwine", "intertwines", "intertwined", "intertwining"),
+)
+_IRREGULAR_PREDICATE_FAMILIES: dict[str, tuple[str, ...]] = {
+    form: group for group in _PREDICATE_FAMILY_GROUPS for form in group
+}
+
+_COPULA_HEADS: frozenset[str] = frozenset({"is", "are", "was", "were", "be", "being", "been"})
+_NON_VERB_HEADS: frozenset[str] = frozenset(
+    {"the", "a", "an", "in", "on", "at", "of", "to", "for", "by", "with", "from", "no", "not", "non"}
+)
+_SILENT_E_ES_ENDINGS: tuple[str, ...] = (
+    "ces",
+    "ges",
+    "zes",
+    "tes",
+    "des",
+    "nes",
+    "ves",
+    "kes",
+    "les",
+    "mes",
+    "pes",
+    "res",
+    "ses",
+)
+_SIBILANT_ES_ENDINGS: tuple[str, ...] = ("xes", "ches", "shes", "sses", "zzes", "oes")
+
+
+def _inflect_english_verb_head(head: str) -> list[str]:
+    """Return safe English verb inflection variants for a single alphabetic head word."""
+    low = head.lower()
+    if low in _IRREGULAR_PREDICATE_FAMILIES:
+        return list(_IRREGULAR_PREDICATE_FAMILIES[low])
+    if len(low) < 3 or low in _NON_VERB_HEADS or not low.isalpha():
+        return [head]
+
+    forms: list[str] = [low]
+    if low.endswith("ies") and len(low) > 4:
+        base = low[:-3] + "y"
+        forms.extend([base, low[:-3] + "ied", base + "ing"])
+    elif low.endswith("ied") and len(low) > 4:
+        base = low[:-3] + "y"
+        forms.extend([base, low[:-3] + "ies", base + "ing"])
+    elif low.endswith("ying") and len(low) > 5:
+        base = low[:-3]
+        forms.extend([base, base[:-1] + "ies", base[:-1] + "ied"])
+    elif low.endswith(_SIBILANT_ES_ENDINGS) and len(low) > 4:
+        base = low[:-2]
+        forms.extend([base, base + "ed", base + "ing"])
+    elif low.endswith("ees") and len(low) > 4:
+        base = low[:-1]
+        forms.extend([base, base + "d", base + "ing"])
+    elif low.endswith(_SILENT_E_ES_ENDINGS) and len(low) > 4:
+        base = low[:-1]  # e.g. `forces` -> `force`, `intertwines` -> `intertwine`
+        stem = base[:-1]
+        forms.extend([base, base + "d", stem + "ing"])
+    elif low.endswith("s") and not low.endswith(("ss", "us", "is")) and len(low) > 3:
+        base = low[:-1]
+        forms.extend([base, base + "ed", base + "ing"])
+    elif low.endswith("ed") and len(low) > 4:
+        base_no_d = low[:-1]
+        base_no_ed = low[:-2]
+        forms.extend([base_no_ed, base_no_ed + "s", base_no_ed + "ing"])
+        if base_no_d.endswith(("ce", "ge", "ze", "te", "de", "ne", "ve", "ke", "le", "me", "pe", "re", "se")):
+            forms.extend([base_no_d, base_no_d + "s", base_no_d[:-1] + "ing"])
+    elif low.endswith("ing") and len(low) > 5:
+        stem = low[:-3]
+        forms.extend([stem, stem + "s", stem + "ed", stem + "e", stem + "es", stem + "ed"])
+    elif low.endswith("y") and len(low) > 3 and low[-2] not in "aeiou":
+        forms.extend([low[:-1] + "ies", low[:-1] + "ied", low + "ing"])
+    elif low.endswith("e") and not low.endswith("ee") and len(low) > 3:
+        forms.extend([low + "s", low + "d", low[:-1] + "ing"])
+    elif low.endswith(("x", "ch", "sh", "ss", "zz", "o")):
+        forms.extend([low + "es", low + "ed", low + "ing"])
+    else:
+        forms.extend([low + "s", low + "ed", low + "ing"])
+
+    dedup: list[str] = []
+    seen: set[str] = set()
+    for f in forms:
+        if f and f not in seen:
+            seen.add(f)
+            dedup.append(f)
+    return dedup
+
+
+def expand_predicate_inflections(phrase: str) -> list[str]:
+    """Generate safe inflection/copula variants for a locked academic predicate phrase."""
+    cleaned = re.sub(r"\s+", " ", phrase.strip())
+    if not cleaned:
+        return []
+    m_head = re.match(r"^([A-Za-z-]+)(.*)$", cleaned)
+    if not m_head:
+        return [cleaned]
+
+    head, rest = m_head.group(1), m_head.group(2)
+    head_low = head.lower()
+
+    # Copula-headed predicates (`is quasi-equivalent to`) -> allow copula forms + bare predicate
+    if head_low in _COPULA_HEADS and rest.strip():
+        tail = rest.strip()
+        variants = [cleaned, tail]
+        for cop in ("is", "are", "was", "were", "be", "being", "been", "remains", "remain"):
+            variants.append(f"{cop} {tail}")
+        return list(dict.fromkeys(variants))
+
+    # Past-participle passive phrase ending in `by` (`implemented by`, `generated by`) -> keep exact
+    # (plus safe active voice for `implemented by`) so we do not generate ungrammatical `implement by`.
+    if head_low.endswith("ed") and re.match(r"^\s+by\b", rest, re.IGNORECASE):
+        if head_low == "implemented" and rest.strip().lower() == "by":
+            return [cleaned, "implements", "implement", "implementing"]
+        return [cleaned]
+
+    variants = [cleaned]
+    inflected_heads = _inflect_english_verb_head(head)
+    for inf in inflected_heads:
+        cand = f"{inf}{rest}"
+        if cand.lower() != cleaned.lower():
+            variants.append(cand)
+
+    # Support adverb-reordering & nominalization for `<verb> <adverb-ly> <prep>` (e.g.
+    # `extends uniquely to` <-> `uniquely extends to` / `unique extension to`).
+    m_adv_tail = re.match(r"^\s+([A-Za-z]+ly)\s+(to|through|with|in|on|out)\b(.*)$", rest, re.IGNORECASE)
+    if m_adv_tail:
+        adv, prep, after = m_adv_tail.group(1), m_adv_tail.group(2), m_adv_tail.group(3)
+        for inf in inflected_heads:
+            if inf.endswith(("tion", "sion", "ment")):
+                if adv.lower() == "uniquely":
+                    variants.append(f"unique {inf} {prep}{after}")
+            else:
+                variants.append(f"{adv} {inf} {prep}{after}")
+
+    return list(dict.fromkeys(variants))
+
+
+def _compile_single_predicate_piece(form: str) -> str:
+    """Compile one predicate surface form into a boundary-aware regex body (supporting optional adverb before particle)."""
+    cleaned = re.sub(r"\s+", " ", form.strip())
+    tokens = cleaned.split(" ")
+    piece_patterns: list[str] = []
+    for idx, tok in enumerate(tokens):
+        parts = _DASH_SPLIT_RE.split(tok)
+        tok_pieces: list[str] = []
+        for p in parts:
+            if not p:
+                continue
+            if _DASH_ONLY_RE.match(p):
+                tok_pieces.append(r"(?:--|–|-)")
+            elif p.isspace():
+                tok_pieces.append(r"\s+")
+            else:
+                tok_pieces.append(re.escape(p))
+        piece_patterns.append("".join(tok_pieces))
+        if idx + 1 < len(tokens):
+            nxt = tokens[idx + 1].lower()
+            if idx == 0 and nxt in ("through", "to", "with", "in", "on", "out"):
+                piece_patterns.append(r"(?:\s+[A-Za-z]+ly)?\s+")
+            else:
+                piece_patterns.append(r"\s+")
+    body = "".join(piece_patterns)
+    prefix = r"(?<![A-Za-z0-9_])" if (cleaned[0].isalnum() or cleaned[0] == "_") else ""
+    suffix = r"(?![A-Za-z0-9_])" if (cleaned[-1].isalnum() or cleaned[-1] == "_") else ""
+    return f"{prefix}{body}{suffix}"
+
+
+def compile_locked_predicate_pattern(
+    term: str,
+    forms: list[str] | None = None,
+) -> re.Pattern[str]:
+    """Compile an inflection-safe, boundary-aware regex for a locked academic predicate."""
+    all_forms: list[str] = []
+    seen: set[str] = set()
+    for candidate in [term, *(forms or []), *expand_predicate_inflections(term)]:
+        c = re.sub(r"\s+", " ", str(candidate).strip())
+        if c and c.lower() not in seen:
+            seen.add(c.lower())
+            all_forms.append(c)
+    # Longest forms first to prefer full multi-word spans cleanly
+    all_forms.sort(key=len, reverse=True)
+    pieces = [_compile_single_predicate_piece(f) for f in all_forms if f]
+    if not pieces:
+        return re.compile(r"(?!x)x")
+    return re.compile("|".join(f"(?:{p})" for p in pieces), re.IGNORECASE)
+
+
+def match_locked_predicates(
+    text: str,
+    predicates: list[dict[str, Any]],
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """Partition `predicates` into `(present, missing)` strictly outside math/commands/comments."""
+    if not predicates:
+        return [], []
+    if not text:
+        return [], list(predicates)
+
+    protected_spans = _find_protected_spans(text, protect_commands=True)
+    searchable_ranges = [
+        (start, end)
+        for start, end, is_protected in _iter_searchable_segments(text, protected_spans)
+        if not is_protected
+    ]
+
+    present: list[dict[str, Any]] = []
+    missing: list[dict[str, Any]] = []
+    for pred in predicates:
+        term = str(pred.get("term") or "").strip()
+        if not term:
+            continue
+        forms = list(pred.get("forms") or [])
+        pat = compile_locked_predicate_pattern(term, forms=forms)
+        if any(pat.search(text[s:e]) for s, e in searchable_ranges):
+            present.append(pred)
+        else:
+            missing.append(pred)
+    return present, missing
+
+
+def select_active_project_locks(
+    source_text: str,
+    rules: Any | None,
+) -> tuple[list[str], list[dict[str, Any]]]:
+    """Return ONLY those `.asr-rules.yaml` `locked_terms` & `locked_predicates` present in `source_text`."""
+    if rules is None or not source_text or not source_text.strip():
+        return [], []
+
+    raw_terms = [str(t).strip() for t in (getattr(rules, "locked_terms", None) or []) if str(t).strip()]
+    raw_preds = list(getattr(rules, "locked_predicates", None) or [])
+
+    active_terms = check_forbidden_terms(source_text, raw_terms) if raw_terms else []
+    active_preds, _ = match_locked_predicates(source_text, raw_preds) if raw_preds else ([], [])
+    return active_terms, active_preds
+
+
 _SECTION_HEADER_CAPTURE_RE = re.compile(r"^\s*\[([A-Z][A-Z0-9 _-]*)\](.*)$")
 _RIGOR_PREFIX_RE = re.compile(r"^\s*\[rigor\s*:\s*[a-z_]+\]\s*", re.IGNORECASE)
 _CLAUSE_STARTER_RE = re.compile(
@@ -1633,7 +1929,11 @@ def _premise_present_in_chunk(premise: str, chunk: str) -> bool:
     p_entities = {_normalize_entity_for_dedup(tok, raw) for tok, raw in p_mask.mapping.items()}
 
     if not p_entities:
-        return bool(_compile_locked_term_pattern(premise).search(chunk))
+        if _compile_locked_term_pattern(premise).search(chunk):
+            return True
+        from asr.audit import is_prose_qualifier_present
+
+        return is_prose_qualifier_present(premise, chunk, is_clean_prose=False)
 
     c_entities = _extract_normalized_entity_keys(chunk)
     if not p_entities.issubset(c_entities):
@@ -1655,6 +1955,35 @@ def _premise_present_in_chunk(premise: str, chunk: str) -> bool:
     return True
 
 
+_BARE_WEAK_NEG_FRAGMENT_RE = re.compile(
+    r"^(?:"
+    r"needs?\s+not(?:\s+(?:necessarily|always|generally|in\s+general))?"
+    r"|(?:do|does|did)\s+not\s+(?:need|have)\s+to"
+    r"|(?:is|are|was|were|be|been|being)\s+not\s+(?:required|forced|obliged|guaranteed|bound)\s+to"
+    r"|(?:may|might|can|could)\s+fail\s+to"
+    r"|(?:may|might)\s+not(?:\s+(?:necessarily|always|generally|in\s+general))?"
+    r"|(?:(?:do|does|did|is|are|was|were|will|would|should|must|can|could|has|have|had)\s+)?not"
+    r"(?:\s*,?\s*in\s+general\s*,?|\s+(?:necessarily|always|generally|guaranteed\s+to|required\s+to|forced\s+to))"
+    r"|(?:cannot|can\s+not)\s+(?:necessarily|always|generally|in\s+general)"
+    r")$",
+    re.IGNORECASE,
+)
+
+
+def _format_bare_weak_neg_clause(frag: str) -> str:
+    """Format a standalone weak-negation modality fragment into a grammatical Skeleton IR clause."""
+    low = re.sub(r"\s+", " ", frag.strip()).lower()
+    if re.match(r"^(?:is|are|was|were|be|been|being)\s+not\s+(?:required|forced|obliged|guaranteed|bound)\s+to$", low):
+        return f"The relation {frag.strip()} hold in general"
+    if re.match(r"^(?:needs?\s+not|(?:do|does|did)\s+not|(?:may|might|can|could)\s+fail\s+to|(?:may|might)\s+not|(?:cannot|can\s+not)|(?:will|would|should|must)\s+not)\b", low):
+        if low.endswith("to"):
+            return f"The relation {frag.strip()} hold in general"
+        return f"The relation {frag.strip()} hold"
+    if re.match(r"^(?:is|are|was|were)\s+not\b", low):
+        return f"The property {frag.strip()} satisfied"
+    return f"The property is {frag.strip()} satisfied"
+
+
 def _format_inlined_clause(items: list[str]) -> str:
     """Format one or more missing premises into a clean, neutral Skeleton IR clause."""
     cleaned = [item.strip().rstrip(".") for item in items if item.strip()]
@@ -1662,14 +1991,35 @@ def _format_inlined_clause(items: list[str]) -> str:
         return ""
     if len(cleaned) == 1:
         item = cleaned[0]
-        if _CLAUSE_STARTER_RE.match(item):
+        if _BARE_WEAK_NEG_FRAGMENT_RE.fullmatch(item):
+            text = _format_bare_weak_neg_clause(item)
+        elif _CLAUSE_STARTER_RE.match(item):
             text = (item[0].upper() + item[1:]) if item[0].islower() else item
         else:
             text = f"Specifically, {item}"
-    elif len(cleaned) == 2:
-        text = f"Specifically, {cleaned[0]} and {cleaned[1]}"
     else:
-        text = f"Specifically, {', '.join(cleaned[:-1])}, and {cleaned[-1]}"
+        regular_items: list[str] = []
+        weak_clauses: list[str] = []
+        for it in cleaned:
+            if _BARE_WEAK_NEG_FRAGMENT_RE.fullmatch(it):
+                weak_clauses.append(_format_bare_weak_neg_clause(it))
+            else:
+                regular_items.append(it)
+        parts_out: list[str] = []
+        if len(regular_items) == 1:
+            it = regular_items[0]
+            if _CLAUSE_STARTER_RE.match(it):
+                parts_out.append((it[0].upper() + it[1:]) if it[0].islower() else it)
+            else:
+                parts_out.append(f"Specifically, {it}")
+        elif len(regular_items) == 2:
+            parts_out.append(f"Specifically, {regular_items[0]} and {regular_items[1]}")
+        elif len(regular_items) > 2:
+            parts_out.append(
+                f"Specifically, {', '.join(regular_items[:-1])}, and {regular_items[-1]}"
+            )
+        parts_out.extend(weak_clauses)
+        text = "; ".join(parts_out)
 
     if not text.endswith((".", "!", "?")):
         text += "."

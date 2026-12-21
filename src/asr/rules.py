@@ -299,6 +299,166 @@ def _populate_aliases_into_preferred(
                 target.setdefault(al, canon)
 
 
+def _parse_locked_predicates(raw_lp: Any) -> list[dict[str, Any]]:
+    """Parse optional `.asr-rules.yaml` `locked_predicates` into normalized dicts.
+
+    Accepts:
+    - A YAML list whose entries are either bare strings (`"factors through"`) or mappings
+      (`{"term": "extends uniquely to", "forms": [...], "forbid_substitutes": [...]}`).
+    - Or a YAML mapping (`"factors through": ["depends on", "involves"]` or
+      `"factors through": {"forms": [...], "forbid_substitutes": [...]}`).
+    """
+    if raw_lp is None:
+        return []
+
+    raw_items: list[dict[str, Any]] = []
+    if isinstance(raw_lp, list):
+        for idx, item in enumerate(raw_lp):
+            if isinstance(item, str):
+                term = item.strip()
+                if term:
+                    raw_items.append({"term": term, "forms": [], "forbid_substitutes": []})
+            elif isinstance(item, dict):
+                term = str(item.get("term") or "").strip()
+                if not term:
+                    raise ValueError(
+                        f"`locked_predicates[{idx}]` mapping must specify a non-empty `term` string."
+                    )
+                forms_raw = item.get("forms")
+                if forms_raw is None:
+                    forms_list: list[Any] = []
+                elif isinstance(forms_raw, str):
+                    forms_list = [forms_raw]
+                elif isinstance(forms_raw, list):
+                    forms_list = forms_raw
+                else:
+                    raise ValueError(
+                        f"`locked_predicates[{idx}].forms` must be a list of strings or a string."
+                    )
+                subs_raw = item.get("forbid_substitutes")
+                if subs_raw is None:
+                    subs_list: list[Any] = []
+                elif isinstance(subs_raw, str):
+                    subs_list = [subs_raw]
+                elif isinstance(subs_raw, list):
+                    subs_list = subs_raw
+                else:
+                    raise ValueError(
+                        f"`locked_predicates[{idx}].forbid_substitutes` must be a list of strings or a string."
+                    )
+                raw_items.append(
+                    {
+                        "term": term,
+                        "forms": [str(x).strip() for x in forms_list if str(x).strip()],
+                        "forbid_substitutes": [str(x).strip() for x in subs_list if str(x).strip()],
+                    }
+                )
+            else:
+                raise ValueError(
+                    f"`locked_predicates[{idx}]` must be a string or a mapping with `term`."
+                )
+    elif isinstance(raw_lp, dict):
+        for raw_term, raw_spec in raw_lp.items():
+            term = str(raw_term).strip()
+            if not term:
+                continue
+            if raw_spec is None:
+                raw_items.append({"term": term, "forms": [], "forbid_substitutes": []})
+            elif isinstance(raw_spec, str):
+                s = raw_spec.strip()
+                raw_items.append({"term": term, "forms": [], "forbid_substitutes": [s] if s else []})
+            elif isinstance(raw_spec, list):
+                raw_items.append(
+                    {
+                        "term": term,
+                        "forms": [],
+                        "forbid_substitutes": [str(x).strip() for x in raw_spec if str(x).strip()],
+                    }
+                )
+            elif isinstance(raw_spec, dict):
+                forms_raw = raw_spec.get("forms")
+                if forms_raw is None:
+                    forms_list = []
+                elif isinstance(forms_raw, str):
+                    forms_list = [forms_raw]
+                elif isinstance(forms_raw, list):
+                    forms_list = forms_raw
+                else:
+                    raise ValueError(
+                        f"`locked_predicates[{term!r}].forms` must be a list of strings or a string."
+                    )
+                subs_raw = raw_spec.get("forbid_substitutes")
+                if subs_raw is None:
+                    subs_list = []
+                elif isinstance(subs_raw, str):
+                    subs_list = [subs_raw]
+                elif isinstance(subs_raw, list):
+                    subs_list = subs_raw
+                else:
+                    raise ValueError(
+                        f"`locked_predicates[{term!r}].forbid_substitutes` must be a list of strings or a string."
+                    )
+                raw_items.append(
+                    {
+                        "term": term,
+                        "forms": [str(x).strip() for x in forms_list if str(x).strip()],
+                        "forbid_substitutes": [str(x).strip() for x in subs_list if str(x).strip()],
+                    }
+                )
+            else:
+                raise ValueError(
+                    f"`locked_predicates[{term!r}]` must be a list, mapping, string, or null."
+                )
+    else:
+        raise ValueError("`locked_predicates` in `.asr-rules.yaml` must be a list or mapping.")
+
+    return _merge_locked_predicates(raw_items)
+
+
+def _merge_locked_predicates(
+    *sources: list[dict[str, Any]] | None,
+) -> list[dict[str, Any]]:
+    """Merge locked_predicates entries deduplicated by lowercase `term`, preserving order."""
+    by_key: dict[str, dict[str, Any]] = {}
+    order: list[str] = []
+
+    for src in sources:
+        if not src:
+            continue
+        for entry in src:
+            if isinstance(entry, str):
+                term = entry.strip()
+                forms_in: list[Any] = []
+                subs_in: list[Any] = []
+            elif isinstance(entry, dict):
+                term = str(entry.get("term") or "").strip()
+                forms_in = list(entry.get("forms") or [])
+                subs_in = list(entry.get("forbid_substitutes") or [])
+            else:
+                continue
+            if not term:
+                continue
+            key = term.lower()
+            if key not in by_key:
+                by_key[key] = {"term": term, "forms": [], "forbid_substitutes": []}
+                order.append(key)
+            target = by_key[key]
+            seen_forms = {f.lower() for f in target["forms"]}
+            for raw_f in forms_in:
+                f = str(raw_f).strip()
+                if f and f.lower() not in seen_forms:
+                    seen_forms.add(f.lower())
+                    target["forms"].append(f)
+            seen_subs = {s.lower() for s in target["forbid_substitutes"]}
+            for raw_s in subs_in:
+                s = str(raw_s).strip()
+                if s and s.lower() not in seen_subs:
+                    seen_subs.add(s.lower())
+                    target["forbid_substitutes"].append(s)
+
+    return [by_key[k] for k in order]
+
+
 @dataclass
 class ProjectRules:
     """Optional project/group writing rules loaded from `.asr-rules.yaml`."""
@@ -310,6 +470,8 @@ class ProjectRules:
     known_symbols: list[str] = field(default_factory=list)
     allowed_compounds: list[str] = field(default_factory=list)  # exempt from coined-jargon warnings
     allowed_jargon: list[str] = field(default_factory=list)  # exempt from R12/R13 non-academic jargon & shorthand warnings
+    locked_terms: list[str] = field(default_factory=list)  # source-scoped project-wide locked terms
+    locked_predicates: list[dict[str, Any]] = field(default_factory=list)  # source-scoped inflection-safe academic predicates
     notation_rules: NotationRules = field(default_factory=NotationRules)
     tone_rules: ToneRules = field(default_factory=ToneRules)
     symbol_decay: SymbolDecayRules = field(default_factory=SymbolDecayRules)
@@ -357,6 +519,7 @@ class ProjectRules:
         symbol_decay = _parse_symbol_decay(raw)
         canonical_glossary = _parse_canonical_glossary(raw.get("canonical_glossary"))
         _populate_aliases_into_preferred(preferred, canonical_glossary)
+        locked_predicates = _parse_locked_predicates(raw.get("locked_predicates"))
 
         return cls(
             source_path=source_path,
@@ -366,6 +529,8 @@ class ProjectRules:
             known_symbols=_str_list("known_symbols"),
             allowed_compounds=_str_list("allowed_compounds"),
             allowed_jargon=_str_list("allowed_jargon"),
+            locked_terms=list(dict.fromkeys(_str_list("locked_terms"))),
+            locked_predicates=locked_predicates,
             notation_rules=notation,
             tone_rules=tone_rules,
             symbol_decay=symbol_decay,
@@ -385,6 +550,8 @@ class PaperContext:
     preferred_terms: dict[str, str] = field(default_factory=dict)
     allowed_compounds: list[str] = field(default_factory=list)
     allowed_jargon: list[str] = field(default_factory=list)
+    locked_terms: list[str] = field(default_factory=list)
+    locked_predicates: list[dict[str, Any]] = field(default_factory=list)
     sm_divergent_symbols: list[str] = field(default_factory=list)
     detected_non_academic_terms: list[str] = field(default_factory=list)
     notation_rules: NotationRules = field(default_factory=NotationRules)
@@ -409,6 +576,8 @@ class PaperContext:
             known_symbols=list(self.defined_symbols),
             allowed_compounds=list(self.allowed_compounds),
             allowed_jargon=list(self.allowed_jargon),
+            locked_terms=list(self.locked_terms),
+            locked_predicates=_merge_locked_predicates(self.locked_predicates),
             notation_rules=self.notation_rules,
             tone_rules=ToneRules(
                 allow_questions_in_abstract=self.tone_rules.allow_questions_in_abstract,
@@ -441,6 +610,7 @@ class PaperContext:
         tone_rules = _parse_tone_rules(raw)
         symbol_decay = _parse_symbol_decay(raw)
         canonical_glossary = _parse_canonical_glossary(raw.get("canonical_glossary"))
+        locked_predicates = _parse_locked_predicates(raw.get("locked_predicates"))
         return cls(
             source_main_tex=str(raw.get("source_main_tex") or ""),
             known_acronyms=[str(x).strip() for x in (raw.get("known_acronyms") or []) if str(x).strip()],
@@ -458,6 +628,12 @@ class PaperContext:
             },
             allowed_compounds=[str(x).strip() for x in (raw.get("allowed_compounds") or []) if str(x).strip()],
             allowed_jargon=[str(x).strip() for x in (raw.get("allowed_jargon") or []) if str(x).strip()],
+            locked_terms=list(
+                dict.fromkeys(
+                    str(x).strip() for x in (raw.get("locked_terms") or []) if str(x).strip()
+                )
+            ),
+            locked_predicates=locked_predicates,
             sm_divergent_symbols=[
                 str(x).strip() for x in (raw.get("sm_divergent_symbols") or []) if str(x).strip()
             ],
@@ -527,6 +703,8 @@ def merge_rules_and_context(
     symbols: list[str] = []
     compounds: list[str] = []
     allowed_jargon: list[str] = []
+    locked_terms: list[str] = []
+    lp_sources: list[list[dict[str, Any]] | None] = []
     approved: dict[str, str] = {}
     upper_d = False
     max_eq: int | None = None
@@ -547,6 +725,8 @@ def merge_rules_and_context(
         symbols.extend(context.defined_symbols)
         compounds.extend(context.allowed_compounds)
         allowed_jargon.extend(context.allowed_jargon)
+        locked_terms.extend(context.locked_terms)
+        lp_sources.append(context.locked_predicates)
         upper_d = upper_d or context.notation_rules.uppercase_dimension_d
         max_eq = context.notation_rules.max_chained_equalities
         src_path = context.rules_path
@@ -566,6 +746,8 @@ def merge_rules_and_context(
         symbols.extend(rules.known_symbols)
         compounds.extend(rules.allowed_compounds)
         allowed_jargon.extend(rules.allowed_jargon)
+        locked_terms.extend(rules.locked_terms)
+        lp_sources.append(rules.locked_predicates)
         upper_d = upper_d or rules.notation_rules.uppercase_dimension_d
         if rules.notation_rules.max_chained_equalities is not None:
             max_eq = rules.notation_rules.max_chained_equalities
@@ -580,6 +762,7 @@ def merge_rules_and_context(
         cg_sources.append(rules.canonical_glossary)
 
     merged_cg = _merge_canonical_glossaries(*cg_sources)
+    merged_lp = _merge_locked_predicates(*lp_sources)
     _populate_aliases_into_preferred(pref, merged_cg)
     _populate_aliases_into_preferred(approved, merged_cg)
 
@@ -591,6 +774,8 @@ def merge_rules_and_context(
         known_symbols=list(dict.fromkeys(symbols)),
         allowed_compounds=list(dict.fromkeys(compounds)),
         allowed_jargon=list(dict.fromkeys(allowed_jargon)),
+        locked_terms=list(dict.fromkeys(locked_terms)),
+        locked_predicates=merged_lp,
         notation_rules=NotationRules(
             uppercase_dimension_d=upper_d,
             max_chained_equalities=max_eq,

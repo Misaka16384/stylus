@@ -15,6 +15,7 @@ from asr.audit import (
     HIGH_RISK_ALERT_CODES,
     evaluate_candidate_drift,
     extract_mandatory_premises,
+    is_prose_qualifier_present,
 )
 from asr.backend import (
     InferenceBackend,
@@ -40,8 +41,11 @@ from asr.postprocess import (
     extract_locked_terms,
     extract_skeleton_weights,
     inline_missing_premises_into_skeleton,
+    match_locked_predicates,
+    select_active_project_locks,
 )
 from asr.prompting import INERT_PREV_TOKEN_RE, extract_prev_end, format_completion_prompt
+from asr.rules import ProjectRules
 from asr.validator import ValidationReport, prose_word_count, validate_candidate
 
 _VALID_SELECTION_MODES: frozenset[str] = frozenset({"style_first", "clean_first"})
@@ -245,11 +249,10 @@ def _clean_sort_key(cand: PassedCandidate) -> tuple[bool, int, float, int, int]:
 
 
 def _check_auto_locked_prose(text: str, terms: list[str]) -> list[str]:
-    """Return terms from `terms` missing from prose (outside math/commands), without altering casing."""
+    """Return terms from `terms` missing from prose (equivalence-aware, without altering casing)."""
     if not terms:
         return []
-    present = set(check_forbidden_terms(text, terms))
-    return [t for t in terms if t not in present]
+    return [t for t in terms if not is_prose_qualifier_present(t, text, is_clean_prose=False)]
 
 
 def _check_structured_premises(text: str, items: list[str]) -> list[str]:
@@ -355,6 +358,8 @@ def _evaluate_raw_candidates(
     prev_end: str = "",
     round_index: int = 1,
     index_offset: int = 0,
+    rules: ProjectRules | None = None,
+    active_locked_predicates: list[dict] | None = None,
 ) -> tuple[list[PassedCandidate], list[RejectedCandidate]]:
     """Run safe auto-repair, validation, drift & prev_bleed audit, forbidden-term check, and tiering."""
     passed: list[PassedCandidate] = []
@@ -377,10 +382,20 @@ def _evaluate_raw_candidates(
             unmasked, explicit_prose_locked
         )
 
-        # Combine missing locked terms from explicit prose locks, auto-locked prose, & structured must_preserve
+        missing_proj_pred_terms: list[str] = []
+        if active_locked_predicates:
+            _, missing_preds = match_locked_predicates(restored_text, active_locked_predicates)
+            missing_proj_pred_terms = [
+                str(p.get("term", "")).strip()
+                for p in missing_preds
+                if str(p.get("term", "")).strip()
+            ]
+
+        # Combine missing locked terms from explicit prose locks, project predicates, auto-locked prose, & structured must_preserve
         all_locked_missing: list[str] = list(locked_missing)
         seen_missing = {t.lower() for t in all_locked_missing}
         for term in [
+            *missing_proj_pred_terms,
             *_check_auto_locked_prose(restored_text, auto_locked_prose),
             *_check_structured_premises(restored_text, structured_must_preserve),
         ]:
@@ -397,6 +412,8 @@ def _evaluate_raw_candidates(
                 restored_text,
                 skeleton_text=clean_skeleton,
                 locked_terms=explicit_prose_locked,
+                rules=rules,
+                locked_predicates=active_locked_predicates,
                 mask_numbers=mask_numbers,
             )
         else:
@@ -544,6 +561,8 @@ async def _sample_and_evaluate_round(
     round_index: int,
     index_offset: int = 0,
     max_concurrent_candidates: int | None = None,
+    rules: ProjectRules | None = None,
+    active_locked_predicates: list[dict] | None = None,
 ) -> tuple[list[PassedCandidate], list[RejectedCandidate], bool]:
     """Run one generation + evaluation round (supporting mix_plan, PREV_END, dynamic n_predict, and adaptive waves)."""
     if dynamic_max_tokens:
@@ -585,6 +604,8 @@ async def _sample_and_evaluate_round(
             prev_end=prev_end,
             round_index=round_index,
             index_offset=index_offset,
+            rules=rules,
+            active_locked_predicates=active_locked_predicates,
         )
         return passed, rejected, False
 
@@ -625,6 +646,8 @@ async def _sample_and_evaluate_round(
             prev_end=prev_end,
             round_index=round_index,
             index_offset=index_offset,
+            rules=rules,
+            active_locked_predicates=active_locked_predicates,
         )
         has_fast_winner = any(
             c.fidelity_tier == 0
@@ -666,6 +689,8 @@ async def _sample_and_evaluate_round(
                 prev_end=prev_end,
                 round_index=round_index,
                 index_offset=index_offset + sent,
+                rules=rules,
+                active_locked_predicates=active_locked_predicates,
             )
             all_passed.extend(p_chunk)
             all_rejected.extend(r_chunk)
@@ -703,6 +728,8 @@ async def _sample_and_evaluate_round(
                 prev_end=prev_end,
                 round_index=round_index,
                 index_offset=index_offset + sent,
+                rules=rules,
+                active_locked_predicates=active_locked_predicates,
             )
             all_passed.extend(p_chunk)
             all_rejected.extend(r_chunk)
@@ -734,6 +761,8 @@ async def _sample_and_evaluate_round(
         prev_end=prev_end,
         round_index=round_index,
         index_offset=index_offset,
+        rules=rules,
+        active_locked_predicates=active_locked_predicates,
     )
     return passed, rejected, False
 
@@ -764,6 +793,7 @@ async def draft_paragraph(
     prev_paragraph: str | None = None,
     prune_cut_candidates: bool = False,
     max_concurrent_candidates: int | None = None,
+    rules: ProjectRules | None = None,
 ) -> DraftResponse:
     """Run Extract Weights & Locks -> Auto-Lock Premises -> Inert PREV_END -> Mask -> Best-of-N -> Drift/Bleed Audit -> Fidelity-Tiered Rank -> Optional Guided Auto-Redraft."""
     if selection_mode not in _VALID_SELECTION_MODES:
@@ -779,7 +809,8 @@ async def draft_paragraph(
         skeleton, drop_cut_candidates=prune_cut_candidates
     )
     clean_skeleton, inline_terms = extract_locked_terms(skeleton_no_weights)
-    all_locked_terms = _merge_locked_terms(inline_terms, locked_terms)
+    proj_skel_terms, proj_skel_preds = select_active_project_locks(clean_skeleton, rules)
+    all_locked_terms = _merge_locked_terms(inline_terms, [*(locked_terms or []), *proj_skel_terms])
     explicit_prose_locked, explicit_structured_locked = _split_prose_and_structured_terms(
         all_locked_terms
     )
@@ -803,8 +834,12 @@ async def draft_paragraph(
                 for q in extracted.get("prose_qualifiers", [])
                 if isinstance(q, str) and q.strip()
             ]
-            # Only enforce prose qualifiers that actually appear in clean_skeleton
-            in_skel_prose = check_forbidden_terms(clean_skeleton, raw_prose)
+            # Only enforce prose qualifiers that actually appear in clean_skeleton (equivalence-aware)
+            in_skel_prose = [
+                q
+                for q in raw_prose
+                if is_prose_qualifier_present(q, clean_skeleton, is_clean_prose=False)
+            ]
             for q in in_skel_prose:
                 if q.lower() not in explicit_low:
                     auto_locked_prose.append(q)
@@ -865,6 +900,8 @@ async def draft_paragraph(
         round_index=1,
         index_offset=0,
         max_concurrent_candidates=max_concurrent_candidates,
+        rules=rules,
+        active_locked_predicates=proj_skel_preds,
     )
 
     sort_key = _style_sort_key if selection_mode == "style_first" else _clean_sort_key
@@ -950,6 +987,8 @@ async def draft_paragraph(
                 round_index=round_num,
                 index_offset=next_index_offset,
                 max_concurrent_candidates=max_concurrent_candidates,
+                rules=rules,
+                active_locked_predicates=proj_skel_preds,
             )
             redraft_rounds_run += 1
             next_index_offset += requested_n
@@ -1045,6 +1084,7 @@ async def redraft_paragraph(
     mix: str | list[tuple[str, int]] | None = None,
     top_k: int | None = None,
     prev_paragraph: str | None = None,
+    rules: ProjectRules | None = None,
 ) -> DraftResponse:
     """Guided premise-preserving redraft ("带必保前提列表的回炉重排").
 
@@ -1080,6 +1120,7 @@ async def redraft_paragraph(
         adaptive_waves=False,
         auto_redraft=False,
         prev_paragraph=prev_paragraph,
+        rules=rules,
     )
     resp.redraft_rounds_run = max(1, resp.redraft_rounds_run)
     resp.redraft_reason = (
@@ -1107,6 +1148,7 @@ async def draft_batch(
     short_prose_threshold: int = 50,
     mask_numbers: bool = True,
     forbidden_terms: list[str] | None = None,
+    rules: ProjectRules | None = None,
 ) -> BatchDraftResponse:
     """Bounded-concurrency batch drafting with slot-aware throttling and adaptive waves.
 
@@ -1178,6 +1220,7 @@ async def draft_batch(
                     dynamic_max_tokens=True,
                     prev_paragraph=item.prev_paragraph,
                     max_concurrent_candidates=max_per_item_candidates,
+                    rules=rules,
                 )
                 return BatchDraftResult(
                     item_id=item.item_id,

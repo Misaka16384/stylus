@@ -36,3 +36,22 @@ allowed_compounds:
   - "site-centered"
   - "bond-centered"
   - "unit-cell"
+
+# Optional source-scoped project-wide locked terms (enforced whenever a term
+# appears in the source draft or skeleton; never triggers on unrelated paragraphs)
+locked_terms:
+  - "Lieb--Schultz--Mattis"
+  - "quasi-equivalent"
+  - "trivial center"
+
+# Optional source-scoped locked academic predicates / verbs (inflection-safe:
+# preserves exact mathematical relation while permitting legal inflection/voice
+# forms and optionally blocking weakened substitutes as CONCEPT_SUBSTITUTION)
+locked_predicates:
+  - "factors through"
+  - term: "extends uniquely to"
+    forms: ["extends uniquely to", "extended uniquely to", "unique extension to"]
+    forbid_substitutes: ["maps to", "induces"]
+  - term: "intertwines"
+    forms: ["intertwines", "intertwine", "intertwined", "intertwining"]
+    forbid_substitutes: ["commutes with", "preserves"]

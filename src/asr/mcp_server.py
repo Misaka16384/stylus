@@ -355,8 +355,9 @@ def build_mcp_server(config_path: Path | None = None):
         rules_path: str | None = None,
         profile: str = "prl_main",
         strict_density: bool = False,
+        strict_alerts: bool = False,
     ) -> str:
-        """Deterministically check Step-1 drift (Original Draft -> Paragraph Skeleton IR), pre-draft density overload, and vague input phrases before drafting."""
+        """Deterministically check Step-1 drift (Original Draft -> Paragraph Skeleton IR), pre-draft density overload, citation/ref binding, and vague input phrases before drafting."""
         if variant not in {"auto", "physanchor_ir", "plain_bullets"}:
             _fail(
                 f"Invalid variant '{variant}'. Expected one of: auto, physanchor_ir, plain_bullets."
@@ -374,6 +375,7 @@ def build_mcp_server(config_path: Path | None = None):
             context=loaded_ctx,
             profile=profile,
             strict_density=strict_density,
+            strict_alerts=strict_alerts,
         )
         return json.dumps(report.to_dict(), indent=2, ensure_ascii=False)
 
@@ -423,6 +425,12 @@ def build_mcp_server(config_path: Path | None = None):
         norm_orig = _normalize_text_input(original) if original is not None else None
         norm_prev = _normalize_text_input(prev_paragraph) if prev_paragraph else None
         eff_forbidden = _merge_forbidden_terms(forbidden_terms, loaded_rules, loaded_ctx)
+        eff_rules_for_draft: ProjectRules | None = None
+        if loaded_rules is not None or loaded_ctx is not None:
+            eff_rules_for_draft, _, _ = merge_rules_and_context(
+                rules=loaded_rules,
+                context=loaded_ctx,
+            )
         try:
             resp = await draft_paragraph(
                 norm_skel,
@@ -442,6 +450,7 @@ def build_mcp_server(config_path: Path | None = None):
                 adaptive_waves=adaptive_waves,
                 auto_redraft=auto_redraft,
                 prev_paragraph=norm_prev,
+                rules=eff_rules_for_draft,
             )
         except httpx.ConnectError:
             _fail(
@@ -513,6 +522,12 @@ def build_mcp_server(config_path: Path | None = None):
         norm_orig = _normalize_text_input(original) if original is not None else None
         norm_prev = _normalize_text_input(prev_paragraph) if prev_paragraph else None
         eff_forbidden = _merge_forbidden_terms(forbidden_terms, loaded_rules, loaded_ctx)
+        eff_rules_for_redraft: ProjectRules | None = None
+        if loaded_rules is not None or loaded_ctx is not None:
+            eff_rules_for_redraft, _, _ = merge_rules_and_context(
+                rules=loaded_rules,
+                context=loaded_ctx,
+            )
         try:
             resp = await redraft_paragraph(
                 norm_skel,
@@ -528,6 +543,7 @@ def build_mcp_server(config_path: Path | None = None):
                 mix=mix,
                 top_k=top_k,
                 prev_paragraph=norm_prev,
+                rules=eff_rules_for_redraft,
             )
         except httpx.ConnectError:
             _fail(
@@ -590,6 +606,12 @@ def build_mcp_server(config_path: Path | None = None):
 
         loaded_rules, loaded_ctx = _load_rules_ctx(rules_path, context_path)
         eff_forbidden = _merge_forbidden_terms(None, loaded_rules, loaded_ctx)
+        eff_rules_for_batch: ProjectRules | None = None
+        if loaded_rules is not None or loaded_ctx is not None:
+            eff_rules_for_batch, _, _ = merge_rules_and_context(
+                rules=loaded_rules,
+                context=loaded_ctx,
+            )
 
         batch_items: list[BatchDraftItem] = []
         for idx, raw in enumerate(items):
@@ -651,6 +673,7 @@ def build_mcp_server(config_path: Path | None = None):
                 wave_size=wave_size,
                 auto_redraft=auto_redraft,
                 forbidden_terms=eff_forbidden,
+                rules=eff_rules_for_batch,
             )
         except httpx.ConnectError:
             _fail(
@@ -735,7 +758,7 @@ def build_mcp_server(config_path: Path | None = None):
         strict_alerts: bool = True,
         profile: str = "auto",
     ) -> str:
-        """Run deterministic cross-step audit (Original Draft <-> Final Candidate) with entity conservation, locked-term checks, 13 drift alert classes (9 high-risk hard-blockers under default `strict_alerts=True` + medium `DENSITY_REGRESSION`), `density_comparison`, `fidelity_passed` / `missing_premises`, mentor lint, context rephrases, and claim checklist."""
+        """Run deterministic cross-step audit (Original Draft <-> Final Candidate) with entity conservation, locked-term checks, 14 drift alert classes (9 high-risk hard-blockers under default `strict_alerts=True` + medium `DENSITY_REGRESSION`), `density_comparison`, `fidelity_passed` / `missing_premises`, mentor lint, context rephrases, and claim checklist."""
         if (profile or "").strip().lower() not in VALID_LINT_PROFILES:
             _fail(
                 f"Invalid profile '{profile}'. Expected one of: auto, prl_main, sm_appendix."

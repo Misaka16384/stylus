@@ -12,6 +12,7 @@ Provides:
 
 from __future__ import annotations
 
+import itertools
 import re
 import shutil
 import subprocess
@@ -47,8 +48,11 @@ from asr.mentor_lint import (
 )
 from asr.postprocess import (
     check_and_restore_locked_terms,
+    compile_locked_predicate_pattern,
     extract_locked_terms,
     extract_skeleton_weights,
+    match_locked_predicates,
+    select_active_project_locks,
 )
 from asr.prompting import INERT_PREV_TOKEN_RE
 from asr.rules import (
@@ -309,6 +313,35 @@ def _extract_brace_arg(raw_macro: str) -> str:
     return raw_macro.strip()
 
 
+def _extract_cite_optional_arg(raw_cite: str) -> str:
+    """Extract and normalize optional `[...]` pinpoint argument(s) of `\\cite[Thm.~1.5]{key}`."""
+    n = len(raw_cite)
+    if not raw_cite.startswith("\\"):
+        return ""
+    j = 1
+    while j < n and raw_cite[j].isalpha():
+        j += 1
+    if j < n and raw_cite[j] == "*":
+        j += 1
+    pos = j
+    opts: list[str] = []
+    for _ in range(2):
+        probe = _skip_ws(raw_cite, pos)
+        if probe < n and raw_cite[probe] == "[":
+            end = _scan_balanced(raw_cite, probe, "[", "]")
+            if end is None:
+                break
+            inner = raw_cite[probe + 1 : end - 1]
+            norm = inner.replace("~", " ").replace("\\,", " ").replace("–", "--")
+            norm = re.sub(r"\s+", " ", norm).strip().lower()
+            if norm:
+                opts.append(norm)
+            pos = end
+        else:
+            break
+    return " | ".join(opts)
+
+
 def _extract_cite_keys(raw_cite: str) -> list[str]:
     arg = _extract_brace_arg(raw_cite)
     return [k.strip() for k in arg.split(",") if k.strip()]
@@ -515,6 +548,49 @@ def _clean_prose_for_drift(masked_text: str, *, strip_ir_tags: bool = False) -> 
 
 # 1) NEGATION_SHIFT
 _NOT_ONLY_IDIOM_RE = re.compile(r"\bnot\s+only\b", re.IGNORECASE)
+# Weak / contingent negation modality ($\neg \Box P \equiv \Diamond \neg P$), distinct from
+# strong / universal negation (`does not`, `no longer`, `cannot`, `never`, `fails to`).
+_WEAK_NEG_RE = re.compile(
+    r"\b(?:"
+    r"needs?\s+not(?:\s+(?:necessarily|always|generally|in\s+general))?"
+    r"|(?:do|does|did)\s+not\s+(?:need|have)\s+to"
+    r"|(?:is|are|was|were|be|been|being)\s+not\s+(?:required|forced|obliged|guaranteed|bound)\s+to"
+    r"|(?:may|might|can|could)\s+fail\s+to"
+    r"|(?:may|might)\s+not(?:\s+(?:necessarily|always|generally|in\s+general))?"
+    r"|(?:(?:do|does|did|is|are|was|were|will|would|should|must|can|could|has|have|had)\s+)?not"
+    r"(?:\s*,?\s*in\s+general\s*,?|\s+(?:necessarily|always|generally|guaranteed\s+to|required\s+to|forced\s+to|obliged\s+to))"
+    r"|(?:cannot|can\s+not)\s+(?:necessarily|always|generally|in\s+general)"
+    r")\b",
+    re.IGNORECASE,
+)
+# Clause-initial `In general, <subject> does/do/is/are/will not ...` (comma excludes `in general relativity`)
+_CLAUSE_INITIAL_IN_GENERAL_NEG_RE = re.compile(
+    r"(\bin\s+general\s*,[^.!?;:\n]{0,80}?)\b((?:do|does|did|is|are|was|were|will|would)\s+not)\b",
+    re.IGNORECASE,
+)
+# Unambiguous mathematical/physics morphological negations equivalent to `not <stem>`
+_MORPH_NEG_EQUIVALENTS: dict[str, tuple[str, ...]] = {
+    "bounded": ("unbounded",),
+    "correlated": ("uncorrelated",),
+    "coupled": ("uncoupled",),
+    "gapped": ("ungapped",),
+    "broken": ("unbroken",),
+    "twisted": ("untwisted",),
+    "charged": ("uncharged",),
+    "paired": ("unpaired",),
+    "occupied": ("unoccupied",),
+    "defined": ("undefined",),
+    "known": ("unknown",),
+    "reducible": ("irreducible",),
+    "dependent": ("independent",),
+    "commensurate": ("incommensurate",),
+    "equivalent": ("inequivalent",),
+    "compatible": ("incompatible",),
+    "complete": ("incomplete",),
+    "consistent": ("inconsistent",),
+    "finite": ("infinite",),
+    "invertible": ("uninvertible",),
+}
 _DOUBLE_NEG_NONZERO_RE = re.compile(
     r"\b(?:(?:does|do|did|will|would|can|could|may|might)\s+(?:not|never)|"
     r"cannot|can\s+not|not|never|fail(?:s|ed|ing)?\s+to)\s+vanish(?:es|ed|ing)?\b",
@@ -523,7 +599,7 @@ _DOUBLE_NEG_NONZERO_RE = re.compile(
 _NONZERO_RE = re.compile(r"\bnon-?(?:zero|vanishing)\b", re.IGNORECASE)
 _VANISH_RE = re.compile(r"\bvanish(?:es|ed|ing)?\b", re.IGNORECASE)
 _GENERAL_NEG_RE = re.compile(
-    r"\b(?:does\s+not|do\s+not|did\s+not|cannot|can\s+not|not|no(?!\.)|never|"
+    r"\b(?:does\s+not|do\s+not|did\s+not|no\s+longer|cannot|can\s+not|not|no(?!\.)|never|"
     r"without|fail(?:s|ed|ing)?\s+to|absence\s+of|lack(?:s|ed|ing)?|free\s+of|devoid\s+of|"
     r"neither|nor)\b",
     re.IGNORECASE,
@@ -611,16 +687,35 @@ def _extract_negation_profile(
 ) -> tuple[dict[str, int], Counter[str], Counter[str], list[str], str]:
     """Extract negation sub-group counts, `non-<X>` terms, `not <stem>` stems, surface tokens, and cleaned text."""
     surface: list[str] = []
-    counts = {"general": 0, "vanish": 0, "nonzero": 0, "contrast": 0}
+    counts = {"general": 0, "weak_neg": 0, "vanish": 0, "nonzero": 0, "contrast": 0}
     prefixes: Counter[str] = Counter()
     not_stems: Counter[str] = Counter()
 
     work = _strip_not_only_idiom(prose)
 
+    # Consume weak / contingent negation modality FIRST (`need not`, `does not necessarily`,
+    # `may fail to`, `may not`, `not always`, `not generally`, `not in general`) so it stays distinct
+    # from strong negation (`does not`, `no longer`, `cannot`, `never`) and `does not vanish`.
+    def _consume_weak_neg(m: re.Match[str]) -> str:
+        counts["weak_neg"] += 1
+        surface.append(re.sub(r"\s+", " ", m.group(0).strip().lower()))
+        return " "
+
+    work = _WEAK_NEG_RE.sub(_consume_weak_neg, work)
+
+    # Also treat clause-initial `In general, <subject> does/do/is/are not ...` as weak negation
+    def _consume_in_general_neg(m: re.Match[str]) -> str:
+        counts["weak_neg"] += 1
+        neg_part = re.sub(r"\s+", " ", m.group(2).strip().lower())
+        surface.append(f"in general ... {neg_part}")
+        return m.group(1) + " "
+
+    work = _CLAUSE_INITIAL_IN_GENERAL_NEG_RE.sub(_consume_in_general_neg, work)
+
     # Handle `does not vanish` / `never vanishes` -> equivalent to `nonzero`
     def _consume_double_neg(m: re.Match[str]) -> str:
         counts["nonzero"] += 1
-        surface.append(m.group(0).lower())
+        surface.append(re.sub(r"\s+", " ", m.group(0).strip().lower()))
         return " "
 
     work = _DOUBLE_NEG_NONZERO_RE.sub(_consume_double_neg, work)
@@ -706,8 +801,29 @@ def _check_negation_shift(orig_prose: str, cand_prose: str) -> DriftAlert | None
             o_cnt["general"] -= paired
             o_pref[pref] += paired
 
+    # 3. Reconcile exact morphological negations (`not bounded` <-> `unbounded`, `not finite` <-> `infinite`, etc.)
+    for stem, n_cnt in o_not_stems.items():
+        alts = _MORPH_NEG_EQUIVALENTS.get(stem)
+        if not alts or o_cnt["general"] <= c_cnt["general"]:
+            continue
+        alt_pat = re.compile(r"\b(?:" + "|".join(re.escape(a) for a in alts) + r")\b", re.IGNORECASE)
+        surplus = max(0, len(alt_pat.findall(c_work)) - len(alt_pat.findall(o_work)))
+        paired = min(n_cnt, surplus, o_cnt["general"] - c_cnt["general"])
+        if paired > 0:
+            o_cnt["general"] -= paired
+
+    for stem, n_cnt in c_not_stems.items():
+        alts = _MORPH_NEG_EQUIVALENTS.get(stem)
+        if not alts or c_cnt["general"] <= o_cnt["general"]:
+            continue
+        alt_pat = re.compile(r"\b(?:" + "|".join(re.escape(a) for a in alts) + r")\b", re.IGNORECASE)
+        surplus = max(0, len(alt_pat.findall(o_work)) - len(alt_pat.findall(c_work)))
+        paired = min(n_cnt, surplus, c_cnt["general"] - o_cnt["general"])
+        if paired > 0:
+            c_cnt["general"] -= paired
+
     diffs: list[str] = []
-    for k in ("general", "vanish", "nonzero", "contrast"):
+    for k in ("general", "weak_neg", "vanish", "nonzero", "contrast"):
         if o_cnt[k] != c_cnt[k]:
             diffs.append(f"{k}:{o_cnt[k]}->{c_cnt[k]}")
 
@@ -768,8 +884,8 @@ def _strip_npi_any(prose: str) -> str:
 
 
 def _check_quantifier_shift(orig_prose: str, cand_prose: str) -> DriftAlert | None:
-    o_work = _strip_npi_any(_strip_not_only_idiom(orig_prose))
-    c_work = _strip_npi_any(_strip_not_only_idiom(cand_prose))
+    o_work = _WEAK_NEG_RE.sub(" ", _strip_npi_any(_strip_not_only_idiom(orig_prose)))
+    c_work = _WEAK_NEG_RE.sub(" ", _strip_npi_any(_strip_not_only_idiom(cand_prose)))
 
     orig_by_grp: dict[str, list[str]] = {}
     cand_by_grp: dict[str, list[str]] = {}
@@ -962,6 +1078,18 @@ _CONDITION_GROUPS: tuple[tuple[str, str, re.Pattern[str]], ...] = (
             re.IGNORECASE,
         ),
     ),
+    (
+        "algebraic_qualifier",
+        "high",
+        re.compile(
+            r"\b(?:irreducib(?:le|ility|ly)|faithful(?:ly|ness)?|primitive(?:ly|ness)?|"
+            r"(?<!non-)unital(?:ity)?|injectiv(?:e|ity|ely)|surjectiv(?:e|ity|ely)|"
+            r"bijectiv(?:e|ity|ely)|full[\s-]+rank|finite[\s-]+rank|"
+            r"quasi[\s-]?equivalen(?:t|ce)|(?<!not )bounded(?:ness)?|trivial\s+center|"
+            r"anti-?commut(?:e|es|ed|ing|ator|ation)|annihilat(?:e|es|ed|ing|ion))\b",
+            re.IGNORECASE,
+        ),
+    ),
 )
 
 # Sub-patterns within compound condition groups whose members are physically distinct
@@ -1012,7 +1140,141 @@ _INDEPENDENT_CONDITION_SUBGROUPS: dict[str, tuple[tuple[re.Pattern[str], re.Patt
             re.compile(r"\bself[\s-]+dual(?:ity)?\b", re.IGNORECASE),
         ),
     ),
+    "algebraic_qualifier": (
+        (
+            re.compile(r"\birreducib(?:le|ility|ly)\b", re.IGNORECASE),
+            re.compile(r"\birreducib(?:le|ility|ly)\b", re.IGNORECASE),
+        ),
+        (
+            re.compile(r"\bfaithful(?:ly|ness)?\b", re.IGNORECASE),
+            re.compile(r"\bfaithful(?:ly|ness)?\b", re.IGNORECASE),
+        ),
+        (
+            re.compile(r"\bprimitive(?:ly|ness)?\b", re.IGNORECASE),
+            re.compile(r"\bprimitive(?:ly|ness)?\b", re.IGNORECASE),
+        ),
+        (
+            re.compile(r"(?<!non-)\bunital(?:ity)?\b", re.IGNORECASE),
+            re.compile(r"(?<!non-)\bunital(?:ity)?\b", re.IGNORECASE),
+        ),
+        (
+            re.compile(r"\binjectiv(?:e|ity|ely)\b", re.IGNORECASE),
+            re.compile(r"\binjectiv(?:e|ity|ely)\b", re.IGNORECASE),
+        ),
+        (
+            re.compile(r"\bsurjectiv(?:e|ity|ely)\b", re.IGNORECASE),
+            re.compile(r"\bsurjectiv(?:e|ity|ely)\b", re.IGNORECASE),
+        ),
+        (
+            re.compile(r"\bbijectiv(?:e|ity|ely)\b", re.IGNORECASE),
+            re.compile(r"\bbijectiv(?:e|ity|ely)\b", re.IGNORECASE),
+        ),
+        (
+            re.compile(
+                r"\bnormal(?:,?\s+(?:and\s+)?(?!(?:of|to|in|on|at|by|for|with|from|into|over|under|"
+                r"the|that|which|this|these|those|is|are|was|were|has|have|had|not)\b)[A-Za-z-]{3,}){0,2}"
+                r"\s+(?:states?|representations?|maps?|functionals?|morphisms?|"
+                r"automorphisms?|endomorphisms?|operators?|subgroups?|forms?|order(?:ed|ing)?|"
+                r"homomorphisms?|isomorphisms?|extensions?)\b|"
+                r"\b(?:is|are|remains?)\s+normal\b",
+                re.IGNORECASE,
+            ),
+            re.compile(r"\bnormal(?:ity)?\b", re.IGNORECASE),
+        ),
+        (
+            re.compile(
+                r"\bsimple(?:\s*,?\s+(?:dominant|leading|maximal|largest|unit|peripheral|top|"
+                r"Perron(?:--|–|-)Frobenius|isolated|unique|real|positive|non-?degenerate)){0,2}\s+"
+                r"(?:eigenvalues?|spectrum|spectra|roots?|poles?|"
+                r"zeros?|algebras?|modules?|groups?|factors?|sectors?|fixed\s+points?)\b|"
+                r"\b(?:eigenvalues?|roots?|poles?|zeros?|algebras?|modules?)\s+"
+                r"(?:PH\s+)?(?:is|are|remains?)\s+(?:strictly\s+)?simple\b",
+                re.IGNORECASE,
+            ),
+            re.compile(r"\bsimpl(?:e|icity)\b", re.IGNORECASE),
+        ),
+        (
+            re.compile(r"\bfull[\s-]+rank\b", re.IGNORECASE),
+            re.compile(r"\bfull[\s-]+rank\b", re.IGNORECASE),
+        ),
+        (
+            re.compile(r"(?<!non-)(?<!not )\binvertib(?:le|ility)\b", re.IGNORECASE),
+            re.compile(r"(?<!non-)\binvertib(?:le|ility)\b", re.IGNORECASE),
+        ),
+        (
+            re.compile(r"\bfinite[\s-]+rank\b", re.IGNORECASE),
+            re.compile(r"\bfinite[\s-]+rank\b", re.IGNORECASE),
+        ),
+        (
+            re.compile(r"\bquasi[\s-]?equivalen(?:t|ce)\b", re.IGNORECASE),
+            re.compile(r"\bquasi[\s-]?equivalen(?:t|ce)\b", re.IGNORECASE),
+        ),
+        (
+            re.compile(r"\bunitar(?:ily|y)\s+equivalen(?:t|ce)\b", re.IGNORECASE),
+            re.compile(r"\bunitar(?:ily|y)\s+equivalen(?:t|ce)\b", re.IGNORECASE),
+        ),
+        (
+            re.compile(r"(?<!not )\bbounded(?:ness)?\b", re.IGNORECASE),
+            re.compile(r"(?<!not )\bbounded(?:ness)?\b", re.IGNORECASE),
+        ),
+        (
+            re.compile(
+                r"\btrivial\s+center\b|\bcenter\s+(?:(?:PH|that|which)\s+){0,2}(?:is|are|remains?)\s+trivial\b|"
+                r"\bcentrally\s+trivial\b|\btriviality\s+of\s+(?:the\s+)?center\b",
+                re.IGNORECASE,
+            ),
+            re.compile(
+                r"\btrivial\s+center\b|\bcenter\s+(?:(?:PH|that|which)\s+){0,2}(?:is|are|remains?)\s+trivial\b|"
+                r"\bcentrally\s+trivial\b|\btriviality\s+of\s+(?:the\s+)?center\b",
+                re.IGNORECASE,
+            ),
+        ),
+        (
+            re.compile(
+                r"\bfactor(?:s|ed|ing|iz(?:e|es|ed|ing|ation))?"
+                r"(?:\s+(?:of\s+)?(?:the\s+)?(?:PH|[A-Za-z0-9_-]+)|\s+[A-Za-z]+ly){0,2}\s+through\b",
+                re.IGNORECASE,
+            ),
+            re.compile(
+                r"\bfactor(?:s|ed|ing|iz(?:e|es|ed|ing|ation))?"
+                r"(?:\s+(?:of\s+)?(?:the\s+)?(?:PH|[A-Za-z0-9_-]+)|\s+[A-Za-z]+ly){0,2}\s+through\b",
+                re.IGNORECASE,
+            ),
+        ),
+        (
+            re.compile(
+                r"\bextend(?:s|ed|ing)?(?:\s+(?:the\s+)?(?:PH|[A-Za-z0-9_-]+)){0,2}\s+uniquely\s+to\b|"
+                r"\bunique(?:ly)?\s+(?:extend(?:s|ed|ing)?(?:\s+(?:the\s+)?(?:PH|[A-Za-z0-9_-]+)){0,2}|"
+                r"extension(?:\s+of\s+(?:the\s+)?(?:PH|[A-Za-z0-9_-]+))?)\s+to\b",
+                re.IGNORECASE,
+            ),
+            re.compile(
+                r"\bextend(?:s|ed|ing)?(?:\s+(?:the\s+)?(?:PH|[A-Za-z0-9_-]+)){0,2}\s+uniquely\s+to\b|"
+                r"\bunique(?:ly)?\s+(?:extend(?:s|ed|ing)?(?:\s+(?:the\s+)?(?:PH|[A-Za-z0-9_-]+)){0,2}|"
+                r"extension(?:\s+of\s+(?:the\s+)?(?:PH|[A-Za-z0-9_-]+))?)\s+to\b",
+                re.IGNORECASE,
+            ),
+        ),
+        (
+            re.compile(r"\banti-?commut(?:e|es|ed|ing|ator|ation)\b", re.IGNORECASE),
+            re.compile(r"\banti-?commut(?:e|es|ed|ing|ator|ation)\b", re.IGNORECASE),
+        ),
+        (
+            re.compile(r"\bannihilat(?:e|es|ed|ing|ion)\b", re.IGNORECASE),
+            re.compile(
+                r"\bannihilat(?:e|es|ed|ing|ion)\b|"
+                r"\b(?:maps?|sends?)\s+(?:PH|[A-Za-z0-9_]+)\s+to\s+(?:zero|0)\b",
+                re.IGNORECASE,
+            ),
+        ),
+    ),
 }
+
+
+def _strip_internal_ph(match_str: str) -> str:
+    """Remove internal `PH` placeholder markers before surfacing match strings in alerts/premises."""
+    cleaned = re.sub(r"\bPH\b", " ", match_str)
+    return re.sub(r"\s+", " ", cleaned).strip(" ,;(—–")
 
 
 def _check_dropped_condition(orig_prose: str, cand_prose: str) -> DriftAlert | None:
@@ -1025,7 +1287,10 @@ def _check_dropped_condition(orig_prose: str, cand_prose: str) -> DriftAlert | N
         if sub_pats is not None:
             grp_dropped = False
             for orig_sub_pat, cand_sub_pat in sub_pats:
-                sub_hits = [m.group(0).strip(" ,;(—–").lower() for m in orig_sub_pat.finditer(orig_prose)]
+                sub_hits = [
+                    _strip_internal_ph(m.group(0)).lower()
+                    for m in orig_sub_pat.finditer(orig_prose)
+                ]
                 if sub_hits and not cand_sub_pat.search(cand_prose):
                     grp_dropped = True
                     orig_matches.extend(sub_hits)
@@ -1035,7 +1300,7 @@ def _check_dropped_condition(orig_prose: str, cand_prose: str) -> DriftAlert | N
                     max_sev = "high"
             continue
 
-        o_hits = [m.group(0).strip(" ,;(—–").lower() for m in pat.finditer(orig_prose)]
+        o_hits = [_strip_internal_ph(m.group(0)).lower() for m in pat.finditer(orig_prose)]
         if o_hits and not pat.search(cand_prose):
             dropped_labels.append(name)
             orig_matches.extend(o_hits)
@@ -1255,14 +1520,31 @@ def _extract_distinctive_terms(prose: str) -> tuple[list[str], list[str]]:
 def _term_present_in_candidate(term: str, cand_prose: str, cand_raw: str) -> bool:
     parts = [re.escape(p) for p in term.split("-")]
     if len(parts) > 1:
+        low_term = term.lower()
+        # Allow valid morphological nominalizations (`quasi-equivalent` <-> `quasi-equivalence`,
+        # `translation-invariant` <-> `translation invariance`, `self-dual` <-> `self-duality`).
+        if low_term == "quasi-equivalent":
+            return bool(re.search(r"\bquasi[\s-]?equivalen(?:t|ce)\b", cand_prose, re.IGNORECASE))
+        if low_term.endswith("-invariant") and len(parts) == 2:
+            return bool(
+                re.search(
+                    rf"\b{parts[0]}(?:al)?[\s-]+invarian(?:t|ce)\b",
+                    cand_prose,
+                    re.IGNORECASE,
+                )
+            )
+        if low_term.endswith("-dual") and len(parts) == 2:
+            return bool(
+                re.search(rf"\b{parts[0]}[\s-]+dual(?:ity)?\b", cand_prose, re.IGNORECASE)
+            )
         # Match hyphenated or space-separated form (`subsystem-symmetry` or `subsystem symmetry`),
         # and allow `non-invertible` <-> `noninvertible` / `not invertible`.
-        if term.lower().startswith("non-") and len(parts) == 2:
+        if low_term.startswith("non-") and len(parts) == 2:
             pat = re.compile(
                 rf"\b(?:{parts[0]}[\s-]?{parts[1]}|not\s+{parts[1]})\b",
                 re.IGNORECASE,
             )
-        elif term.lower().startswith("non-"):
+        elif low_term.startswith("non-"):
             stem_pat = r"[\s-]+".join(parts[1:])
             pat = re.compile(rf"\b(?:{parts[0]}[\s-]+{stem_pat}|not\s+{stem_pat})\b", re.IGNORECASE)
         else:
@@ -1692,11 +1974,19 @@ def _check_missing_math_qualifier(orig_res: MaskResult, cand_res: MaskResult) ->
 
 
 # 8) CONCEPT_SUBSTITUTION
-_CONCEPT_SUBSTITUTION_RULES: tuple[tuple[str, re.Pattern[str], re.Pattern[str], bool], ...] = (
+# Tuple schema:
+#   (rule_name, orig_pat, cand_pat, require_unnegated_cand, require_unnegated_orig, count_aware)
+# `count_aware=True` compares multiset counts (`len(c_orig) < len(o_orig)` and `len(c_cand) > len(o_cand)`)
+# so dense multi-sentence proof paragraphs never silently mask a predicate substitution.
+_CONCEPT_SUBSTITUTION_RULES: tuple[
+    tuple[str, re.Pattern[str], re.Pattern[str], bool, bool, bool], ...
+] = (
     (
         "bound_to_exact_gap",
         re.compile(r"\b(?:variational(?:ly)?|upper\s+bounds?|lower\s+bounds?|quasiparticles?)\b", re.IGNORECASE),
         re.compile(r"\b(?:bulk\s+gaps?|spectral\s+gaps?|exact\s+gaps?|energy\s+gaps?)\b", re.IGNORECASE),
+        False,
+        False,
         False,
     ),
     (
@@ -1704,12 +1994,14 @@ _CONCEPT_SUBSTITUTION_RULES: tuple[tuple[str, re.Pattern[str], re.Pattern[str], 
         re.compile(r"\b(?:multiplets?|manifolds?)\b|(?<!non-)(?<!non)\bdegenerate\b", re.IGNORECASE),
         re.compile(r"\b(?:minima|minimum|unique\s+ground\s+states?)\b", re.IGNORECASE),
         False,
+        False,
+        False,
     ),
     (
         "obstruction_to_existence",
         re.compile(
-            r"\b(?:forbid(?:s|ding|den)?|rules?\s+out|preclud(?:e|es|ed|ing)|"
-            r"obstruct(?:s|ed|ing|ion)?|no\s+unique\s+gapped)\b",
+            r"\b(?:forbid(?:s|ding|den)?|forbade|exclud(?:e|es|ed|ing)|rules?\s+out|"
+            r"preclud(?:e|es|ed|ing)|obstruct(?:s|ed|ing|ion)?|no\s+unique\s+gapped)\b",
             re.IGNORECASE,
         ),
         re.compile(
@@ -1717,11 +2009,15 @@ _CONCEPT_SUBSTITUTION_RULES: tuple[tuple[str, re.Pattern[str], re.Pattern[str], 
             re.IGNORECASE,
         ),
         True,
+        False,
+        False,
     ),
     (
         "sufficiency_to_necessity",
         re.compile(r"\bsufficient\b", re.IGNORECASE),
         re.compile(r"\bnecessar(?:y|ily)\b", re.IGNORECASE),
+        False,
+        False,
         False,
     ),
     (
@@ -1729,41 +2025,428 @@ _CONCEPT_SUBSTITUTION_RULES: tuple[tuple[str, re.Pattern[str], re.Pattern[str], 
         re.compile(r"\bnecessar(?:y|ily)\b", re.IGNORECASE),
         re.compile(r"\bsufficient\b", re.IGNORECASE),
         False,
+        False,
+        False,
+    ),
+    # High-precision academic / mathematical predicate verbs (count-aware & inflection-safe)
+    (
+        "obstruction_weakened",
+        re.compile(
+            r"\b(?:forbid(?:s|ding|den)?|forbade|exclud(?:e|es|ed|ing|sion)|"
+            r"preclud(?:e|es|ed|ing)|rul(?:e|es|ed|ing)\s+out|"
+            r"prohibit(?:s|ed|ing|ion)?|obstruct(?:s|ed|ing|ion)?|incompatible\s+with)\b",
+            re.IGNORECASE,
+        ),
+        re.compile(
+            r"\b(?:suppress(?:es|ed|ing|ion)?|disfavor(?:s|ed|ing)?|disfavour(?:s|ed|ing)?|"
+            r"reduc(?:e|es|ed|ing)|weaken(?:s|ed|ing)?|discourag(?:e|es|ed|ing)|"
+            r"inhibit(?:s|ed|ing)?|hinder(?:s|ed|ing)?|dampen(?:s|ed|ing)?|"
+            r"mitigat(?:e|es|ed|ing)|diminish(?:es|ed|ing)?|limit(?:s|ed|ing)?|"
+            r"restrict(?:s|ed|ing)?)\b",
+            re.IGNORECASE,
+        ),
+        True,
+        True,
+        True,
+    ),
+    (
+        "factorization_weakened",
+        re.compile(
+            r"\bfactor(?:s|ed|ing|iz(?:e|es|ed|ing|ation))?"
+            r"(?:\s+(?:of\s+)?(?:the\s+)?(?:PH|[A-Za-z0-9_-]+)|\s+[A-Za-z]+ly){0,2}\s+through\b",
+            re.IGNORECASE,
+        ),
+        re.compile(
+            r"\b(?:depend(?:s|ed|ing)?\s+on|pass(?:es|ed|ing)?\s+through|involv(?:e|es|ed|ing)|"
+            r"go(?:es)?\s+through|went\s+through|proceed(?:s|ed|ing)?\s+through|"
+            r"relat(?:e|es|ed|ing)\s+to|acts?\s+(?:via|through)|expressed\s+(?:via|through))\b",
+            re.IGNORECASE,
+        ),
+        False,
+        False,
+        True,
+    ),
+    (
+        "extension_weakened",
+        re.compile(
+            r"\bextend(?:s|ed|ing)?(?:\s+(?:the\s+)?(?:PH|[A-Za-z0-9_-]+)){0,2}(?:\s+[A-Za-z]+ly){0,2}\s+to\b|"
+            r"\bextension(?:\s+of\s+(?:the\s+)?(?:PH|[A-Za-z0-9_-]+))?\s+to\b",
+            re.IGNORECASE,
+        ),
+        re.compile(
+            r"\b(?:map(?:s|ped|ping)?(?:\s+(?:the\s+)?(?:PH|[A-Za-z0-9_-]+)){0,3}(?:\s+[A-Za-z]+ly)?\s+(?:to|into)|"
+            r"induc(?:e|es|ed|ing)|assign(?:s|ed|ing)?\s+to|"
+            r"correspond(?:s|ed|ing)?\s+to|give(?:s|n)?\s+rise\s+to|yield(?:s|ed|ing)?|"
+            r"lead(?:s|ing)?\s+to|led\s+to|defin(?:e|es|ed|ing)|acts?\s+on)\b",
+            re.IGNORECASE,
+        ),
+        False,
+        False,
+        True,
+    ),
+    (
+        "quasi_equivalence_substituted",
+        re.compile(r"\bquasi[\s-]?equivalen(?:t|ce)\b", re.IGNORECASE),
+        re.compile(
+            r"\b(?:unitar(?:ily|y)\s+equivalen(?:t|ce)|isomorph(?:ic|ism)|similar(?:ity)?)\b|"
+            r"(?<!quasi-)(?<!quasi )(?<!non-)\bequivalen(?:t|ce)\b",
+            re.IGNORECASE,
+        ),
+        False,
+        False,
+        True,
+    ),
+    (
+        "unitary_equivalence_substituted",
+        re.compile(r"\bunitar(?:ily|y)\s+equivalen(?:t|ce)\b", re.IGNORECASE),
+        re.compile(
+            r"\b(?:quasi[\s-]?equivalen(?:t|ce)|isomorph(?:ic|ism)|similar(?:ity)?)\b",
+            re.IGNORECASE,
+        ),
+        False,
+        False,
+        True,
+    ),
+    (
+        "determination_weakened",
+        re.compile(
+            r"\b(?:"
+            r"forc(?:e|es|ed|ing)"
+            r"|(?<!gauge )(?<!gauge-)fix(?:es|ing)?"
+            r"|(?:(?:is|are|was|were|be|been|being|remains?|stays?)\s+(?:[a-z]+ly\s+)?fixed|fixed\s+by)"
+            r"|determin(?:e|es|ed|ing)"
+            r"|enforc(?:e|es|ed|ing)"
+            r"|compel(?:s|led|ling)"
+            r"|dictat(?:e|es|ed|ing)"
+            r"|pin(?:s|ned|ning)?\s+down"
+            r")\b",
+            re.IGNORECASE,
+        ),
+        re.compile(
+            r"\b(?:favor(?:s|ed|ing)?|favour(?:s|ed|ing)?|suggest(?:s|ed|ing)?|"
+            r"indicat(?:e|es|ed|ing)|tend(?:s|ed|ing)?\s+to|affect(?:s|ed|ing)?|"
+            r"influenc(?:e|es|ed|ing)|bias(?:es|ed|ing)?|alter(?:s|ed|ing)?|"
+            r"modif(?:y|ies|ied|ying)|encourag(?:e|es|ed|ing)|promot(?:e|es|ed|ing)|"
+            r"prefer(?:s|red|ring)?|shap(?:e|es|ed|ing))\b",
+            re.IGNORECASE,
+        ),
+        True,
+        True,
+        True,
+    ),
+    (
+        "implication_weakened",
+        re.compile(
+            r"\b(?:guarante(?:e|es|ed|ing)|impl(?:y|ies|ied|ying|ication)|"
+            r"entail(?:s|ed|ing|ment)?|ensur(?:e|es|ed|ing)|necessitat(?:e|es|ed|ing))\b",
+            re.IGNORECASE,
+        ),
+        re.compile(
+            r"\b(?:suggest(?:s|ed|ing)?|indicat(?:e|es|ed|ing)|"
+            r"support(?:s|ed|ing)?(?!\s+(?:in|on|within)\b)|hint(?:s|ed|ing)?\s+at|"
+            r"point(?:s|ed|ing)?\s+to|favor(?:s|ed|ing)?|favour(?:s|ed|ing)?|"
+            r"tend(?:s|ed|ing)?\s+to|plausibl[ey])\b",
+            re.IGNORECASE,
+        ),
+        True,
+        True,
+        True,
+    ),
+    (
+        "span_substituted",
+        re.compile(r"(?<!-)\bspan(?:s|ned|ning)?\b", re.IGNORECASE),
+        re.compile(
+            r"\b(?:cover(?:s|ed|ing)?|generat(?:e|es|ed|ing)|l(?:ie|ies|ying)\s+in|lay\s+in|"
+            r"contain(?:s|ed|ing)?\s+in|liv(?:e|es|ing)\s+in|belong(?:s|ed|ing)?\s+to|"
+            r"resid(?:e|es|ed|ing)\s+in|sit(?:s|ting)?\s+in|embed(?:s|ded|ding)?\s+in|"
+            r"subset\s+of)\b",
+            re.IGNORECASE,
+        ),
+        False,
+        False,
+        True,
+    ),
+    (
+        "convergence_weakened",
+        re.compile(r"\bconverg(?:e|es|ed|ing|ence)\b", re.IGNORECASE),
+        re.compile(
+            r"\b(?:approach(?:es|ed|ing)?|approximat(?:e|es|ed|ing|ion)|"
+            r"tend(?:s|ed|ing)?\s+toward|near(?:s|ed|ing)?|resembl(?:e|es|ed|ing)|"
+            r"(?:is|are|stay(?:s|ed|ing)?)\s+close\s+to)\b",
+            re.IGNORECASE,
+        ),
+        False,
+        False,
+        True,
+    ),
+    (
+        "commutation_substituted",
+        re.compile(r"(?<!anti-)(?<!non-)\bcommut(?:e|es|ed|ing|ation|ative)\b", re.IGNORECASE),
+        re.compile(
+            r"\b(?:preserv(?:e|es|ed|ing|ation)|stabiliz(?:e|es|ed|ing)|"
+            r"(?:leav(?:e|es|ing)?|left)(?:\s+(?:the\s+)?(?:PH|[A-Za-z0-9_-]+)){0,4}\s+invariant|"
+            r"respect(?:s|ed|ing)?|anti-?commut(?:e|es|ed|ing|ation)|"
+            r"acts?\s+on|intertwin(?:e|es|ed|ing))\b",
+            re.IGNORECASE,
+        ),
+        False,
+        False,
+        True,
+    ),
+    (
+        "anticommutation_substituted",
+        re.compile(r"\banti-?commut(?:e|es|ed|ing|ator|ation)\b", re.IGNORECASE),
+        re.compile(
+            r"(?<!anti-)(?<!non-)\bcommut(?:e|es|ed|ing|ator|ation)\b|"
+            r"\b(?:preserv(?:e|es|ed|ing)|stabiliz(?:e|es|ed|ing))\b",
+            re.IGNORECASE,
+        ),
+        False,
+        False,
+        True,
+    ),
+    (
+        "annihilation_substituted",
+        re.compile(r"\bannihilat(?:e|es|ed|ing|ion)\b", re.IGNORECASE),
+        re.compile(
+            r"\b(?:preserv(?:e|es|ed|ing)|stabiliz(?:e|es|ed|ing)|reduc(?:e|es|ed|ing)|"
+            r"suppress(?:es|ed|ing)?|weaken(?:s|ed|ing)?|acts?\s+on|"
+            r"alter(?:s|ed|ing)?|modif(?:y|ies|ied))\b",
+            re.IGNORECASE,
+        ),
+        False,
+        False,
+        True,
+    ),
+    (
+        "cancellation_weakened",
+        re.compile(r"\bcancel(?:s|ed|led|ing|ling|lation|lations)?\b", re.IGNORECASE),
+        re.compile(
+            r"\b(?:suppress(?:es|ed|ing)?|reduc(?:e|es|ed|ing)|diminish(?:es|ed|ing)?|"
+            r"weaken(?:s|ed|ing)?|compensat(?:e|es|ed|ing)|persist(?:s|ed|ing)?|"
+            r"surviv(?:e|es|ed|ing)|adds?\s+up)\b",
+            re.IGNORECASE,
+        ),
+        False,
+        False,
+        True,
+    ),
+    (
+        "preservation_weakened",
+        re.compile(
+            r"\b(?:preserv(?:e|es|ed|ing|ation)|stabiliz(?:e|es|ed|ing)|"
+            r"(?:leav(?:e|es|ing)?|left)(?:\s+(?:the\s+)?(?:PH|[A-Za-z0-9_-]+)){0,4}\s+invariant)\b",
+            re.IGNORECASE,
+        ),
+        re.compile(
+            r"\b(?:break(?:s|ing)?|broke|broken|violat(?:e|es|ed|ing)|destabiliz(?:e|es|ed|ing)|"
+            r"destroy(?:s|ed|ing)?|affect(?:s|ed|ing)?|influenc(?:e|es|ed|ing)|"
+            r"favor(?:s|ed|ing)?|favour(?:s|ed|ing)?|alter(?:s|ed|ing)?|"
+            r"modif(?:y|ies|ied)|approximately\s+preserv(?:e|es|ed|ing))\b",
+            re.IGNORECASE,
+        ),
+        True,
+        True,
+        True,
+    ),
+    (
+        "satisfaction_weakened",
+        re.compile(r"\b(?:obey(?:s|ed|ing)?|satisf(?:y|ies|ied|ying)|fulfill(?:s|ed|ing)?)\b", re.IGNORECASE),
+        re.compile(
+            r"\b(?:approximat(?:e|es|ed|ing)|resembl(?:e|es|ed|ing)|violat(?:e|es|ed|ing)|"
+            r"break(?:s|ing)?|contradict(?:s|ed|ing)?|tends?\s+to\s+(?:obey|satisfy))\b",
+            re.IGNORECASE,
+        ),
+        True,
+        True,
+        True,
+    ),
+    (
+        "support_locality_weakened",
+        re.compile(
+            r"\bsupported\s+(?:in|on|within)\b|"
+            r"\bsupport\s+(?:lies?\s+in|is\s+contained\s+in|is\s+confined\s+to|in|on|within)\b",
+            re.IGNORECASE,
+        ),
+        re.compile(
+            r"\b(?:localiz(?:ed|es|ing)\s+(?:near|around)|"
+            r"concentrat(?:ed|es|ing)\s+(?:in|on|near|around)|"
+            r"center(?:ed|s|ing)\s+(?:at|on|around)|associat(?:ed|es)\s+with|"
+            r"acts?\s+(?:on|near)|liv(?:e|es|ing)\s+(?:on|near))\b",
+            re.IGNORECASE,
+        ),
+        False,
+        False,
+        True,
+    ),
+    (
+        "implementation_weakened",
+        re.compile(r"\bimplement(?:s|ed|ing|ation)?\b", re.IGNORECASE),
+        re.compile(
+            r"\b(?:approximat(?:e|es|ed|ing)|model(?:s|ed|led|ing|ling)|describ(?:e|es|ed|ing)|"
+            r"suggest(?:s|ed|ing)?|indicat(?:e|es|ed|ing)|mimic(?:s|ked|king)?|"
+            r"emulat(?:e|es|ed|ing))\b",
+            re.IGNORECASE,
+        ),
+        True,
+        True,
+        True,
     ),
 )
 
 
-def _check_concept_substitution(orig_prose: str, cand_prose: str) -> DriftAlert | None:
+def _collect_pattern_hits(
+    prose: str,
+    pat: re.Pattern[str],
+    *,
+    unnegated_only: bool = False,
+    negated_only: bool = False,
+) -> list[str]:
+    if unnegated_only:
+        return [
+            _strip_internal_ph(m.group(0)).lower()
+            for m in pat.finditer(prose)
+            if not is_negated_in_clause(prose, m.start())
+        ]
+    if negated_only:
+        return [
+            _strip_internal_ph(m.group(0)).lower()
+            for m in pat.finditer(prose)
+            if is_negated_in_clause(prose, m.start())
+        ]
+    return [_strip_internal_ph(m.group(0)).lower() for m in pat.finditer(prose)]
+
+
+def _check_concept_substitution(
+    orig_prose: str,
+    cand_prose: str,
+    *,
+    locked_predicates: list[dict[str, Any]] | None = None,
+) -> DriftAlert | None:
     triggered: list[str] = []
     orig_matches: list[str] = []
     cand_matches: list[str] = []
 
-    for rule_name, orig_pat, cand_pat, require_unnegated_cand in _CONCEPT_SUBSTITUTION_RULES:
-        o_hits = [m.group(0).lower() for m in orig_pat.finditer(orig_prose)]
-        if not o_hits or orig_pat.search(cand_prose):
+    # Neutralize weak-negation idioms (`does not necessarily`) before checking sufficiency <-> necessity
+    orig_no_weak = _WEAK_NEG_RE.sub(" ", orig_prose)
+    cand_no_weak = _WEAK_NEG_RE.sub(" ", cand_prose)
+
+    for (
+        rule_name,
+        orig_pat,
+        cand_pat,
+        require_unnegated_cand,
+        require_unnegated_orig,
+        count_aware,
+    ) in _CONCEPT_SUBSTITUTION_RULES:
+        scan_orig = (
+            orig_no_weak
+            if rule_name in ("sufficiency_to_necessity", "necessity_to_sufficiency")
+            else orig_prose
+        )
+        scan_cand = (
+            cand_no_weak
+            if rule_name in ("sufficiency_to_necessity", "necessity_to_sufficiency")
+            else cand_prose
+        )
+
+        if count_aware and require_unnegated_orig and require_unnegated_cand:
+            # Polarity-partitioned count check: compares unnegated->unnegated and negated->negated
+            # separately so contrastive negation stays zero-FP while negated precision-verb downgrades
+            # (`does not forbid -> does not suppress`, `need not preserve -> need not affect`) are caught!
+            matched_partitions: list[tuple[list[str], list[str]]] = []
+            for is_neg in (False, True):
+                o_part = _collect_pattern_hits(
+                    scan_orig, orig_pat, unnegated_only=(not is_neg), negated_only=is_neg
+                )
+                if not o_part:
+                    continue
+                c_orig_part = _collect_pattern_hits(
+                    scan_cand, orig_pat, unnegated_only=(not is_neg), negated_only=is_neg
+                )
+                if len(c_orig_part) >= len(o_part):
+                    continue
+                o_cand_part = _collect_pattern_hits(
+                    scan_orig, cand_pat, unnegated_only=(not is_neg), negated_only=is_neg
+                )
+                c_cand_part = _collect_pattern_hits(
+                    scan_cand, cand_pat, unnegated_only=(not is_neg), negated_only=is_neg
+                )
+                if len(c_cand_part) <= len(o_cand_part):
+                    continue
+                dropped_orig = list((Counter(o_part) - Counter(c_orig_part)).elements()) or o_part
+                added_cand = list((Counter(c_cand_part) - Counter(o_cand_part)).elements()) or c_cand_part
+                matched_partitions.append((dropped_orig, added_cand))
+            if matched_partitions:
+                triggered.append(rule_name)
+                for dropped_orig, added_cand in matched_partitions:
+                    orig_matches.extend(dropped_orig)
+                    cand_matches.extend(added_cand)
             continue
 
-        if require_unnegated_cand:
-            orig_already_has_cand = any(
-                not is_negated_in_clause(orig_prose, m.start())
-                for m in cand_pat.finditer(orig_prose)
-            )
-            if orig_already_has_cand:
-                continue
-            c_hits = [
-                m.group(0).lower()
-                for m in cand_pat.finditer(cand_prose)
-                if not is_negated_in_clause(cand_prose, m.start())
-            ]
-        else:
-            if cand_pat.search(orig_prose):
-                continue
-            c_hits = [m.group(0).lower() for m in cand_pat.finditer(cand_prose)]
+        o_hits = _collect_pattern_hits(scan_orig, orig_pat, unnegated_only=require_unnegated_orig)
+        if not o_hits:
+            continue
 
-        if c_hits:
+        if count_aware:
+            c_orig_hits = _collect_pattern_hits(scan_cand, orig_pat, unnegated_only=require_unnegated_orig)
+            if len(c_orig_hits) >= len(o_hits):
+                continue
+            o_cand_hits = _collect_pattern_hits(scan_orig, cand_pat, unnegated_only=require_unnegated_cand)
+            c_cand_hits = _collect_pattern_hits(scan_cand, cand_pat, unnegated_only=require_unnegated_cand)
+            if len(c_cand_hits) <= len(o_cand_hits):
+                continue
+            dropped_orig = list((Counter(o_hits) - Counter(c_orig_hits)).elements()) or o_hits
+            added_cand = list((Counter(c_cand_hits) - Counter(o_cand_hits)).elements()) or c_cand_hits
             triggered.append(rule_name)
-            orig_matches.extend(o_hits)
-            cand_matches.extend(c_hits)
+            orig_matches.extend(dropped_orig)
+            cand_matches.extend(added_cand)
+        else:
+            if orig_pat.search(scan_cand):
+                continue
+            if require_unnegated_cand:
+                orig_already_has_cand = any(
+                    not is_negated_in_clause(scan_orig, m.start())
+                    for m in cand_pat.finditer(scan_orig)
+                )
+                if orig_already_has_cand:
+                    continue
+                c_hits = _collect_pattern_hits(scan_cand, cand_pat, unnegated_only=True)
+            else:
+                if cand_pat.search(scan_orig):
+                    continue
+                c_hits = _collect_pattern_hits(scan_cand, cand_pat, unnegated_only=False)
+
+            if c_hits:
+                triggered.append(rule_name)
+                orig_matches.extend(o_hits)
+                cand_matches.extend(c_hits)
+
+    # Also enforce project-level `.asr-rules.yaml` `locked_predicates` `forbid_substitutes`
+    for pred in locked_predicates or ():
+        term = str(pred.get("term") or "").strip()
+        forbid_subs = [str(s).strip() for s in (pred.get("forbid_substitutes") or []) if str(s).strip()]
+        if not term or not forbid_subs:
+            continue
+        forms = list(pred.get("forms") or [])
+        o_pat = compile_locked_predicate_pattern(term, forms=forms)
+        o_hits = _collect_pattern_hits(orig_prose, o_pat)
+        if not o_hits:
+            continue
+        c_orig_hits = _collect_pattern_hits(cand_prose, o_pat)
+        if len(c_orig_hits) >= len(o_hits):
+            continue
+        sub_pats = [compile_locked_predicate_pattern(sub) for sub in forbid_subs]
+        added_subs: list[str] = []
+        for sp in sub_pats:
+            o_sub = _collect_pattern_hits(orig_prose, sp)
+            c_sub = _collect_pattern_hits(cand_prose, sp)
+            if len(c_sub) > len(o_sub):
+                added_subs.extend(list((Counter(c_sub) - Counter(o_sub)).elements()) or c_sub)
+        if added_subs:
+            triggered.append(f"project_predicate:{term}")
+            orig_matches.extend(list((Counter(o_hits) - Counter(c_orig_hits)).elements()) or o_hits)
+            cand_matches.extend(added_subs)
 
     if not triggered:
         return None
@@ -1772,7 +2455,7 @@ def _check_concept_substitution(orig_prose: str, cand_prose: str) -> DriftAlert 
         code="CONCEPT_SUBSTITUTION",
         severity="high",
         detail=(
-            f"High-precision physical concept replaced with conflicting substitute "
+            f"High-precision physical concept or mathematical predicate replaced with conflicting substitute "
             f"({', '.join(triggered)})."
         ),
         original_matches=sorted(set(orig_matches)),
@@ -1780,7 +2463,155 @@ def _check_concept_substitution(orig_prose: str, cand_prose: str) -> DriftAlert 
     )
 
 
-# 9) ENTITY_BINDING_SHIFT
+# 9) ENTITY_BINDING_SHIFT (Math/Number cross-sentence + Citation/Ref claim & clause binding)
+_CITE_REF_BINDING_STOPWORDS: frozenset[str] = frozenset(
+    {
+        "that",
+        "this",
+        "these",
+        "those",
+        "with",
+        "from",
+        "into",
+        "have",
+        "been",
+        "were",
+        "which",
+        "where",
+        "when",
+        "while",
+        "whereas",
+        "such",
+        "their",
+        "there",
+        "here",
+        "then",
+        "than",
+        "only",
+        "more",
+        "most",
+        "some",
+        "each",
+        "both",
+        "very",
+        "just",
+        "thus",
+        "hence",
+        "therefore",
+        "moreover",
+        "furthermore",
+        "however",
+        "also",
+        "note",
+        "recall",
+        "indeed",
+        "namely",
+        "specifically",
+        "particular",
+        "result",
+        "results",
+        "argument",
+        "proof",
+        "statement",
+        "claim",
+        "paper",
+        "work",
+        "study",
+        "author",
+        "authors",
+        "shown",
+        "show",
+        "shows",
+        "following",
+        "follow",
+        "follows",
+        "using",
+        "used",
+        "establish",
+        "establishes",
+        "established",
+        "prove",
+        "proves",
+        "proved",
+        "proven",
+        "yield",
+        "yields",
+        "give",
+        "gives",
+        "given",
+        "building",
+        "according",
+        "compare",
+        "details",
+        "since",
+        "because",
+        "although",
+        "though",
+        "under",
+        "over",
+        "between",
+        "through",
+        "across",
+        "within",
+        "without",
+        "about",
+        "after",
+        "before",
+        "above",
+        "below",
+        "other",
+        "same",
+        "first",
+        "second",
+        "third",
+        "finally",
+        "respectively",
+        "similarly",
+        "analogously",
+        "theorem",
+        "theorems",
+        "proposition",
+        "propositions",
+        "lemma",
+        "lemmas",
+        "corollary",
+        "corollaries",
+        "section",
+        "sections",
+        "equation",
+        "equations",
+        "figure",
+        "figures",
+        "appendix",
+        "refs",
+        "secs",
+        "figs",
+        "thms",
+        "props",
+        "lems",
+        "cors",
+        "defs",
+    }
+)
+_CLAUSE_PRIMARY_SPLIT_RE = re.compile(
+    r"[;:]\s+|(?:\s*(?:---|—)\s+)|,\s+(?:and|but|while|whereas|yet|although|though|since|because)\b\s*|\b(?:while|whereas)\b\s*",
+    re.IGNORECASE,
+)
+_CLAUSE_SUB_LINKER_SPLIT_RE = re.compile(
+    r"\s+(?:to\s+(?:establish|show|prove|obtain|derive|yield|deduce|construct|conclude|ensure|guarantee|verify|identify)|"
+    r"whence|whereby|thereby|yielding|implying|giving|ensuring|showing|proving|establishing)\b\s*",
+    re.IGNORECASE,
+)
+_ATTRIBUTION_LEADIN_RE = re.compile(
+    r"^\s*(?:by|from|following|per|in|as\s+(?:shown\s+)?in|see|cf\.?)\b",
+    re.IGNORECASE,
+)
+_SKEL_HEADER_LINE_RE = re.compile(
+    r"^\s*\[(?:ROLE|TRANSITION|POINTS|CONDITIONS|CAVEATS|LOCKED_TERMS)\]",
+    re.IGNORECASE,
+)
+
+
 def _extract_sentence_math_num_anchors(
     sent: str,
     *,
@@ -1804,97 +2635,569 @@ def _extract_sentence_math_num_anchors(
     return anchors
 
 
+def _extract_raw_cite_ref_records(
+    text: str,
+    *,
+    mask_numbers: bool = True,
+) -> list[tuple[str, str, str]]:
+    """Return `(pinpoint_id, base_id, raw_surface)` for all `<CITE_k>` and `<REF_k>` in `text`."""
+    m_res = mask_text(text, mask_numbers=mask_numbers, preserve_comments=False)
+    records: list[tuple[str, str, str]] = []
+    for pm in PLACEHOLDER_RE.finditer(m_res.masked):
+        tok = pm.group(0)
+        raw = m_res.mapping.get(tok)
+        if raw is not None:
+            surf = raw.strip()
+            if tok.startswith("<CITE_"):
+                keys = _extract_cite_keys(raw)
+                opt = _extract_cite_optional_arg(raw)
+                for key in keys:
+                    base_id = f"cite:{key}"
+                    pin_id = f"cite:{key}[{opt}]" if (len(keys) == 1 and opt) else base_id
+                    records.append((pin_id, base_id, surf))
+            elif tok.startswith("<REF_"):
+                for key in _extract_ref_keys(raw):
+                    rid = f"ref:{key}"
+                    records.append((rid, rid, surf))
+        elif tok.startswith(("<CITE_", "<REF_")):
+            # Preserve pre-masked `<CITE_k>`/`<REF_k>` tokens even if raw numbers also got masked
+            records.append((tok, tok, tok))
+    return records
+
+
+def _extract_clause_anchor_weights(
+    clause: str,
+    *,
+    mask_numbers: bool = True,
+) -> dict[str, float]:
+    """Return weighted claim signature (`math`/`num` weight=3.0, distinctive prose stems weight=1.0)."""
+    weights: dict[str, float] = {}
+    m_res = mask_text(clause, mask_numbers=mask_numbers, preserve_comments=False)
+    for pm in PLACEHOLDER_RE.finditer(m_res.masked):
+        tok = pm.group(0)
+        raw = m_res.mapping.get(tok)
+        if raw is not None:
+            if tok.startswith(("<MATH_", "<DMATH_")):
+                weights[f"math:{_normalize_math(raw)}"] = 3.0
+            elif tok.startswith("<NUM_"):
+                weights[f"num:{_normalize_number(raw)}"] = 3.0
+        elif tok.startswith(("<MATH_", "<DMATH_", "<NUM_")):
+            weights[tok] = 3.0
+
+    prose = _clean_prose_for_drift(m_res.masked, strip_ir_tags=True)
+    for acr in re.findall(r"\b[A-Z]{2,5}\b", prose):
+        if acr != "PH" and acr not in _ACRONYM_STOP:
+            weights[f"acr:{acr}"] = 1.5
+    for word in re.findall(r"[A-Za-z]{4,}", prose):
+        lw = word.lower()
+        if lw == "ph" or lw in _CITE_REF_BINDING_STOPWORDS:
+            continue
+        stem = _qualifier_stem(lw)
+        if len(stem) >= 3:
+            weights[f"w:{stem}"] = 1.0
+    return weights
+
+
+def _weighted_anchor_sim(a: dict[str, float], b: dict[str, float]) -> float:
+    if not a or not b:
+        return 0.0
+    inter = sum(min(a[k], b[k]) for k in a.keys() & b.keys())
+    union = sum(max(a.get(k, 0.0), b.get(k, 0.0)) for k in a.keys() | b.keys())
+    return (inter / union) if union > 0.0 else 0.0
+
+
+def _coalesce_clause_parts(parts: list[str], *, mask_numbers: bool = True) -> list[str]:
+    """Coalesce attribution-only lead-ins forward and non-substantive trailing co-citations backward."""
+    cleaned = [p.strip() for p in parts if p and p.strip()]
+    if len(cleaned) <= 1:
+        return cleaned
+
+    def _is_substantive(u_text: str) -> bool:
+        w = _extract_clause_anchor_weights(u_text, mask_numbers=mask_numbers)
+        has_math = any(k.startswith(("math:", "num:", "<MATH_", "<DMATH_", "<NUM_")) for k in w)
+        acr_cnt = sum(1 for k in w if k.startswith("acr:"))
+        stem_cnt = sum(1 for k in w if k.startswith("w:"))
+        return has_math or (acr_cnt + stem_cnt) >= 2
+
+    coalesced: list[str] = []
+    i = 0
+    n_parts = len(cleaned)
+    while i < n_parts:
+        cur = cleaned[i]
+        if not _is_substantive(cur):
+            if i + 1 < n_parts and (not coalesced or _ATTRIBUTION_LEADIN_RE.match(cur)):
+                cleaned[i + 1] = f"{cur} {cleaned[i + 1]}".strip()
+                i += 1
+                continue
+            if coalesced:
+                coalesced[-1] = f"{coalesced[-1]} {cur}".strip()
+                i += 1
+                continue
+        coalesced.append(cur)
+        i += 1
+    return [c for c in coalesced if c]
+
+
+def _split_sentence_into_clauses(sent: str, *, mask_numbers: bool = True) -> list[str]:
+    """Partition one sentence into substantive claim clauses while keeping co-cited refs unified."""
+    m_res = mask_text(sent, mask_numbers=mask_numbers, preserve_comments=False)
+    masked = m_res.masked
+
+    raw_parts = [p.strip() for p in _CLAUSE_PRIMARY_SPLIT_RE.split(masked) if p and p.strip()]
+    if not raw_parts:
+        raw_parts = [masked.strip()]
+
+    # Secondary split on bare ` and ` and tertiary split on `, ` ONLY when one chunk carries >=2
+    # distinct CITE/REF tokens and splitting yields >=2 substantive independent clauses.
+    expanded: list[str] = []
+    for part in raw_parts:
+        cr_tokens = [
+            tok for tok in extract_placeholders(part) if tok.startswith(("<CITE_", "<REF_"))
+        ]
+        if len(set(cr_tokens)) >= 2:
+            sub_chunks = [c.strip() for c in re.split(r"\s+\band\b\s+", part, flags=re.IGNORECASE) if c.strip()]
+            if len(sub_chunks) >= 2:
+                unmasked_subs = [unmask_text(c, m_res.mapping, strict=False) for c in sub_chunks]
+                sub_weights = [
+                    sum(_extract_clause_anchor_weights(u, mask_numbers=mask_numbers).values())
+                    for u in unmasked_subs
+                ]
+                if all(w >= 3.0 for w in sub_weights):
+                    expanded.extend(sub_chunks)
+                    continue
+
+            comma_chunks = [c.strip() for c in re.split(r",\s+", part) if c.strip()]
+            if len(comma_chunks) >= 2:
+                unmasked_commas = [unmask_text(c, m_res.mapping, strict=False) for c in comma_chunks]
+                coalesced_commas = _coalesce_clause_parts(unmasked_commas, mask_numbers=mask_numbers)
+                if len(coalesced_commas) >= 2:
+                    cr_per_clause = [
+                        {
+                            pin_id
+                            for pin_id, _, _ in _extract_raw_cite_ref_records(u, mask_numbers=mask_numbers)
+                        }
+                        for u in coalesced_commas
+                    ]
+                    clauses_with_cr = [s for s in cr_per_clause if s]
+                    if len(clauses_with_cr) >= 2 and len(set().union(*clauses_with_cr)) >= 2:
+                        expanded.extend(coalesced_commas)
+                        continue
+
+            linker_chunks = [c.strip() for c in _CLAUSE_SUB_LINKER_SPLIT_RE.split(part) if c.strip()]
+            if len(linker_chunks) >= 2:
+                unmasked_linkers = [unmask_text(c, m_res.mapping, strict=False) for c in linker_chunks]
+                coalesced_linkers = _coalesce_clause_parts(unmasked_linkers, mask_numbers=mask_numbers)
+                if len(coalesced_linkers) >= 2:
+                    cr_per_l = [
+                        {
+                            pin_id
+                            for pin_id, _, _ in _extract_raw_cite_ref_records(u, mask_numbers=mask_numbers)
+                        }
+                        for u in coalesced_linkers
+                    ]
+                    l_with_cr = [s for s in cr_per_l if s]
+                    if len(l_with_cr) >= 2 and len(set().union(*l_with_cr)) >= 2:
+                        expanded.extend(coalesced_linkers)
+                        continue
+        expanded.append(part)
+
+    unmasked_parts = [unmask_text(c, m_res.mapping, strict=False).strip() for c in expanded]
+    return _coalesce_clause_parts(unmasked_parts, mask_numbers=mask_numbers)
+
+
+def _split_claim_clauses(
+    text: str,
+    *,
+    is_skeleton: bool = False,
+    mask_numbers: bool = True,
+) -> list[str]:
+    """Split prose or Skeleton IR into atomic claim clauses for citation/ref binding checks."""
+    norm = _normalize_newlines(text).strip()
+    if not norm:
+        return []
+    if is_skeleton:
+        cleaned, _ = extract_locked_terms(norm)
+        clauses: list[str] = []
+        for raw_ln in cleaned.splitlines():
+            s = raw_ln.strip()
+            if not s or _SKEL_HEADER_LINE_RE.match(s):
+                continue
+            s = IR_TAG_RE.sub("", s).strip()
+            s = re.sub(r"^[-*•]\s+", "", s).strip()
+            if not s:
+                continue
+            for sent in _split_raw_sentences(s, mask_numbers=mask_numbers):
+                clauses.extend(_split_sentence_into_clauses(sent, mask_numbers=mask_numbers))
+        return clauses
+
+    clauses = []
+    for sent in _split_raw_sentences(norm, mask_numbers=mask_numbers):
+        clauses.extend(_split_sentence_into_clauses(sent, mask_numbers=mask_numbers))
+    return clauses
+
+
+def _resolve_cite_ref_id_mode(
+    orig_raw: str,
+    cand_raw: str,
+    *,
+    mask_numbers: bool = True,
+) -> set[str]:
+    """Return pinpoint IDs that should be tracked distinctly (preserving same-key theorem pinpoints)."""
+    o_recs = _extract_raw_cite_ref_records(orig_raw, mask_numbers=mask_numbers)
+    c_recs = _extract_raw_cite_ref_records(cand_raw, mask_numbers=mask_numbers)
+    o_pins_by_base: dict[str, set[str]] = {}
+    for pin_id, base_id, _ in o_recs:
+        o_pins_by_base.setdefault(base_id, set()).add(pin_id)
+    c_pin_set = {pin_id for pin_id, _, _ in c_recs}
+    distinct_pins: set[str] = set()
+    for base_id, pins in o_pins_by_base.items():
+        if len(pins) >= 2:
+            distinct_pins.update(pins)
+        else:
+            only_pin = next(iter(pins))
+            if only_pin != base_id and only_pin in c_pin_set:
+                distinct_pins.add(only_pin)
+    return distinct_pins
+
+
+def _check_citation_ref_binding(
+    orig_raw: str,
+    cand_raw: str,
+    *,
+    orig_is_skeleton: bool = False,
+    cand_is_skeleton: bool = False,
+    mask_numbers: bool = True,
+) -> tuple[list[str], list[str], list[str]]:
+    """Detect cross-sentence, intra-sentence clause, and sliding citation/ref misbindings."""
+    orig_clauses = _split_claim_clauses(orig_raw, is_skeleton=orig_is_skeleton, mask_numbers=mask_numbers)
+    cand_clauses = _split_claim_clauses(cand_raw, is_skeleton=cand_is_skeleton, mask_numbers=mask_numbers)
+    if len(orig_clauses) < 2 or len(cand_clauses) < 2:
+        return [], [], []
+
+    pinpoint_ids = _resolve_cite_ref_id_mode(orig_raw, cand_raw, mask_numbers=mask_numbers)
+
+    def _clause_cr_map(clause: str) -> dict[str, str]:
+        out: dict[str, str] = {}
+        for pin_id, base_id, surf in _extract_raw_cite_ref_records(clause, mask_numbers=mask_numbers):
+            cid = pin_id if pin_id in pinpoint_ids else base_id
+            out.setdefault(cid, surf)
+        return out
+
+    orig_sigs = [_extract_clause_anchor_weights(c, mask_numbers=mask_numbers) for c in orig_clauses]
+    cand_sigs = [_extract_clause_anchor_weights(c, mask_numbers=mask_numbers) for c in cand_clauses]
+
+    orig_owners: dict[str, set[int]] = {}
+    cand_owners: dict[str, set[int]] = {}
+    cr_surface: dict[str, str] = {}
+    for i, clause in enumerate(orig_clauses):
+        for cid, surf in _clause_cr_map(clause).items():
+            orig_owners.setdefault(cid, set()).add(i)
+            cr_surface.setdefault(cid, surf)
+    for a, clause in enumerate(cand_clauses):
+        for cid, surf in _clause_cr_map(clause).items():
+            cand_owners.setdefault(cid, set()).add(a)
+            cr_surface.setdefault(cid, surf)
+
+    # Track single-occurrence exclusive citations/refs AND multi-occurrence repeated citations/refs
+    exclusive_cr: list[tuple[str, int, int]] = []
+    repeated_cr: list[tuple[str, set[int], set[int]]] = []
+    for cid, o_set in orig_owners.items():
+        c_set = cand_owners.get(cid)
+        if not c_set:
+            continue
+        if len(o_set) == 1 and len(c_set) == 1:
+            exclusive_cr.append((cid, next(iter(o_set)), next(iter(c_set))))
+        elif len(o_set) >= 1 and len(c_set) >= 1:
+            repeated_cr.append((cid, o_set, c_set))
+
+    if not exclusive_cr and not repeated_cr:
+        return [], [], []
+
+    # Precompute clause-to-clause similarity matrix `sim[a][i] = sim(cand[a], orig[i])`
+    sim_co: list[list[float]] = [
+        [_weighted_anchor_sim(cand_sigs[a], orig_sigs[i]) for i in range(len(orig_clauses))]
+        for a in range(len(cand_clauses))
+    ]
+
+    findings: list[str] = []
+    orig_matches: list[str] = []
+    cand_matches: list[str] = []
+    flagged_cids: set[str] = set()
+
+    # 1. Pairwise citation/ref swap (cross-sentence OR intra-sentence clauses), including
+    # discriminative-residual comparison for clauses sharing the same mathematical symbols
+    for idx1 in range(len(exclusive_cr)):
+        cid1, o1, c1 = exclusive_cr[idx1]
+        for idx2 in range(idx1 + 1, len(exclusive_cr)):
+            cid2, o2, c2 = exclusive_cr[idx2]
+            if o1 == o2 or c1 == c2:
+                continue
+            w1 = sum(orig_sigs[o1].values())
+            w2 = sum(orig_sigs[o2].values())
+            if w1 < 2.0 or w2 < 2.0:
+                continue
+            orig_pair_sim = _weighted_anchor_sim(orig_sigs[o1], orig_sigs[o2])
+            is_swap = False
+            if orig_pair_sim < 0.65:
+                kept1 = sim_co[c1][o1]
+                swap1 = sim_co[c1][o2]
+                kept2 = sim_co[c2][o2]
+                swap2 = sim_co[c2][o1]
+                if (
+                    swap1 >= 0.25
+                    and swap2 >= 0.25
+                    and swap1 > kept1 + 0.12
+                    and swap2 > kept2 + 0.12
+                ):
+                    is_swap = True
+
+            if not is_swap and orig_pair_sim >= 0.50:
+                # Two clauses share heavy math/context anchors (e.g. same objects $\omega, \pi, \mathcal{A}$
+                # with different predicates `irreducible` vs `faithful`): compare non-shared residuals.
+                shared_keys = orig_sigs[o1].keys() & orig_sigs[o2].keys()
+                d_o1 = {k: v for k, v in orig_sigs[o1].items() if k not in shared_keys}
+                d_o2 = {k: v for k, v in orig_sigs[o2].items() if k not in shared_keys}
+                if sum(d_o1.values()) >= 1.0 and sum(d_o2.values()) >= 1.0:
+                    d_c1 = {k: v for k, v in cand_sigs[c1].items() if k not in shared_keys}
+                    d_c2 = {k: v for k, v in cand_sigs[c2].items() if k not in shared_keys}
+                    d_kept1 = _weighted_anchor_sim(d_c1, d_o1)
+                    d_swap1 = _weighted_anchor_sim(d_c1, d_o2)
+                    d_kept2 = _weighted_anchor_sim(d_c2, d_o2)
+                    d_swap2 = _weighted_anchor_sim(d_c2, d_o1)
+                    if (
+                        d_swap1 >= 0.50
+                        and d_swap2 >= 0.50
+                        and d_swap1 >= d_kept1 + 0.35
+                        and d_swap2 >= d_kept2 + 0.35
+                    ):
+                        is_swap = True
+
+            if is_swap:
+                s1 = cr_surface[cid1]
+                s2 = cr_surface[cid2]
+                findings.append(f"citation/ref swap: {s1} <-> {s2}")
+                orig_matches.extend([s1, s2])
+                cand_matches.extend([s1, s2])
+                flagged_cids.add(cid1)
+                flagged_cids.add(cid2)
+
+    # 2. Single citation/ref sliding onto a different claim clause (or detached into bare skeleton bullet)
+    for cid, o_idx, c_idx in exclusive_cr:
+        if cid in flagged_cids:
+            continue
+        if sum(orig_sigs[o_idx].values()) < 2.0:
+            continue
+        best_c_for_o = max(range(len(cand_clauses)), key=lambda b: sim_co[b][o_idx])
+        kept_sim = sim_co[c_idx][o_idx]
+        orig_survived_sim = sim_co[best_c_for_o][o_idx]
+
+        # Catch detached/floated citations in Skeleton IR (e.g. `\cite` moved into bare `[CONDITIONS]` bullet)
+        if (
+            cand_is_skeleton
+            and not orig_is_skeleton
+            and sum(cand_sigs[c_idx].values()) < 2.0
+            and best_c_for_o != c_idx
+            and kept_sim < 0.10
+            and orig_survived_sim >= 0.45
+        ):
+            surf = cr_surface[cid]
+            findings.append(
+                f"citation/ref detached: {surf} separated from claim #{o_idx + 1}"
+            )
+            orig_matches.append(surf)
+            cand_matches.append(surf)
+            flagged_cids.add(cid)
+            continue
+
+        if sum(cand_sigs[c_idx].values()) < 2.0:
+            continue
+        best_o_for_c = max(range(len(orig_clauses)), key=lambda j: sim_co[c_idx][j])
+        if best_o_for_c == o_idx or best_c_for_o == c_idx:
+            continue
+        other_claim_sim = sim_co[c_idx][best_o_for_c]
+        if (
+            other_claim_sim >= 0.28
+            and orig_survived_sim >= 0.28
+            and other_claim_sim >= kept_sim + 0.15
+            and orig_survived_sim >= kept_sim + 0.15
+        ):
+            surf = cr_surface[cid]
+            findings.append(
+                f"citation/ref misbound: {surf} moved from claim #{o_idx + 1} to claim #{best_o_for_c + 1}"
+            )
+            orig_matches.append(surf)
+            cand_matches.append(surf)
+            flagged_cids.add(cid)
+
+    # 3. Repeated same-key citations/refs: max-weight bipartite occurrence matching catches sliding/swaps
+    for cid, o_set, c_set in repeated_cr:
+        if cid in flagged_cids:
+            continue
+        o_list = sorted(o_set)
+        c_list = sorted(c_set)
+        pairs: list[tuple[int, int]] = []
+        if len(o_list) <= 6 and len(c_list) <= 6:
+            if len(o_list) <= len(c_list):
+                best_score = -1.0
+                best_perm: tuple[int, ...] = ()
+                for perm in itertools.permutations(c_list, len(o_list)):
+                    sc = sum(sim_co[c_i][o_i] for o_i, c_i in zip(o_list, perm))
+                    if sc > best_score:
+                        best_score = sc
+                        best_perm = perm
+                pairs = list(zip(o_list, best_perm))
+            else:
+                best_score = -1.0
+                best_perm = ()
+                for perm in itertools.permutations(o_list, len(c_list)):
+                    sc = sum(sim_co[c_i][o_i] for o_i, c_i in zip(perm, c_list))
+                    if sc > best_score:
+                        best_score = sc
+                        best_perm = perm
+                pairs = list(zip(best_perm, c_list))
+        else:
+            used_o: set[int] = set()
+            used_c: set[int] = set()
+            all_edges = sorted(
+                ((sim_co[c_i][o_i], o_i, c_i) for o_i in o_list for c_i in c_list),
+                reverse=True,
+            )
+            for _sc, o_i, c_i in all_edges:
+                if o_i not in used_o and c_i not in used_c:
+                    used_o.add(o_i)
+                    used_c.add(c_i)
+                    pairs.append((o_i, c_i))
+
+        for o_idx, c_idx in pairs:
+            if sum(orig_sigs[o_idx].values()) < 2.0 or sum(cand_sigs[c_idx].values()) < 2.0:
+                continue
+            best_o_for_c = max(range(len(orig_clauses)), key=lambda j: sim_co[c_idx][j])
+            best_c_for_o = max(range(len(cand_clauses)), key=lambda b: sim_co[b][o_idx])
+            if best_o_for_c in o_set or best_c_for_o in c_set:
+                continue
+            kept_sim = sim_co[c_idx][o_idx]
+            other_claim_sim = sim_co[c_idx][best_o_for_c]
+            orig_survived_sim = sim_co[best_c_for_o][o_idx]
+            if (
+                other_claim_sim >= 0.28
+                and orig_survived_sim >= 0.28
+                and other_claim_sim >= kept_sim + 0.15
+                and orig_survived_sim >= kept_sim + 0.15
+            ):
+                surf = cr_surface[cid]
+                findings.append(
+                    f"citation/ref misbound: {surf} moved from claim #{o_idx + 1} to claim #{best_o_for_c + 1}"
+                )
+                orig_matches.append(surf)
+                cand_matches.append(surf)
+                flagged_cids.add(cid)
+                break
+
+    return findings, orig_matches, cand_matches
+
+
 def _check_entity_binding_shift(
     orig_raw: str,
     cand_raw: str,
     *,
     mask_numbers: bool = True,
+    include_math_num: bool = True,
+    orig_is_skeleton: bool = False,
+    cand_is_skeleton: bool = False,
 ) -> DriftAlert | None:
-    orig_sents = _split_raw_sentences(orig_raw, mask_numbers=mask_numbers)
-    cand_sents = _split_raw_sentences(cand_raw, mask_numbers=mask_numbers)
-    if len(orig_sents) < 2 or len(cand_sents) < 2:
-        return None
-
-    anchor_surface: dict[str, str] = {}
-    orig_sent_anchors: list[set[str]] = []
-    for sent in orig_sents:
-        amap = _extract_sentence_math_num_anchors(sent, mask_numbers=mask_numbers)
-        for k, surf in amap.items():
-            anchor_surface.setdefault(k, surf)
-        orig_sent_anchors.append(set(amap.keys()))
-
-    anchor_owners: dict[str, set[int]] = {}
-    for s_idx, ancs in enumerate(orig_sent_anchors):
-        for anc in ancs:
-            anchor_owners.setdefault(anc, set()).add(s_idx)
-
-    exclusive_owner: dict[str, int] = {
-        anc: next(iter(owners))
-        for anc, owners in anchor_owners.items()
-        if len(owners) == 1
-    }
-    orig_exclusives: dict[int, set[str]] = {}
-    for anc, owner_idx in exclusive_owner.items():
-        orig_exclusives.setdefault(owner_idx, set()).add(anc)
-
-    qualified_orig_sents = {i for i, ancs in orig_exclusives.items() if len(ancs) >= 2}
-    if len(qualified_orig_sents) < 2:
-        return None
-
-    cand_sent_anchors: list[set[str]] = []
-    cand_anchor_sents: dict[str, set[int]] = {}
-    for c_idx, sent in enumerate(cand_sents):
-        amap = _extract_sentence_math_num_anchors(sent, mask_numbers=mask_numbers)
-        aset = set(amap.keys())
-        cand_sent_anchors.append(aset)
-        for anc in aset:
-            cand_anchor_sents.setdefault(anc, set()).add(c_idx)
-
     swapped_pairs: list[str] = []
     orig_matches: list[str] = []
     cand_matches: list[str] = []
 
-    for c_idx, c_ancs in enumerate(cand_sent_anchors):
-        by_owner: dict[int, set[str]] = {}
-        for anc in c_ancs:
-            owner = exclusive_owner.get(anc)
-            if owner is not None:
-                by_owner.setdefault(owner, set()).add(anc)
-        if len(by_owner) < 2:
-            continue
+    if include_math_num and not orig_is_skeleton and not cand_is_skeleton:
+        orig_sents = _split_raw_sentences(orig_raw, mask_numbers=mask_numbers)
+        cand_sents = _split_raw_sentences(cand_raw, mask_numbers=mask_numbers)
+        if len(orig_sents) >= 2 and len(cand_sents) >= 2:
+            anchor_surface: dict[str, str] = {}
+            orig_sent_anchors: list[set[str]] = []
+            for sent in orig_sents:
+                amap = _extract_sentence_math_num_anchors(sent, mask_numbers=mask_numbers)
+                for k, surf in amap.items():
+                    anchor_surface.setdefault(k, surf)
+                orig_sent_anchors.append(set(amap.keys()))
 
-        for owner_i, present_i in by_owner.items():
-            if owner_i not in qualified_orig_sents:
-                continue
-            full_i = orig_exclusives[owner_i]
-            if len(present_i) >= len(full_i):
-                continue
-            separated_i = [
-                rem
-                for rem in sorted(full_i - present_i)
-                if bool(cand_anchor_sents.get(rem, set()) - {c_idx})
-            ]
-            if not separated_i:
-                continue
+            anchor_owners: dict[str, set[int]] = {}
+            for s_idx, ancs in enumerate(orig_sent_anchors):
+                for anc in ancs:
+                    anchor_owners.setdefault(anc, set()).add(s_idx)
 
-            other_owners = sorted(o for o in by_owner if o != owner_i)
-            other_ancs = [
-                anchor_surface[a]
-                for o in other_owners
-                for a in sorted(by_owner[o])
-            ]
-            present_i_surf = [anchor_surface[a] for a in sorted(present_i)]
-            separated_i_surf = [anchor_surface[a] for a in separated_i]
+            exclusive_owner: dict[str, int] = {
+                anc: next(iter(owners))
+                for anc, owners in anchor_owners.items()
+                if len(owners) == 1
+            }
+            orig_exclusives: dict[int, set[str]] = {}
+            for anc, owner_idx in exclusive_owner.items():
+                orig_exclusives.setdefault(owner_idx, set()).add(anc)
 
-            swapped_pairs.append(
-                f"C{c_idx + 1} mixes S{owner_i + 1}({', '.join(present_i_surf)}) "
-                f"with {', '.join(f'S{o + 1}' for o in other_owners)}({', '.join(other_ancs)}) "
-                f"while separating {', '.join(separated_i_surf)}"
-            )
-            orig_matches.extend(present_i_surf)
-            orig_matches.extend(separated_i_surf)
-            cand_matches.extend(present_i_surf)
-            cand_matches.extend(other_ancs)
+            qualified_orig_sents = {i for i, ancs in orig_exclusives.items() if len(ancs) >= 2}
+            if len(qualified_orig_sents) >= 2:
+                cand_sent_anchors: list[set[str]] = []
+                cand_anchor_sents: dict[str, set[int]] = {}
+                for c_idx, sent in enumerate(cand_sents):
+                    amap = _extract_sentence_math_num_anchors(sent, mask_numbers=mask_numbers)
+                    aset = set(amap.keys())
+                    cand_sent_anchors.append(aset)
+                    for anc in aset:
+                        cand_anchor_sents.setdefault(anc, set()).add(c_idx)
+
+                for c_idx, c_ancs in enumerate(cand_sent_anchors):
+                    by_owner: dict[int, set[str]] = {}
+                    for anc in c_ancs:
+                        owner = exclusive_owner.get(anc)
+                        if owner is not None:
+                            by_owner.setdefault(owner, set()).add(anc)
+                    if len(by_owner) < 2:
+                        continue
+
+                    for owner_i, present_i in by_owner.items():
+                        if owner_i not in qualified_orig_sents:
+                            continue
+                        full_i = orig_exclusives[owner_i]
+                        if len(present_i) >= len(full_i):
+                            continue
+                        separated_i = [
+                            rem
+                            for rem in sorted(full_i - present_i)
+                            if bool(cand_anchor_sents.get(rem, set()) - {c_idx})
+                        ]
+                        if not separated_i:
+                            continue
+
+                        other_owners = sorted(o for o in by_owner if o != owner_i)
+                        other_ancs = [
+                            anchor_surface[a]
+                            for o in other_owners
+                            for a in sorted(by_owner[o])
+                        ]
+                        present_i_surf = [anchor_surface[a] for a in sorted(present_i)]
+                        separated_i_surf = [anchor_surface[a] for a in separated_i]
+
+                        swapped_pairs.append(
+                            f"C{c_idx + 1} mixes S{owner_i + 1}({', '.join(present_i_surf)}) "
+                            f"with {', '.join(f'S{o + 1}' for o in other_owners)}({', '.join(other_ancs)}) "
+                            f"while separating {', '.join(separated_i_surf)}"
+                        )
+                        orig_matches.extend(present_i_surf)
+                        orig_matches.extend(separated_i_surf)
+                        cand_matches.extend(present_i_surf)
+                        cand_matches.extend(other_ancs)
+
+    cr_findings, cr_orig, cr_cand = _check_citation_ref_binding(
+        orig_raw,
+        cand_raw,
+        orig_is_skeleton=orig_is_skeleton,
+        cand_is_skeleton=cand_is_skeleton,
+        mask_numbers=mask_numbers,
+    )
+    swapped_pairs.extend(cr_findings)
+    orig_matches.extend(cr_orig)
+    cand_matches.extend(cr_cand)
 
     if not swapped_pairs:
         return None
@@ -1903,7 +3206,7 @@ def _check_entity_binding_shift(
         code="ENTITY_BINDING_SHIFT",
         severity="high",
         detail=(
-            f"Cross-sentence parameter/value entity binding shifted "
+            f"Entity or citation/reference claim binding shifted "
             f"({'; '.join(swapped_pairs[:4])})."
         ),
         original_matches=sorted(set(orig_matches)),
@@ -2011,10 +3314,185 @@ _MANDATORY_PROSE_QUALIFIER_RE = re.compile(
     r"single[\s-]+quasiparticle|upper\s+bounds?|lower\s+bounds?|"
     r"variational(?:ly)?|multiplets?|whenever|if\s+and\s+only\s+if|"
     r"thermodynamic\s+limit|periodic[\s-]+boundary|open[\s-]+boundary|"
-    r"odd[\s-]+body|even[\s-]+body"
+    r"odd[\s-]+body|even[\s-]+body|"
+    # Weak / contingent negation modality
+    r"needs?\s+not(?:\s+(?:necessarily|always|generally|in\s+general))?|"
+    r"(?:do|does|did)\s+not\s+(?:need|have)\s+to|"
+    r"(?:is|are|was|were|be|been|being)\s+not\s+(?:required|forced|obliged|guaranteed|bound)\s+to|"
+    r"(?:may|might|can|could)\s+fail\s+to|"
+    r"(?:may|might)\s+not(?:\s+(?:necessarily|always|generally|in\s+general))?|"
+    r"(?:(?:do|does|did|is|are|was|were|will|would|should|must|can|could|has|have|had)\s+)?not"
+    r"(?:\s*,?\s*in\s+general\s*,?|\s+(?:necessarily|always|generally|guaranteed\s+to|required\s+to|forced\s+to|obliged\s+to))|"
+    r"(?:cannot|can\s+not)\s+(?:necessarily|always|generally|in\s+general)|"
+    # High-precision algebraic / mathematical qualifiers & unique technical predicates
+    r"irreducib(?:le|ility)|faithful(?:ly|ness)?|primitive(?:ly|ness)?|"
+    r"(?<!non-)unital(?:ity)?|injectiv(?:e|ity)|surjectiv(?:e|ity)|bijectiv(?:e|ity)|"
+    r"normal(?:,?\s+(?:and\s+)?(?!(?:of|to|in|on|at|by|for|with|from|into|over|under|"
+    r"the|that|which|this|these|those|is|are|was|were|has|have|had|not)\b)[A-Za-z-]{3,}){0,2}\s+"
+    r"(?:states?|representations?|maps?|functionals?|morphisms?|"
+    r"automorphisms?|endomorphisms?|operators?|subgroups?|forms?|order(?:ed|ing)?|"
+    r"homomorphisms?|isomorphisms?|extensions?)|"
+    r"simple(?:\s*,?\s+(?:dominant|leading|maximal|largest|unit|peripheral|top|"
+    r"Perron(?:--|–|-)Frobenius|isolated|unique|real|positive|non-?degenerate)){0,2}\s+"
+    r"(?:eigenvalues?|spectrum|spectra|roots?|poles?|"
+    r"zeros?|algebras?|modules?|groups?|factors?|sectors?|fixed\s+points?)|"
+    r"full[\s-]+rank|(?<!non-)(?<!not )invertib(?:le|ility)|finite[\s-]+rank|"
+    r"quasi[\s-]?equivalen(?:t|ce)|unitar(?:ily|y)\s+equivalen(?:t|ce)|(?<!not )bounded(?:ness)?|"
+    r"trivial\s+center|centrally\s+trivial|"
+    r"factor(?:s|ed|ing|iz(?:e|es|ed|ing|ation))?"
+    r"(?:\s+(?:of\s+)?(?:the\s+)?(?:PH|[A-Za-z0-9_-]+)|\s+[A-Za-z]+ly){0,2}\s+through|"
+    r"extend(?:s|ed|ing)?(?:\s+(?:the\s+)?(?:PH|[A-Za-z0-9_-]+)){0,2}\s+uniquely\s+to|"
+    r"unique(?:ly)?\s+(?:extend(?:s|ed|ing)?(?:\s+(?:the\s+)?(?:PH|[A-Za-z0-9_-]+)){0,2}|"
+    r"extension(?:\s+of\s+(?:the\s+)?(?:PH|[A-Za-z0-9_-]+))?)\s+to|"
+    r"anti-?commut(?:e|es|ed|ing|ation)"
     r")\b",
     re.IGNORECASE,
 )
+
+_PROSE_QUALIFIER_EQUIVALENCE_FAMILIES: tuple[tuple[re.Pattern[str], re.Pattern[str]], ...] = (
+    (_WEAK_NEG_RE, _WEAK_NEG_RE),
+    (
+        re.compile(r"\birreducib(?:le|ility|ly)\b", re.IGNORECASE),
+        re.compile(r"\birreducib(?:le|ility|ly)\b", re.IGNORECASE),
+    ),
+    (
+        re.compile(r"\bfaithful(?:ly|ness)?\b", re.IGNORECASE),
+        re.compile(r"\bfaithful(?:ly|ness)?\b", re.IGNORECASE),
+    ),
+    (
+        re.compile(r"\bprimitive(?:ly|ness)?\b", re.IGNORECASE),
+        re.compile(r"\bprimitive(?:ly|ness)?\b", re.IGNORECASE),
+    ),
+    (
+        re.compile(r"(?<!non-)\bunital(?:ity)?\b", re.IGNORECASE),
+        re.compile(r"(?<!non-)\bunital(?:ity)?\b", re.IGNORECASE),
+    ),
+    (
+        re.compile(r"\binjectiv(?:e|ity|ely)\b", re.IGNORECASE),
+        re.compile(r"\binjectiv(?:e|ity|ely)\b", re.IGNORECASE),
+    ),
+    (
+        re.compile(r"\bsurjectiv(?:e|ity|ely)\b", re.IGNORECASE),
+        re.compile(r"\bsurjectiv(?:e|ity|ely)\b", re.IGNORECASE),
+    ),
+    (
+        re.compile(r"\bbijectiv(?:e|ity|ely)\b", re.IGNORECASE),
+        re.compile(r"\bbijectiv(?:e|ity|ely)\b", re.IGNORECASE),
+    ),
+    (
+        re.compile(r"\bnormal[\s,a-z-]+\b", re.IGNORECASE),
+        re.compile(r"\bnormal(?:ity)?\b", re.IGNORECASE),
+    ),
+    (
+        re.compile(r"\bsimple[\s,a-z–-]+\b", re.IGNORECASE),
+        re.compile(r"\bsimpl(?:e|icity)\b", re.IGNORECASE),
+    ),
+    (
+        re.compile(r"(?<!non-)\binvertib(?:le|ility)\b", re.IGNORECASE),
+        re.compile(r"(?<!non-)\binvertib(?:le|ility)\b", re.IGNORECASE),
+    ),
+    (
+        re.compile(r"\bquasi[\s-]?equivalen(?:t|ce)\b", re.IGNORECASE),
+        re.compile(r"\bquasi[\s-]?equivalen(?:t|ce)\b", re.IGNORECASE),
+    ),
+    (
+        re.compile(r"\bunitar(?:ily|y)\s+equivalen(?:t|ce)\b", re.IGNORECASE),
+        re.compile(r"\bunitar(?:ily|y)\s+equivalen(?:t|ce)\b", re.IGNORECASE),
+    ),
+    (
+        re.compile(r"(?<!not )\bbounded(?:ness)?\b", re.IGNORECASE),
+        re.compile(r"(?<!not )\bbounded(?:ness)?\b", re.IGNORECASE),
+    ),
+    (
+        re.compile(r"\b(?:trivial\s+center|centrally\s+trivial)\b", re.IGNORECASE),
+        re.compile(
+            r"\btrivial\s+center\b|\bcenter\s+(?:(?:PH|that|which)\s+){0,2}(?:is|are|remains?)\s+trivial\b|"
+            r"\bcentrally\s+trivial\b|\btriviality\s+of\s+(?:the\s+)?center\b",
+            re.IGNORECASE,
+        ),
+    ),
+    (
+        re.compile(
+            r"\bfactor(?:s|ed|ing|iz(?:e|es|ed|ing|ation))?"
+            r"(?:\s+(?:of\s+)?(?:the\s+)?(?:PH|[A-Za-z0-9_-]+)|\s+[A-Za-z]+ly){0,2}\s+through\b",
+            re.IGNORECASE,
+        ),
+        re.compile(
+            r"\bfactor(?:s|ed|ing|iz(?:e|es|ed|ing|ation))?"
+            r"(?:\s+(?:of\s+)?(?:the\s+)?(?:PH|[A-Za-z0-9_-]+)|\s+[A-Za-z]+ly){0,2}\s+through\b",
+            re.IGNORECASE,
+        ),
+    ),
+    (
+        re.compile(
+            r"\bextend(?:s|ed|ing)?(?:\s+(?:the\s+)?(?:PH|[A-Za-z0-9_-]+)){0,2}\s+uniquely\s+to\b|"
+            r"\bunique(?:ly)?\s+(?:extend(?:s|ed|ing)?(?:\s+(?:the\s+)?(?:PH|[A-Za-z0-9_-]+)){0,2}|"
+            r"extension(?:\s+of\s+(?:the\s+)?(?:PH|[A-Za-z0-9_-]+))?)\s+to\b",
+            re.IGNORECASE,
+        ),
+        re.compile(
+            r"\bextend(?:s|ed|ing)?(?:\s+(?:the\s+)?(?:PH|[A-Za-z0-9_-]+)){0,2}\s+uniquely\s+to\b|"
+            r"\bunique(?:ly)?\s+(?:extend(?:s|ed|ing)?(?:\s+(?:the\s+)?(?:PH|[A-Za-z0-9_-]+)){0,2}|"
+            r"extension(?:\s+of\s+(?:the\s+)?(?:PH|[A-Za-z0-9_-]+))?)\s+to\b",
+            re.IGNORECASE,
+        ),
+    ),
+    (
+        re.compile(r"\banti-?commut(?:e|es|ed|ing|ation)\b", re.IGNORECASE),
+        re.compile(r"\banti-?commut(?:e|es|ed|ing|ator|ation)\b", re.IGNORECASE),
+    ),
+)
+
+
+def is_prose_qualifier_present(
+    qualifier: str,
+    text: str,
+    *,
+    is_clean_prose: bool = False,
+) -> bool:
+    """Return True when `qualifier` (or an exact mathematical/modality equivalent) appears in `text` prose."""
+    pq = re.sub(r"\s+", " ", qualifier.strip())
+    if not pq or not text:
+        return False
+
+    if is_clean_prose:
+        cand_prose = text
+    else:
+        m = mask_text(_normalize_newlines(text), mask_numbers=False, preserve_comments=False)
+        cand_prose = _clean_prose_for_drift(m.masked, strip_ir_tags=True)
+
+    low_pq = pq.lower()
+    if "periodic" in low_pq and "boundary" in low_pq and re.search(r"\bPBC\b", cand_prose):
+        return True
+    if "open" in low_pq and "boundary" in low_pq and re.search(r"\bOBC\b", cand_prose):
+        return True
+    if low_pq == "if and only if" and re.search(r"\biff\b", cand_prose, re.IGNORECASE):
+        return True
+    if "translation" in low_pq and "invariant" in low_pq and re.search(
+        r"\btranslation(?:al)?[\s-]+invarian(?:t|ce)\b", cand_prose, re.IGNORECASE
+    ):
+        return True
+    if "reflection" in low_pq and "invariant" in low_pq and re.search(
+        r"\breflection[\s-]+invarian(?:t|ce)\b", cand_prose, re.IGNORECASE
+    ):
+        return True
+    if low_pq in ("variational", "variationally") and re.search(
+        r"\bvariational(?:ly)?\b", cand_prose, re.IGNORECASE
+    ):
+        return True
+    if low_pq in ("square-free", "square free", "squarefree"):
+        return bool(re.search(r"\bsquare[\s-]*free\b", cand_prose, re.IGNORECASE))
+
+    for qual_pat, cand_pat in _PROSE_QUALIFIER_EQUIVALENCE_FAMILIES:
+        if qual_pat.fullmatch(pq):
+            return bool(cand_pat.search(cand_prose))
+
+    parts = [re.escape(p) for p in re.split(r"[\s-]+", pq) if p]
+    if not parts:
+        return False
+    tail_s = "" if parts[-1].lower().endswith("s") else "s?"
+    pat = re.compile(rf"\b{r'[\s-]+'.join(parts)}{tail_s}\b", re.IGNORECASE)
+    return bool(pat.search(cand_prose))
 
 
 def extract_mandatory_premises(text: str) -> dict[str, list[str]]:
@@ -2044,14 +3522,14 @@ def extract_mandatory_premises(text: str) -> dict[str, list[str]]:
     # 2. Math-prefixed hyphen compounds (`$\tau$-invariant`, `$G$-symmetric`, ...)
     math_qualifiers = [surf for _, surf, _ in _extract_math_qualifiers_from_mask(m_res)]
 
-    # 3. Exact surface hits of high-precision prose qualifiers
+    # 3. Exact surface hits of high-precision prose qualifiers, weak-negation modality, and algebraic qualifiers
     prose_clean = _clean_prose_for_drift(m_res.masked, strip_ir_tags=True)
     prose_qualifiers: list[str] = []
     seen_pq: set[str] = set()
     for m in _MANDATORY_PROSE_QUALIFIER_RE.finditer(prose_clean):
-        hit = re.sub(r"\s+", " ", m.group(0).strip())
+        hit = _strip_internal_ph(m.group(0))
         key = hit.lower()
-        if key not in seen_pq:
+        if hit and key not in seen_pq:
             seen_pq.add(key)
             prose_qualifiers.append(hit)
 
@@ -2074,9 +3552,13 @@ def _run_drift_alerts(
     cand_raw_for_rigor: str | None = None,
     include_missing_terms: bool = True,
     include_entity_binding: bool = False,
+    include_math_num_binding: bool = True,
+    orig_is_skeleton: bool = False,
+    cand_is_skeleton: bool = False,
     include_paren_patch: bool = False,
     mask_numbers: bool = True,
     approved_rephrases: dict[str, str] | None = None,
+    locked_predicates: list[dict[str, Any]] | None = None,
 ) -> list[DriftAlert]:
     alerts: list[DriftAlert] = []
 
@@ -2105,12 +3587,23 @@ def _run_drift_alerts(
     if math_qual:
         alerts.append(math_qual)
 
-    concept_sub = _check_concept_substitution(orig_prose, cand_prose)
+    concept_sub = _check_concept_substitution(
+        orig_prose,
+        cand_prose,
+        locked_predicates=locked_predicates,
+    )
     if concept_sub:
         alerts.append(concept_sub)
 
     if include_entity_binding and orig_raw is not None:
-        binding = _check_entity_binding_shift(orig_raw, cand_raw, mask_numbers=mask_numbers)
+        binding = _check_entity_binding_shift(
+            orig_raw,
+            cand_raw,
+            mask_numbers=mask_numbers,
+            include_math_num=include_math_num_binding,
+            orig_is_skeleton=orig_is_skeleton,
+            cand_is_skeleton=cand_is_skeleton,
+        )
         if binding:
             alerts.append(binding)
 
@@ -2151,9 +3644,11 @@ def evaluate_candidate_drift(
     skeleton_text: str | None = None,
     locked_terms: list[str] | None = None,
     approved_rephrases: dict[str, str] | None = None,
+    rules: ProjectRules | None = None,
+    locked_predicates: list[dict[str, Any]] | None = None,
     mask_numbers: bool = True,
 ) -> list[DriftAlert]:
-    """Run lightweight deterministic drift checks (including locked terms and parenthetical patch check).
+    """Run lightweight deterministic drift checks (including locked terms, predicates, citation binding, and paren patch).
 
     Designed for per-candidate Best-of-N scoring without full `mentor_lint`, `physanchor`,
     or `claim_checklist` overhead.
@@ -2167,22 +3662,36 @@ def evaluate_candidate_drift(
     else:
         skel_norm = None
 
+    active_proj_terms, active_proj_preds = select_active_project_locks(orig_strip, rules)
+    if locked_predicates:
+        seen_lp = {str(p.get("term", "")).strip().lower() for p in active_proj_preds}
+        for pred in locked_predicates:
+            t = str(pred.get("term", "")).strip()
+            if t and t.lower() not in seen_lp:
+                seen_lp.add(t.lower())
+                active_proj_preds.append(pred)
+
     merged_locked_terms: list[str] = []
     seen_locked: set[str] = set()
-    for raw_term in [*skel_locked, *(locked_terms or [])]:
+    for raw_term in [*skel_locked, *(locked_terms or []), *active_proj_terms]:
         term = raw_term.strip()
         if term and term not in seen_locked:
             seen_locked.add(term)
             merged_locked_terms.append(term)
 
     if not cand_strip:
-        if merged_locked_terms:
+        all_missing_empty = list(merged_locked_terms)
+        for p in active_proj_preds:
+            t = str(p.get("term", "")).strip()
+            if t and t not in all_missing_empty:
+                all_missing_empty.append(t)
+        if all_missing_empty:
             return [
                 DriftAlert(
                     code="MISSING_LOCKED_TERM",
                     severity="high",
-                    detail=f"Locked term(s) missing in candidate ({', '.join(merged_locked_terms)}).",
-                    original_matches=list(merged_locked_terms),
+                    detail=f"Locked term(s) missing in candidate ({', '.join(all_missing_empty)}).",
+                    original_matches=list(all_missing_empty),
                     candidate_matches=[],
                 )
             ]
@@ -2204,24 +3713,38 @@ def evaluate_candidate_drift(
         orig_raw=orig_strip,
         skeleton_text=skel_norm,
         include_missing_terms=True,
-        include_entity_binding=not source_is_skeleton,
+        include_entity_binding=True,
+        include_math_num_binding=not source_is_skeleton,
+        orig_is_skeleton=source_is_skeleton,
+        cand_is_skeleton=False,
         include_paren_patch=True,
         mask_numbers=mask_numbers,
         approved_rephrases=approved_rephrases,
+        locked_predicates=active_proj_preds or None,
     )
 
+    missing_locked: list[str] = []
     if merged_locked_terms:
         _, missing_locked, _ = check_and_restore_locked_terms(cand_strip, merged_locked_terms)
-        if missing_locked:
-            alerts.append(
-                DriftAlert(
-                    code="MISSING_LOCKED_TERM",
-                    severity="high",
-                    detail=f"Locked term(s) missing in candidate ({', '.join(missing_locked)}).",
-                    original_matches=list(missing_locked),
-                    candidate_matches=[],
-                )
+    if active_proj_preds:
+        _, missing_preds = match_locked_predicates(cand_strip, active_proj_preds)
+        seen_ml = {t.lower() for t in missing_locked}
+        for pred in missing_preds:
+            t = str(pred.get("term", "")).strip()
+            if t and t.lower() not in seen_ml:
+                seen_ml.add(t.lower())
+                missing_locked.append(t)
+
+    if missing_locked:
+        alerts.append(
+            DriftAlert(
+                code="MISSING_LOCKED_TERM",
+                severity="high",
+                detail=f"Locked term(s) or predicate(s) missing in candidate ({', '.join(missing_locked)}).",
+                original_matches=list(missing_locked),
+                candidate_matches=[],
             )
+        )
 
     return alerts
 
@@ -2596,6 +4119,7 @@ def check_skeleton_drift(
     approved_rephrases: dict[str, str] | None = None,
     profile: str = "prl_main",
     strict_density: bool = False,
+    strict_alerts: bool = False,
 ) -> SkeletonCheckReport:
     """Validate Step-1 fidelity (Original Draft -> Paragraph Skeleton IR).
 
@@ -2632,6 +4156,47 @@ def check_skeleton_drift(
 
     orig_strip = original_text.strip()
     skel_strip = skeleton_clean.strip()
+
+    active_proj_terms, active_proj_preds = select_active_project_locks(orig_strip, effective_rules)
+    all_report_locked_terms = list(extracted_locked_terms)
+    seen_rep_locked = {t.lower() for t in all_report_locked_terms}
+    for t in [*active_proj_terms, *(str(p.get("term", "")).strip() for p in active_proj_preds)]:
+        if t and t.lower() not in seen_rep_locked:
+            seen_rep_locked.add(t.lower())
+            all_report_locked_terms.append(t)
+
+    def _append_missing_project_locks(target_text: str, alerts_list: list[DriftAlert]) -> None:
+        miss: list[str] = []
+        if active_proj_terms:
+            _, m_terms, _ = check_and_restore_locked_terms(target_text, active_proj_terms)
+            miss.extend(m_terms)
+        if active_proj_preds:
+            _, m_preds = match_locked_predicates(target_text, active_proj_preds)
+            seen_m = {x.lower() for x in miss}
+            for pred in m_preds:
+                pt = str(pred.get("term", "")).strip()
+                if pt and pt.lower() not in seen_m:
+                    seen_m.add(pt.lower())
+                    miss.append(pt)
+        if miss:
+            alerts_list.append(
+                DriftAlert(
+                    code="MISSING_LOCKED_TERM",
+                    severity="high",
+                    detail=f"Project locked term(s) or predicate(s) from original missing in skeleton ({', '.join(miss)}).",
+                    original_matches=miss,
+                    candidate_matches=[],
+                )
+            )
+
+    def _apply_strict_alerts(alerts_list: list[DriftAlert], errors_list: list[str]) -> None:
+        if not strict_alerts:
+            return
+        for alert in alerts_list:
+            if alert.severity == "high":
+                tag = f"high_drift_alert:{alert.code}"
+                if tag not in errors_list:
+                    errors_list.append(tag)
 
     orig_pre_ph = extract_placeholders(orig_strip)
     skel_pre_ph = extract_placeholders(skel_strip)
@@ -2679,7 +4244,7 @@ def check_skeleton_drift(
             original_word_count=prose_word_count(orig_m_empty.masked),
             skeleton_word_count=0,
             input_vague_phrases=input_vague,
-            locked_terms=extracted_locked_terms,
+            locked_terms=all_report_locked_terms,
             weight_summary=weight_summary,
             cut_candidates=cut_candidates,
             phase15_flags=phase15_flags,
@@ -2732,10 +4297,18 @@ def check_skeleton_drift(
             orig_prose=orig_prose,
             cand_prose=skel_prose,
             cand_raw=skel_strip,
+            orig_raw=orig_strip,
             cand_raw_for_rigor=skel_strip,
             include_missing_terms=False,
+            include_entity_binding=True,
+            include_math_num_binding=False,
+            orig_is_skeleton=False,
+            cand_is_skeleton=True,
             approved_rephrases=merged_rephrases or None,
+            locked_predicates=active_proj_preds or None,
         )
+        _append_missing_project_locks(skel_strip, drift_alerts)
+        _apply_strict_alerts(drift_alerts, hard_errors)
         return SkeletonCheckReport(
             passed=(len(hard_errors) == 0),
             detected_variant=detected_variant,
@@ -2746,7 +4319,7 @@ def check_skeleton_drift(
             original_word_count=vrep.source_word_count,
             skeleton_word_count=vrep.candidate_word_count,
             input_vague_phrases=input_vague,
-            locked_terms=extracted_locked_terms,
+            locked_terms=all_report_locked_terms,
             weight_summary=weight_summary,
             cut_candidates=cut_candidates,
             phase15_flags=phase15_flags,
@@ -2770,10 +4343,18 @@ def check_skeleton_drift(
             orig_prose=orig_prose,
             cand_prose=skel_prose,
             cand_raw=skel_unmasked,
+            orig_raw=orig_strip,
             cand_raw_for_rigor=skel_strip,
             include_missing_terms=False,
+            include_entity_binding=True,
+            include_math_num_binding=False,
+            orig_is_skeleton=False,
+            cand_is_skeleton=True,
             approved_rephrases=merged_rephrases or None,
+            locked_predicates=active_proj_preds or None,
         )
+        _append_missing_project_locks(skel_unmasked, drift_alerts)
+        _apply_strict_alerts(drift_alerts, hard_errors)
         return SkeletonCheckReport(
             passed=(len(hard_errors) == 0),
             detected_variant=detected_variant,
@@ -2784,7 +4365,7 @@ def check_skeleton_drift(
             original_word_count=vrep.source_word_count,
             skeleton_word_count=vrep.candidate_word_count,
             input_vague_phrases=input_vague,
-            locked_terms=extracted_locked_terms,
+            locked_terms=all_report_locked_terms,
             weight_summary=weight_summary,
             cut_candidates=cut_candidates,
             phase15_flags=phase15_flags,
@@ -2829,10 +4410,18 @@ def check_skeleton_drift(
         orig_prose=orig_prose,
         cand_prose=skel_prose,
         cand_raw=skel_strip,
+        orig_raw=orig_strip,
         cand_raw_for_rigor=skel_strip,
         include_missing_terms=False,
+        include_entity_binding=True,
+        include_math_num_binding=False,
+        orig_is_skeleton=False,
+        cand_is_skeleton=True,
         approved_rephrases=merged_rephrases or None,
+        locked_predicates=active_proj_preds or None,
     )
+    _append_missing_project_locks(skel_strip, drift_alerts)
+    _apply_strict_alerts(drift_alerts, hard_errors)
 
     return SkeletonCheckReport(
         passed=(len(hard_errors) == 0),
@@ -2844,7 +4433,7 @@ def check_skeleton_drift(
         original_word_count=vrep.source_word_count,
         skeleton_word_count=vrep.candidate_word_count,
         input_vague_phrases=input_vague,
-        locked_terms=extracted_locked_terms,
+        locked_terms=all_report_locked_terms,
         weight_summary=weight_summary,
         cut_candidates=cut_candidates,
         phase15_flags=phase15_flags,
@@ -2857,7 +4446,9 @@ def check_skeleton_drift(
 # ---------------------------------------------------------------------------
 
 _SENT_ABBR_RE = re.compile(
-    r"\b(?:Fig|Figs|Eq|Eqs|Ref|Refs|Sec|Secs|App|Tab|Ch|Vol|No|cf|vs|i\.e|e\.g|et\s+al|Dr|Prof)\.",
+    r"\b(?:Fig|Figs|Eq|Eqs|Ref|Refs|Sec|Secs|App|Tab|Ch|Vol|No|"
+    r"Thm|Thms|Prop|Props|Lem|Lems|Cor|Cors|Def|Defs|"
+    r"cf|vs|i\.e|e\.g|et\s+al|Dr|Prof)\.",
     re.IGNORECASE,
 )
 _BULLET_LINE_RE = re.compile(r"^\s*[-*•]\s+(.+)$")
@@ -3148,42 +4739,24 @@ def _collect_missing_premises(
                 _add(match)
 
     for pq in orig_premises["prose_qualifiers"]:
-        low_pq = pq.lower()
-        if "periodic" in low_pq and "boundary" in low_pq and re.search(r"\bPBC\b", cand_prose):
-            continue
-        if "open" in low_pq and "boundary" in low_pq and re.search(r"\bOBC\b", cand_prose):
-            continue
-        if low_pq == "if and only if" and re.search(r"\biff\b", cand_prose, re.IGNORECASE):
-            continue
-        if "translation" in low_pq and "invariant" in low_pq and re.search(
-            r"\btranslation(?:al)?[\s-]+invarian(?:t|ce)\b", cand_prose, re.IGNORECASE
-        ):
-            continue
-        if "reflection" in low_pq and "invariant" in low_pq and re.search(
-            r"\breflection[\s-]+invarian(?:t|ce)\b", cand_prose, re.IGNORECASE
-        ):
-            continue
-        if low_pq in ("variational", "variationally") and re.search(
-            r"\bvariational(?:ly)?\b", cand_prose, re.IGNORECASE
-        ):
-            continue
-        if low_pq in ("square-free", "square free", "squarefree"):
-            if re.search(r"\bsquare[\s-]*free\b", cand_prose, re.IGNORECASE):
-                continue
-            _add(pq)
-            continue
-        parts = [re.escape(p) for p in re.split(r"[\s-]+", pq) if p]
-        if not parts:
-            continue
-        tail_s = "" if parts[-1].lower().endswith("s") else "s?"
-        pat = re.compile(rf"\b{r'[\s-]+'.join(parts)}{tail_s}\b", re.IGNORECASE)
-        if not pat.search(cand_prose):
+        if not is_prose_qualifier_present(pq, cand_prose, is_clean_prose=True):
             _add(pq)
 
     for alert in drift_alerts:
         if alert.code in ("DROPPED_CONDITION", "CONCEPT_SUBSTITUTION"):
             for match in alert.original_matches:
                 _add(match)
+        elif alert.code == "NEGATION_SHIFT" and "weak_neg:" in alert.detail:
+            m_wn = re.search(r"weak_neg:(\d+)->(\d+)", alert.detail)
+            if m_wn and int(m_wn.group(2)) < int(m_wn.group(1)):
+                weak_origs = [m for m in alert.original_matches if _WEAK_NEG_RE.fullmatch(m.strip())]
+                added_weak = False
+                for wm in weak_origs:
+                    if not re.search(rf"\b{re.escape(wm)}\b", cand_prose, re.IGNORECASE):
+                        _add(wm)
+                        added_weak = True
+                if not added_weak and weak_origs:
+                    _add(weak_origs[0])
 
     return missing
 
@@ -3410,13 +4983,24 @@ def audit_draft(
     else:
         skel_norm = None
 
+    lock_probe_src = f"{orig_strip}\n{skel_norm}" if skel_norm else orig_strip
+    active_proj_terms, active_proj_preds = select_active_project_locks(lock_probe_src, effective_rules)
+
     merged_locked_terms: list[str] = []
     seen_locked: set[str] = set()
-    for raw_term in [*skel_locked, *(locked_terms or [])]:
+    for raw_term in [*skel_locked, *(locked_terms or []), *active_proj_terms]:
         term = raw_term.strip()
         if term and term not in seen_locked:
             seen_locked.add(term)
             merged_locked_terms.append(term)
+
+    report_locked_terms = list(merged_locked_terms)
+    seen_rep_locked = {t.lower() for t in report_locked_terms}
+    for pred in active_proj_preds:
+        pt = str(pred.get("term", "")).strip()
+        if pt and pt.lower() not in seen_rep_locked:
+            seen_rep_locked.add(pt.lower())
+            report_locked_terms.append(pt)
 
     orig_m = mask_text(orig_strip, mask_numbers=mask_numbers, preserve_comments=False)
     cand_m = mask_text(cand_strip, mask_numbers=mask_numbers, preserve_comments=False)
@@ -3434,7 +5018,7 @@ def audit_draft(
 
     if not cand_strip:
         hard_errors.append("empty_output")
-        missing_locked_empty = list(merged_locked_terms)
+        missing_locked_empty = list(report_locked_terms)
         empty_alerts: list[DriftAlert] = []
         if missing_locked_empty:
             for term in missing_locked_empty:
@@ -3481,7 +5065,7 @@ def audit_draft(
             claim_checklist=checklist,
             agent_audit_protocol=AGENT_AUDIT_PROTOCOL,
             word_ratio=0.0,
-            locked_terms=merged_locked_terms,
+            locked_terms=report_locked_terms,
             missing_locked_terms=missing_locked_empty,
             high_alert_count=high_alert_count_empty,
             fidelity_passed=False,
@@ -3553,32 +5137,44 @@ def audit_draft(
         skeleton_text=skel_norm,
         include_missing_terms=True,
         include_entity_binding=True,
+        include_math_num_binding=True,
+        orig_is_skeleton=False,
+        cand_is_skeleton=False,
         include_paren_patch=True,
         mask_numbers=mask_numbers,
         approved_rephrases=merged_rephrases or None,
+        locked_predicates=active_proj_preds or None,
     )
 
-    # Read-only locked-term verification (never mutates candidate_text)
+    # Read-only locked-term & project-predicate verification (never mutates candidate_text)
     missing_locked_terms: list[str] = []
     if merged_locked_terms:
         _, missing_locked_terms, _ = check_and_restore_locked_terms(
             cand_strip, merged_locked_terms
         )
-        if missing_locked_terms:
-            for term in missing_locked_terms:
-                hard_errors.append(f"missing_locked_term:{term}")
-            drift_alerts.append(
-                DriftAlert(
-                    code="MISSING_LOCKED_TERM",
-                    severity="high",
-                    detail=(
-                        f"Locked term(s) missing in candidate "
-                        f"({', '.join(missing_locked_terms)})."
-                    ),
-                    original_matches=list(missing_locked_terms),
-                    candidate_matches=[],
-                )
+    if active_proj_preds:
+        _, missing_proj_preds = match_locked_predicates(cand_strip, active_proj_preds)
+        seen_ml = {t.lower() for t in missing_locked_terms}
+        for pred in missing_proj_preds:
+            pt = str(pred.get("term", "")).strip()
+            if pt and pt.lower() not in seen_ml:
+                seen_ml.add(pt.lower())
+                missing_locked_terms.append(pt)
+    if missing_locked_terms:
+        for term in missing_locked_terms:
+            hard_errors.append(f"missing_locked_term:{term}")
+        drift_alerts.append(
+            DriftAlert(
+                code="MISSING_LOCKED_TERM",
+                severity="high",
+                detail=(
+                    f"Locked term(s) or predicate(s) missing in candidate "
+                    f"({', '.join(missing_locked_terms)})."
+                ),
+                original_matches=list(missing_locked_terms),
+                candidate_matches=[],
             )
+        )
 
     # Original <-> Candidate readability / density comparison (medium advisory `DENSITY_REGRESSION`)
     pair_is_premasked = bool(
@@ -3653,10 +5249,76 @@ def audit_draft(
         claim_checklist=checklist,
         agent_audit_protocol=AGENT_AUDIT_PROTOCOL,
         word_ratio=word_ratio,
-        locked_terms=merged_locked_terms,
+        locked_terms=report_locked_terms,
         missing_locked_terms=missing_locked_terms,
         high_alert_count=high_alert_count,
         fidelity_passed=fidelity_passed,
         missing_premises=missing_premises,
         density_comparison=density_comparison,
     )
+
+
+def inspect_text_locks(
+    text: str,
+    *,
+    rules: ProjectRules | None = None,
+    context: PaperContext | None = None,
+    mask_numbers: bool = True,
+) -> dict[str, Any]:
+    """Preview all explicit, project-level, auto-premise, and citation/ref binding locks active on `text`."""
+    norm = _normalize_newlines(text).strip()
+    effective_rules, _, _ = merge_rules_and_context(rules=rules, context=context)
+
+    no_weights, _ = extract_skeleton_weights(norm, drop_cut_candidates=False)
+    clean_text, explicit_locked = extract_locked_terms(no_weights)
+    proj_terms, proj_preds = select_active_project_locks(clean_text, effective_rules)
+    mandatory = extract_mandatory_premises(clean_text)
+
+    m_clean = mask_text(clean_text, mask_numbers=mask_numbers, preserve_comments=False)
+    clean_prose = _clean_prose_for_drift(m_clean.masked, strip_ir_tags=True)
+    builtin_guarded_predicates: list[dict[str, Any]] = []
+    for (
+        rule_name,
+        orig_pat,
+        _cand_pat,
+        _req_unneg_cand,
+        _req_unneg_orig,
+        count_aware,
+    ) in _CONCEPT_SUBSTITUTION_RULES:
+        if not count_aware:
+            continue
+        hits = sorted(set(_collect_pattern_hits(clean_prose, orig_pat)))
+        if hits:
+            builtin_guarded_predicates.append({"rule": rule_name, "matches": hits})
+
+    is_skel = bool(IR_TAG_RE.search(clean_text) or LIST_OR_HEADING_RE.search(clean_text))
+    clauses = _split_claim_clauses(clean_text, is_skeleton=is_skel, mask_numbers=mask_numbers)
+    tracked_refs: list[dict[str, Any]] = []
+    seen_cr: set[tuple[int, str]] = set()
+    for c_idx, clause in enumerate(clauses, start=1):
+        for pin_id, base_id, surf in _extract_raw_cite_ref_records(clause, mask_numbers=mask_numbers):
+            cid = pin_id if pin_id != base_id else base_id
+            key = (c_idx, cid)
+            if key in seen_cr:
+                continue
+            seen_cr.add(key)
+            anchors = _extract_clause_anchor_weights(clause, mask_numbers=mask_numbers)
+            math_anchors = sorted(k[5:] for k in anchors if k.startswith("math:"))
+            tracked_refs.append(
+                {
+                    "id": cid,
+                    "surface": surf,
+                    "clause_index": c_idx,
+                    "clause_math_anchors": math_anchors[:6],
+                }
+            )
+
+    return {
+        "rules_path": effective_rules.source_path if effective_rules is not None else None,
+        "explicit_locked_terms": explicit_locked,
+        "project_locked_terms": proj_terms,
+        "project_locked_predicates": proj_preds,
+        "builtin_guarded_predicates": builtin_guarded_predicates,
+        "mandatory_premises": mandatory,
+        "tracked_citations_and_refs": tracked_refs,
+    }

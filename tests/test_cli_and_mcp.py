@@ -3304,4 +3304,288 @@ Later $\Delta$ appears again.
             await server.tools["scan_latex_paper"](main_tex=str(main_tex), **kw)
 
 
+def test_cli_inspect_locks_and_modality_predicate_citation_audit_and_draft(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from asr.backend import MockBackend
+
+    rules_file = tmp_path / ".asr-rules.yaml"
+    rules_file.write_text(
+        """
+locked_terms:
+  - "split property"
+locked_predicates:
+  - term: "factors through"
+    forms: ["factorization through"]
+    forbid_substitutes: ["depends on"]
+  - term: "intertwines"
+    forbid_substitutes: ["connects"]
+""",
+        encoding="utf-8",
+    )
+
+    orig_file = tmp_path / "proof.tex"
+    orig_file.write_text(
+        r"The local map $\phi$ factors through $\mathcal{A}/\mathcal{I}$~\cite[Thm.~1.5]{bratteli1987}, "
+        r"and the boundary phase $\theta$ need not cancel~\cite[Prop.~1.18]{fannes1992}.",
+        encoding="utf-8",
+    )
+
+    # 1) `stylus inspect-locks` auto-discovers `.asr-rules.yaml` and emits both JSON and human output
+    res_json = runner.invoke(app, ["inspect-locks", str(orig_file)])
+    assert res_json.exit_code == 0, res_json.output
+    data = json.loads(res_json.output)
+    assert data["rules_path"] is not None
+    assert data["project_locked_terms"] == []  # `split property` absent -> source-scoped!
+    assert [p["term"] for p in data["project_locked_predicates"]] == ["factors through"]
+    assert any("need not" in q.lower() for q in data["mandatory_premises"]["prose_qualifiers"])
+    assert len(data["tracked_citations_and_refs"]) == 2
+
+    res_human = runner.invoke(app, ["inspect-locks", str(orig_file), "--no-json"])
+    assert res_human.exit_code == 0, res_human.output
+    assert "project_locked_predicates (active, 1):" in res_human.output
+    assert "factors through" in res_human.output
+    assert "tracked_citations_and_refs (2):" in res_human.output
+
+    # Also supports stdin with explicit --rules
+    res_stdin = runner.invoke(
+        app,
+        ["inspect-locks", "--rules", str(rules_file)],
+        input=r"The operator $V$ intertwines $\pi_1$ and $\pi_2$ with the split property.",
+    )
+    assert res_stdin.exit_code == 0, res_stdin.output
+    stdin_data = json.loads(res_stdin.output)
+    assert stdin_data["project_locked_terms"] == ["split property"]
+    assert [p["term"] for p in stdin_data["project_locked_predicates"]] == ["intertwines"]
+
+    # 2) `stylus audit --strict-alerts` catches modality shift, verb downgrade, and citation swap (exit 2)
+    bad_cand = tmp_path / "cand_bad.tex"
+    bad_cand.write_text(
+        r"The local map $\phi$ depends on $\mathcal{A}/\mathcal{I}$~\cite[Prop.~1.18]{fannes1992}, "
+        r"and the boundary phase $\theta$ no longer cancels~\cite[Thm.~1.5]{bratteli1987}.",
+        encoding="utf-8",
+    )
+    res_audit_bad = runner.invoke(
+        app,
+        ["audit", "-o", str(orig_file), "-t", str(bad_cand), "--strict-alerts", "--no-json"],
+    )
+    assert res_audit_bad.exit_code == 2, res_audit_bad.output
+    assert "NEGATION_SHIFT" in res_audit_bad.output
+    assert "CONCEPT_SUBSTITUTION" in res_audit_bad.output
+    assert "ENTITY_BINDING_SHIFT" in res_audit_bad.output
+    assert "orig=[" in res_audit_bad.output
+
+    # Faithful rewrite passes `stylus audit --strict-alerts` with exit 0
+    good_cand = tmp_path / "cand_good.tex"
+    good_cand.write_text(
+        r"The boundary phase $\theta$ does not necessarily cancel~\cite[Prop.~1.18]{fannes1992}, "
+        r"while the local map $\phi$ admits a factorization through $\mathcal{A}/\mathcal{I}$~\cite[Thm.~1.5]{bratteli1987}.",
+        encoding="utf-8",
+    )
+    res_audit_ok = runner.invoke(
+        app,
+        ["audit", "-o", str(orig_file), "-t", str(good_cand), "--strict-alerts"],
+    )
+    assert res_audit_ok.exit_code == 0, res_audit_ok.output
+    ok_payload = json.loads(res_audit_ok.output)
+    assert ok_payload["fidelity_passed"] is True
+    assert ok_payload["hard_passed"] is True
+
+    # 3) `stylus check-skeleton` catches modality shift + citation swap and prints human matches
+    bad_skel = tmp_path / "bad_skel.txt"
+    bad_skel.write_text(
+        "[ROLE] derivation\n"
+        "[POINTS]\n"
+        r"- [rigor: proof] The local map $\phi$ factors through $\mathcal{A}/\mathcal{I}$~\cite[Prop.~1.18]{fannes1992}." "\n"
+        r"- [rigor: proof] The boundary phase $\theta$ no longer cancels~\cite[Thm.~1.5]{bratteli1987}." "\n",
+        encoding="utf-8",
+    )
+    res_skel = runner.invoke(
+        app,
+        ["check-skeleton", "-o", str(orig_file), "-s", str(bad_skel), "--no-json"],
+    )
+    assert res_skel.exit_code == 0, res_skel.output
+    assert "NEGATION_SHIFT" in res_skel.output
+    assert "ENTITY_BINDING_SHIFT" in res_skel.output
+    assert "locked_terms: factors through" in res_skel.output
+
+    # 4) `stylus draft --rules ...` forwards `.asr-rules.yaml` `locked_predicates` into pipeline
+    ok_skel = tmp_path / "ok_skel.txt"
+    ok_skel.write_text(
+        "[ROLE] derivation\n"
+        "[POINTS]\n"
+        r"- [rigor: proof] The operator $V$ intertwines $\pi_1$ and $\pi_2$ with the split property." "\n",
+        encoding="utf-8",
+    )
+    fake_backend = MockBackend(
+        [
+            "The operator <MATH_1> connects <MATH_2> and <MATH_3> with the split property.",
+            "Intertwining <MATH_2> and <MATH_3>, the operator <MATH_1> preserves the split property.",
+        ]
+    )
+    monkeypatch.setattr("asr.pipeline.create_backend", lambda _serving: fake_backend)
+    res_draft = runner.invoke(
+        app,
+        [
+            "draft",
+            "-s",
+            "prl",
+            "-n",
+            "2",
+            "-i",
+            str(ok_skel),
+            "--rules",
+            str(rules_file),
+            "--no-auto-redraft",
+        ],
+    )
+    assert res_draft.exit_code == 0, res_draft.output
+    draft_data = json.loads(res_draft.output)
+    assert draft_data["tier0_count"] == 1
+    assert draft_data["candidates"][0]["fidelity_tier"] == 0
+    assert "Intertwining" in draft_data["candidates"][0]["unmasked_text"]
+    assert draft_data["candidates"][1]["fidelity_tier"] == 2
+
+
+@pytest.mark.asyncio
+async def test_mcp_modality_predicates_project_locks_and_citation_misbinding(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from asr.backend import MockBackend
+
+    _install_fake_mcp_modules(monkeypatch, variant="v2")
+    server = build_mcp_server()
+    assert len(server.tools) == 13
+    assert set(server.tools.keys()) == EXPECTED_MCP_TOOLS
+
+    rules_file = tmp_path / ".asr-rules.yaml"
+    rules_file.write_text(
+        """
+locked_terms:
+  - "split property"
+locked_predicates:
+  - term: "intertwines"
+    forbid_substitutes: ["connects"]
+""",
+        encoding="utf-8",
+    )
+
+    orig = (
+        r"The operator $V$ intertwines $\pi_1$ and $\pi_2$~\cite[Thm.~1.5]{bratteli1987}, "
+        r"and the boundary phase $\theta$ need not cancel~\cite[Prop.~1.18]{fannes1992}."
+    )
+    bad = (
+        r"The operator $V$ connects $\pi_1$ and $\pi_2$~\cite[Prop.~1.18]{fannes1992}, "
+        r"and the boundary phase $\theta$ no longer cancels~\cite[Thm.~1.5]{bratteli1987}."
+    )
+    good = (
+        r"The boundary phase $\theta$ does not necessarily cancel~\cite[Prop.~1.18]{fannes1992}, "
+        r"while the operator $V$ is intertwining $\pi_1$ and $\pi_2$~\cite[Thm.~1.5]{bratteli1987}."
+    )
+
+    rep_bad = json.loads(
+        await server.tools["audit_latex_rewrite"](
+            original=orig,
+            candidate=bad,
+            rules_path=str(rules_file),
+            style="prl",
+        )
+    )
+    assert rep_bad["hard_passed"] is False
+    assert rep_bad["fidelity_passed"] is False
+    bad_codes = {a["code"] for a in rep_bad["drift_alerts"] if a["severity"] == "high"}
+    assert {"NEGATION_SHIFT", "CONCEPT_SUBSTITUTION", "ENTITY_BINDING_SHIFT", "MISSING_LOCKED_TERM"} <= bad_codes
+
+    rep_good = json.loads(
+        await server.tools["audit_latex_rewrite"](
+            original=orig,
+            candidate=good,
+            rules_path=str(rules_file),
+            style="prl",
+        )
+    )
+    assert rep_good["hard_passed"] is True
+    assert rep_good["fidelity_passed"] is True
+
+    # MCP draft_latex_paragraph forwards rules_path locked_predicates cleanly
+    skel = (
+        "[ROLE] derivation\n"
+        "[POINTS]\n"
+        r"- [rigor: proof] The operator $V$ intertwines $\pi_1$ and $\pi_2$ with the split property." "\n"
+    )
+    monkeypatch.setattr(
+        "asr.pipeline.create_backend",
+        lambda _serving: MockBackend(
+            [
+                "The operator <MATH_1> connects <MATH_2> and <MATH_3> with the split property.",
+                "Intertwining <MATH_2> and <MATH_3>, the operator <MATH_1> preserves the split property.",
+            ]
+        ),
+    )
+    draft_payload = json.loads(
+        await server.tools["draft_latex_paragraph"](
+            skeleton=skel,
+            style="prl",
+            n=2,
+            rules_path=str(rules_file),
+            auto_redraft=False,
+        )
+    )
+    assert draft_payload["tier0_count"] == 1
+    assert draft_payload["candidates"][0]["fidelity_tier"] == 0
+    assert draft_payload["candidates"][1]["fidelity_tier"] == 2
+
+    # MCP check_skeleton_draft(..., strict_alerts=True) hard-blocks citation swap & modality drift
+    bad_skel_str = (
+        "[ROLE] derivation\n"
+        "[POINTS]\n"
+        r"- [rigor: proof] The operator $V$ intertwines $\pi_1$ and $\pi_2$~\cite[Prop.~1.18]{fannes1992}." "\n"
+        r"- [rigor: proof] The boundary phase $\theta$ no longer cancels~\cite[Thm.~1.5]{bratteli1987}." "\n"
+    )
+    skel_strict_res = json.loads(
+        await server.tools["check_skeleton_draft"](
+            original=orig,
+            skeleton=bad_skel_str,
+            rules_path=str(rules_file),
+            strict_alerts=True,
+        )
+    )
+    assert skel_strict_res["passed"] is False
+    assert "high_drift_alert:NEGATION_SHIFT" in skel_strict_res["hard_errors"]
+    assert "high_drift_alert:ENTITY_BINDING_SHIFT" in skel_strict_res["hard_errors"]
+
+    # CLI check-skeleton --strict-alerts exits 2 on bad skeleton and 0 on faithful skeleton;
+    # CLI inspect-locks --no-json surfaces builtin_guarded_predicates
+    orig_f = tmp_path / "dense_orig.tex"
+    orig_f.write_text(orig, encoding="utf-8")
+    bad_skel_f = tmp_path / "dense_bad_skel.txt"
+    bad_skel_f.write_text(bad_skel_str, encoding="utf-8")
+    good_skel_f = tmp_path / "dense_good_skel.txt"
+    good_skel_f.write_text(
+        "[ROLE] derivation\n"
+        "[POINTS]\n"
+        r"- [rigor: proof] The operator $V$ intertwines $\pi_1$ and $\pi_2$~\cite[Thm.~1.5]{bratteli1987}." "\n"
+        r"- [rigor: proof] The boundary phase $\theta$ does not necessarily cancel~\cite[Prop.~1.18]{fannes1992}." "\n",
+        encoding="utf-8",
+    )
+    res_strict_bad = runner.invoke(
+        app,
+        ["check-skeleton", "-o", str(orig_f), "-s", str(bad_skel_f), "--strict-alerts", "--no-json"],
+    )
+    assert res_strict_bad.exit_code == 2, res_strict_bad.output
+    assert "high_drift_alert:ENTITY_BINDING_SHIFT" in res_strict_bad.output
+
+    res_strict_ok = runner.invoke(
+        app,
+        ["check-skeleton", "-o", str(orig_f), "-s", str(good_skel_f), "--strict-alerts"],
+    )
+    assert res_strict_ok.exit_code == 0, res_strict_ok.output
+
+    res_locks_human = runner.invoke(app, ["inspect-locks", str(orig_f), "--no-json"])
+    assert res_locks_human.exit_code == 0, res_locks_human.output
+    assert "builtin_guarded_predicates" in res_locks_human.output
+    assert "cancellation_weakened" in res_locks_human.output
+
+
+
 

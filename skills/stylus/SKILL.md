@@ -136,9 +136,10 @@ Audit and prune the raw source paragraph **before** Skeleton IR locking:
    [LOCKED_TERMS]
    - (optional supplement to inline [[...]] markers)
    ```
-   - Wrap exact proper nouns/qualifiers outside `$...$` in `[[...]]` or `[LOCKED_TERMS]`; `--auto-lock-premises` (`True`) locks mandatory premises (`multiplicity-free`, `variational`, `upper bound`, `whenever`, etc.); `canonical_glossary` / `approved_rephrases` keys feed `forbidden_terms`.
+   - Wrap exact proper nouns/qualifiers outside `$...$` in `[[...]]` or `[LOCKED_TERMS]`; `--auto-lock-premises` (`True`) locks mandatory modality & algebraic qualifiers (`need not`/`may fail to`, `irreducible`, `faithful`, `primitive`, `injective`, `quasi-equivalent`, `factors through`, `extends uniquely to`, `multiplicity-free`, `variational`, `whenever`, etc.) while keeping legal inflection/voice & weak-modality paraphrases (`need not` ↔ `does not necessarily`) zero-FP. Define reusable project-wide `locked_terms` & inflection-safe `locked_predicates` (with optional `forbid_substitutes`) in `.asr-rules.yaml`, and preview active locks/citation bindings with **`stylus inspect-locks draft.tex`**.
+   - **Dense multi-citation proof hygiene:** Keep every `\cite[...]{...}` / `\ref{...}` tightly bound to its exact atomic claim inside `[POINTS]`—**never** float citations into `[CONDITIONS]` or merge distinct cited claims into one bullet. Split ultra-dense multi-citation proof blocks by logical sub-steps before drafting; `check-skeleton --strict-alerts` and `draft`/`audit --strict-alerts` hard-block cross-sentence/intra-sentence citation swaps, detachment & sliding (`ENTITY_BINDING_SHIFT`).
    - *(Optional PhysAnchor)* `stylus from-physanchor path/to/physanchor.toml [--eval-json frontier.json] --nodes <IDS> --role <role>` (exit `4` blocks `REFUTED` nodes).
-3. **MANDATORY Step-1 Gate:** `stylus check-skeleton -o draft.tex -s skeleton.txt` / `check_skeleton_draft(...)` *(exit `2` on fail; returns `density_assessment` + `suggested_split`)*.
+3. **MANDATORY Step-1 Gate:** `stylus check-skeleton -o draft.tex -s skeleton.txt [--strict-alerts]` / `check_skeleton_draft(..., strict_alerts=True)` *(exit `2` on fail; returns `density_assessment` + `suggested_split`; use `--strict-alerts` on dense proofs to block modality/predicate/citation drift before drafting)*.
 
 ### Step 2: Drafting, Batch SM & Fluency-Guided Selection
 
@@ -150,7 +151,7 @@ Audit and prune the raw source paragraph **before** Skeleton IR locking:
 
 Compare **Phase-1.5-clean original** vs candidate (**re-run after any repair**; MCP defaults `strict_alerts=True`):
 - `stylus audit -o draft.tex -t cand.tex [-s skeleton.txt] --style <prl|prb_prx> [--strict-alerts]` / `audit_latex_rewrite(...)`.
-- **Accept ONLY when:** `hard_passed: true` & `fidelity_passed: true`, zero high-risk `drift_alerts` (14 classes in [references/cli_mcp_reference.md](references/cli_mcp_reference.md)), `claim_checklist` **100% `ENTAILED`**, and advisory `mentor_lint` (`mentor_lint_draft`) reviewed. *(In `physanchor_full` mode, run `physanchor lint && physanchor coverage`.)*
+- **Accept ONLY when:** `hard_passed: true` & `fidelity_passed: true`, zero high-risk `drift_alerts` (14 classes in [references/cli_mcp_reference.md](references/cli_mcp_reference.md), incl. weak-vs-strong `NEGATION_SHIFT`, precision-verb `CONCEPT_SUBSTITUTION`, algebraic `DROPPED_CONDITION`, project `MISSING_LOCKED_TERM`, and citation/ref `ENTITY_BINDING_SHIFT`), `claim_checklist` **100% `ENTAILED`** (explicitly verifying modality, math verbs, and citation-to-claim binding), and advisory `mentor_lint` (`mentor_lint_draft`) reviewed. *(In `physanchor_full` mode, run `physanchor lint && physanchor coverage`.)*
 
 ### Step 4: Post-Draft Context Refresh, Glossary Deduplication, `skim_view` & Compile Gate
 
@@ -173,6 +174,7 @@ Compare **Phase-1.5-clean original** vs candidate (**re-run after any repair**; 
 | Phase 1B / Loop | `stylus render-pages main.pdf --out dir` | `render_pdf_for_visual_review` |
 | Phase 2 PhysAnchor | `stylus from-physanchor <toml> --nodes ...` | `physanchor_to_skeleton` |
 | Phase 2 Step 1 | `stylus check-skeleton -o <orig> -s <skel>` | `check_skeleton_draft` |
+| Lock Preview | `stylus inspect-locks [FILE] [--rules ...]` | *(CLI lock, built-in verb & cite-binding preview)* |
 | Phase 2 Step 2 | `stylus draft -s <prl\|prb_prx> -i <skel>` | `draft_latex_paragraph` |
 | Phase 2 Redraft | `stylus redraft -i <skel> --missing-premise "..."` | `redraft_latex_paragraph` |
 | Phase 2 Batch SM | `stylus draft-batch -i items.json [--style prb_prx]` | `draft_latex_batch` |

@@ -1877,6 +1877,116 @@ Returning directly to $\alpha$, $\beta$, $\gamma$, $\delta$, $\epsilon$, and $\z
     assert third_alert["reintroduced_symbols_count"] == 6
 
 
+def test_project_rules_locked_terms_and_locked_predicates_context_and_source_scoping(
+    tmp_path: Path,
+) -> None:
+    from asr.postprocess import match_locked_predicates, select_active_project_locks
+
+    rules_file = tmp_path / ".asr-rules.yaml"
+    rules_file.write_text(
+        """
+locked_terms:
+  - "quasi-equivalent"
+  - "split property"
+locked_predicates:
+  - term: "factors through"
+    forms: ["factorization through"]
+    forbid_substitutes: ["depends on", "passes through"]
+  - "commutes with"
+  - term: "intertwines"
+    forbid_substitutes: ["connects"]
+""",
+        encoding="utf-8",
+    )
+    rules = load_project_rules(rules_file)
+    assert rules.locked_terms == ["quasi-equivalent", "split property"]
+    assert [p["term"] for p in rules.locked_predicates] == [
+        "factors through",
+        "commutes with",
+        "intertwines",
+    ]
+    assert rules.locked_predicates[0]["forbid_substitutes"] == ["depends on", "passes through"]
+
+    # Mapping shorthand also parses cleanly
+    map_rules_file = tmp_path / "map_rules.yaml"
+    map_rules_file.write_text(
+        """
+locked_predicates:
+  "factors through":
+    forms: ["factorization through"]
+    forbid_substitutes: ["depends on"]
+  "extends uniquely to": ["maps to", "induces"]
+""",
+        encoding="utf-8",
+    )
+    map_rules = load_project_rules(map_rules_file)
+    assert [p["term"] for p in map_rules.locked_predicates] == [
+        "factors through",
+        "extends uniquely to",
+    ]
+    assert map_rules.locked_predicates[1]["forbid_substitutes"] == ["maps to", "induces"]
+
+    # Invalid locked_predicates schema raises ValueError
+    bad_rules_file = tmp_path / "bad_rules.yaml"
+    bad_rules_file.write_text("locked_predicates: 123\n", encoding="utf-8")
+    with pytest.raises(ValueError, match="locked_predicates"):
+        load_project_rules(bad_rules_file)
+
+    # Round-trip through scan_paper -> build_paper_context -> save/load -> merge_rules_and_context
+    main_tex = tmp_path / "main.tex"
+    main_tex.write_text(
+        r"""
+\documentclass[aps,prl]{revtex4-2}
+\begin{document}
+\section{Setup}
+The representation $\pi_\omega$ is quasi-equivalent to $\pi_0$ and factors through $\mathcal{A}/\mathcal{I}$.
+\end{document}
+""",
+        encoding="utf-8",
+    )
+    scan_rep, eff_rules = scan_paper(main_tex, rules_path=rules_file)
+    ctx = scan_rep.build_paper_context(eff_rules)
+    ctx_path = tmp_path / "paper_context.json"
+    save_paper_context(ctx, ctx_path)
+    reloaded = load_paper_context(ctx_path)
+    assert reloaded.locked_terms == ["quasi-equivalent", "split property"]
+    assert [p["term"] for p in reloaded.locked_predicates] == [
+        "factors through",
+        "commutes with",
+        "intertwines",
+    ]
+    merged_rules, _, _ = merge_rules_and_context(context=reloaded)
+    assert merged_rules is not None
+    assert merged_rules.locked_terms == ["quasi-equivalent", "split property"]
+
+    # Source-scoped activation: unrelated paragraph activates 0 project locks -> 0 FP!
+    unrelated_src = "We compute the ground-state energy $E_0$ on a finite chain of $L$ sites."
+    unrelated_cand = "The ground-state energy $E_0$ is evaluated on a finite chain of $L$ sites."
+    assert select_active_project_locks(unrelated_src, rules) == ([], [])
+    rep_unrel = audit_draft(unrelated_src, unrelated_cand, rules=rules, strict_alerts=True)
+    assert rep_unrel.fidelity_passed is True
+    assert rep_unrel.hard_passed is True
+    assert rep_unrel.locked_terms == []
+
+    # Active paragraph: inflection-safe matching passes (`intertwines` -> `intertwining`), custom forbid_substitutes catches swap!
+    active_src = r"The map $V$ intertwines $\pi_1$ and $\pi_2$ while preserving the split property."
+    active_inflected = r"Intertwining $\pi_1$ and $\pi_2$, the map $V$ preserves the split property."
+    active_bad_sub = r"The map $V$ connects $\pi_1$ and $\pi_2$ while preserving the split property."
+    matched_p, missing_p = match_locked_predicates(active_inflected, rules.locked_predicates[2:3])
+    assert matched_p and not missing_p
+    rep_ok = audit_draft(active_src, active_inflected, rules=rules, strict_alerts=True)
+    assert rep_ok.fidelity_passed is True
+    assert rep_ok.hard_passed is True
+
+    rep_bad = audit_draft(active_src, active_bad_sub, rules=rules, strict_alerts=True)
+    codes_bad = {a.code for a in rep_bad.drift_alerts if a.severity == "high"}
+    assert "MISSING_LOCKED_TERM" in codes_bad
+    assert "CONCEPT_SUBSTITUTION" in codes_bad
+    assert rep_bad.fidelity_passed is False
+    assert rep_bad.hard_passed is False
+
+
+
 
 
 

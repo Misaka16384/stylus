@@ -17,7 +17,7 @@ from pydantic import ValidationError
 
 from asr import __version__
 from asr import colab as asr_colab
-from asr.audit import audit_draft, check_skeleton_drift
+from asr.audit import audit_draft, check_skeleton_drift, inspect_text_locks
 from asr.backend import (
     SERVE_PRESETS,
     SERVE_SHELLS,
@@ -722,6 +722,12 @@ def _run_draft(
     skeleton, _ = extract_skeleton_weights(skeleton_raw, drop_cut_candidates=False)
     original_text = _read_text(original_file) if original_file is not None else None
     eff_forbidden = _merge_forbidden_terms(forbidden_terms, loaded_rules, loaded_ctx)
+    eff_rules_for_draft: Optional[ProjectRules] = None
+    if loaded_rules is not None or loaded_ctx is not None:
+        eff_rules_for_draft, _, _ = merge_rules_and_context(
+            rules=loaded_rules,
+            context=loaded_ctx,
+        )
     try:
         result = asyncio.run(
             draft_paragraph(
@@ -743,6 +749,7 @@ def _run_draft(
                 adaptive_waves=adaptive_waves,
                 auto_redraft=auto_redraft,
                 prev_paragraph=resolved_prev,
+                rules=eff_rules_for_draft,
             )
         )
     except httpx.ConnectError:
@@ -1447,6 +1454,13 @@ def check_skeleton_cmd(
             help="Escalate unprunable skeleton cognitive overload into a hard error (exit 2).",
         ),
     ] = False,
+    strict_alerts: Annotated[
+        bool,
+        typer.Option(
+            "--strict-alerts/--no-strict-alerts",
+            help="Escalate high-severity drift alerts (modality shift, precision-verb swap, citation/ref misbinding, missing project locks) into hard errors (exit 2).",
+        ),
+    ] = False,
     context_path: Annotated[
         Optional[Path],
         typer.Option("--context", help="Optional paper_context.json from `stylus scan-paper --export-context`."),
@@ -1489,6 +1503,7 @@ def check_skeleton_cmd(
         context=loaded_ctx,
         profile=profile,
         strict_density=strict_density,
+        strict_alerts=strict_alerts,
     )
     if as_json:
         typer.echo(json.dumps(report.to_dict(), indent=2, ensure_ascii=False))
@@ -1503,12 +1518,18 @@ def check_skeleton_cmd(
             typer.echo("hard errors:")
             for err in report.hard_errors:
                 typer.echo(f"  - {err}")
+        if report.locked_terms:
+            typer.echo(f"locked_terms: {', '.join(report.locked_terms)}")
         if report.warnings:
             typer.echo(f"warnings: {', '.join(report.warnings)}")
         if report.drift_alerts:
             typer.echo(f"drift alerts ({len(report.drift_alerts)}):")
             for alert in report.drift_alerts:
                 typer.echo(f"  - [{alert.severity.upper()}] {alert.code}: {alert.detail}")
+                if alert.original_matches or alert.candidate_matches:
+                    orig_s = ", ".join(alert.original_matches[:6]) or "none"
+                    cand_s = ", ".join(alert.candidate_matches[:6]) or "none"
+                    typer.echo(f"      orig=[{orig_s}] -> cand=[{cand_s}]")
         da = report.density_assessment
         if da:
             reasons = da.get("overload_reasons") or []
@@ -1841,6 +1862,12 @@ def redraft_cmd(
     skeleton, _ = extract_skeleton_weights(skeleton_raw, drop_cut_candidates=False)
     original_text = _read_text(original_file) if original_file is not None else None
     eff_forbidden = _merge_forbidden_terms(forbidden_terms, loaded_rules, loaded_ctx)
+    eff_rules_for_redraft: Optional[ProjectRules] = None
+    if loaded_rules is not None or loaded_ctx is not None:
+        eff_rules_for_redraft, _, _ = merge_rules_and_context(
+            rules=loaded_rules,
+            context=loaded_ctx,
+        )
     try:
         result = asyncio.run(
             redraft_paragraph(
@@ -1858,6 +1885,7 @@ def redraft_cmd(
                 mix=mix,
                 top_k=top_k,
                 prev_paragraph=resolved_prev,
+                rules=eff_rules_for_redraft,
             )
         )
     except httpx.ConnectError:
@@ -2021,6 +2049,12 @@ def draft_batch_cmd(
 
     items = _parse_batch_items_file(input_file, cfg)
     eff_forbidden = _merge_forbidden_terms(None, loaded_rules, loaded_ctx)
+    eff_rules_for_batch: Optional[ProjectRules] = None
+    if loaded_rules is not None or loaded_ctx is not None:
+        eff_rules_for_batch, _, _ = merge_rules_and_context(
+            rules=loaded_rules,
+            context=loaded_ctx,
+        )
 
     try:
         result = asyncio.run(
@@ -2036,6 +2070,7 @@ def draft_batch_cmd(
                 auto_redraft=auto_redraft,
                 mask_numbers=mask_numbers,
                 forbidden_terms=eff_forbidden,
+                rules=eff_rules_for_batch,
             )
         )
     except httpx.ConnectError:
@@ -2149,7 +2184,7 @@ def audit_cmd(
         typer.Option("--json/--no-json", help="Emit JSON report (default) or compact human-readable summary."),
     ] = True,
 ) -> None:
-    """Run deterministic cross-step audit (Original <-> Candidate) with entity conservation, locked terms, 13 drift alert classes, density comparison, fidelity_passed, mentor lint, and claim checklist."""
+    """Run deterministic cross-step audit (Original <-> Candidate) with entity conservation, locked terms, 14 drift alert classes, density comparison, fidelity_passed, mentor lint, and claim checklist."""
     if profile.strip().lower() not in VALID_LINT_PROFILES:
         typer.echo(
             f"Error: invalid --profile '{profile}'. Expected one of: auto, prl_main, sm_appendix.",
@@ -2221,6 +2256,10 @@ def audit_cmd(
             typer.echo(f"drift alerts ({len(report.drift_alerts)}):")
             for alert in report.drift_alerts:
                 typer.echo(f"  - [{alert.severity.upper()}] {alert.code}: {alert.detail}")
+                if alert.original_matches or alert.candidate_matches:
+                    orig_s = ", ".join(alert.original_matches[:6]) or "none"
+                    cand_s = ", ".join(alert.candidate_matches[:6]) or "none"
+                    typer.echo(f"      orig=[{orig_s}] -> cand=[{cand_s}]")
         else:
             typer.echo("drift alerts: none")
         ent_parts = [
@@ -2278,6 +2317,85 @@ def audit_cmd(
 
     if not report.hard_passed or (strict_alerts and has_high_alert):
         raise typer.Exit(code=2)
+
+
+@app.command("inspect-locks", rich_help_panel=PANEL_DRAFT)
+def inspect_locks_cmd(
+    input_file: Annotated[
+        Optional[Path],
+        typer.Argument(help="Input LaTeX paragraph or Skeleton IR file (omit or '-' for stdin)."),
+    ] = None,
+    context_path: Annotated[
+        Optional[Path],
+        typer.Option("--context", help="Optional paper_context.json from `stylus scan-paper --export-context`."),
+    ] = None,
+    rules_path: Annotated[
+        Optional[Path],
+        typer.Option("--rules", help="Optional .asr-rules.yaml project rulebook (auto-discovered upward if omitted)."),
+    ] = None,
+    mask_numbers: Annotated[
+        bool,
+        typer.Option("--mask-numbers/--no-mask-numbers", help="Include numeric anchors when tracking citation/ref claim bindings."),
+    ] = True,
+    as_json: Annotated[
+        bool,
+        typer.Option("--json/--no-json", help="Emit JSON report (default) or concise human-readable summary."),
+    ] = True,
+) -> None:
+    """Inspect active explicit locks (`[[...]]`/`[LOCKED_TERMS]`), `.asr-rules.yaml` `locked_terms`/`locked_predicates`, auto-locked mandatory premises (modality & algebraic qualifiers), and tracked citation/ref claim bindings."""
+    text = _read_text(input_file)
+    loaded_rules, loaded_ctx = _load_optional_rules_and_context(
+        rules_path,
+        context_path,
+        auto_discover_from=input_file,
+    )
+    info = inspect_text_locks(
+        text,
+        rules=loaded_rules,
+        context=loaded_ctx,
+        mask_numbers=mask_numbers,
+    )
+    if as_json:
+        typer.echo(json.dumps(info, indent=2, ensure_ascii=False))
+        return
+
+    typer.echo(f"rules: {info.get('rules_path') or 'universal defaults only'}")
+    exp_terms = info.get("explicit_locked_terms") or []
+    proj_terms = info.get("project_locked_terms") or []
+    proj_preds = info.get("project_locked_predicates") or []
+    typer.echo(f"explicit_locked_terms: {', '.join(exp_terms) if exp_terms else 'none'}")
+    typer.echo(f"project_locked_terms (active): {', '.join(proj_terms) if proj_terms else 'none'}")
+    if proj_preds:
+        typer.echo(f"project_locked_predicates (active, {len(proj_preds)}):")
+        for pred in proj_preds:
+            term = pred.get("term", "")
+            forbid = pred.get("forbid_substitutes") or []
+            forbid_s = f" | forbid=[{', '.join(forbid)}]" if forbid else ""
+            typer.echo(f"  - {term}{forbid_s}")
+    else:
+        typer.echo("project_locked_predicates (active): none")
+    builtin_preds = info.get("builtin_guarded_predicates") or []
+    if builtin_preds:
+        typer.echo(f"builtin_guarded_predicates ({len(builtin_preds)}):")
+        for bp in builtin_preds:
+            matches = ", ".join(bp.get("matches") or [])
+            typer.echo(f"  - {bp.get('rule', '')}: {matches}")
+    else:
+        typer.echo("builtin_guarded_predicates: none")
+    mp = info.get("mandatory_premises") or {}
+    for key in ("prose_qualifiers", "math_conditions", "math_qualifiers"):
+        vals = mp.get(key) or []
+        typer.echo(f"mandatory.{key} ({len(vals)}): {', '.join(vals) if vals else 'none'}")
+    refs = info.get("tracked_citations_and_refs") or []
+    if refs:
+        typer.echo(f"tracked_citations_and_refs ({len(refs)}):")
+        for r in refs:
+            anchors = ", ".join(r.get("clause_math_anchors") or []) or "prose-only"
+            typer.echo(
+                f"  - clause #{r.get('clause_index')}: {r.get('id')} ({r.get('surface')}) | math=[{anchors}]"
+            )
+    else:
+        typer.echo("tracked_citations_and_refs: none")
 
 
 @app.command("lint", rich_help_panel=PANEL_DRAFT)

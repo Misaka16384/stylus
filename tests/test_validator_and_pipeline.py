@@ -1489,6 +1489,154 @@ async def test_draft_batch_slot_throttling_and_dynamic_llama_server_timeout() ->
     assert json.loads(json.dumps(resp_over.to_dict()))["concurrency"] == 2
 
 
+@pytest.mark.asyncio
+async def test_pipeline_modality_predicates_project_locks_and_citation_binding_tiering() -> None:
+    from asr.rules import ProjectRules
+
+    cfg = load_config()
+    rules = ProjectRules(
+        locked_terms=["split property"],
+        locked_predicates=[
+            {
+                "term": "factors through",
+                "forms": ["factorization through"],
+                "forbid_substitutes": ["depends on"],
+            },
+            {
+                "term": "intertwines",
+                "forms": [],
+                "forbid_substitutes": ["connects"],
+            },
+        ],
+    )
+    orig = (
+        r"The local map $\phi$ factors through $\mathcal{A}/\mathcal{I}$~\cite[Thm.~1.5]{bratteli1987}, "
+        r"and the boundary phase $\theta$ need not cancel~\cite[Prop.~1.18]{fannes1992}."
+    )
+    skel = (
+        "[ROLE] derivation\n"
+        "[POINTS]\n"
+        r"- [rigor: proof] The local map $\phi$ factors through $\mathcal{A}/\mathcal{I}$~\cite[Thm.~1.5]{bratteli1987}." "\n"
+        r"- [rigor: proof] The boundary phase $\theta$ need not cancel~\cite[Prop.~1.18]{fannes1992}." "\n"
+    )
+    # Placeholders in `mask_text(skel)`:
+    # <MATH_1> = $\phi$, <MATH_2> = $\mathcal{A}/\mathcal{I}$, <CITE_1> = \cite[Thm.~1.5]{bratteli1987},
+    # <MATH_3> = $\theta$, <CITE_2> = \cite[Prop.~1.18]{fannes1992}
+    cand_bad_modality = (
+        "The local map <MATH_1> factors through <MATH_2>~<CITE_1>, "
+        "and the boundary phase <MATH_3> no longer cancels~<CITE_2>."
+    )
+    cand_bad_cite_swap = (
+        "The local map <MATH_1> factors through <MATH_2>~<CITE_2>, "
+        "and the boundary phase <MATH_3> need not cancel~<CITE_1>."
+    )
+    cand_bad_predicate = (
+        "The local map <MATH_1> depends on <MATH_2>~<CITE_1>, "
+        "and the boundary phase <MATH_3> need not cancel~<CITE_2>."
+    )
+    cand_good_tier0 = (
+        "The boundary phase <MATH_3> does not necessarily cancel~<CITE_2>, "
+        "while the local map <MATH_1> admits a factorization through <MATH_2>~<CITE_1>."
+    )
+
+    backend = MockBackend(
+        [cand_bad_modality, cand_bad_cite_swap, cand_bad_predicate, cand_good_tier0]
+    )
+    resp = await draft_paragraph(
+        skel,
+        "prl",
+        cfg,
+        backend=backend,
+        n=4,
+        original=orig,
+        rules=rules,
+        auto_redraft=False,
+    )
+    assert resp.tier0_count == 1
+    assert len(resp.candidates) == 4
+    # Faithful Tier-0 candidate (reordered clauses + legal weak paraphrase + inflected predicate) ranks #1!
+    assert resp.candidates[0].fidelity_tier == 0
+    assert resp.candidates[0].needs_redraft is False
+    assert "does not necessarily cancel" in resp.candidates[0].unmasked_text
+
+    # The 3 defective candidates are all demoted to Tier 2 with distinct drift alerts
+    tier2_codes = [
+        {a["code"] for a in c.drift_alerts if a["severity"] == "high"}
+        for c in resp.candidates[1:]
+    ]
+    assert all(c.fidelity_tier == 2 and c.needs_redraft for c in resp.candidates[1:])
+    assert any("NEGATION_SHIFT" in codes for codes in tier2_codes)
+    assert any("ENTITY_BINDING_SHIFT" in codes for codes in tier2_codes)
+    assert any("CONCEPT_SUBSTITUTION" in codes and "MISSING_LOCKED_TERM" in codes for codes in tier2_codes)
+
+    # Source-scoping control: unrelated skeleton with the SAME rules achieves Tier 0 (0 FP)!
+    unrel_skel = "[ROLE] result\n[POINTS]\n- [rigor: derivation] The gap $\\Delta$ scales linearly with $J$.\n"
+    unrel_cand = "The gap <MATH_1> scales linearly with <MATH_2>."
+    resp_unrel = await draft_paragraph(
+        unrel_skel,
+        "prl",
+        cfg,
+        backend=MockBackend([unrel_cand]),
+        n=1,
+        rules=rules,
+        auto_redraft=False,
+    )
+    assert resp_unrel.tier0_count == 1
+    assert resp_unrel.candidates[0].fidelity_tier == 0
+
+
+@pytest.mark.asyncio
+async def test_auto_redraft_and_inline_premises_preserve_weak_modality_and_inflections() -> None:
+    from asr.postprocess import expand_predicate_inflections, inline_missing_premises_into_skeleton
+
+    # 1. Equivalence-aware inlining: `need not` already satisfied by `does not necessarily` in [POINTS]
+    # must NOT append a garbage `- [rigor: context] Specifically, need not.` bullet!
+    skel_equiv = (
+        "[ROLE] derivation\n"
+        "[POINTS]\n"
+        "- [rigor: proof] The boundary phase $\\theta$ does not necessarily cancel on fixed points.\n"
+    )
+    assert inline_missing_premises_into_skeleton(skel_equiv, ["need not"]) == skel_equiv
+
+    # When genuinely absent from [POINTS], a bare weak-negation cue is formatted grammatically
+    skel_absent = "[ROLE] derivation\n[POINTS]\n- [rigor: proof] The boundary phase $\\theta$ cancels.\n"
+    inlined_absent = inline_missing_premises_into_skeleton(skel_absent, ["need not"])
+    assert "Specifically, need not" not in inlined_absent
+    assert "The relation need not hold." in inlined_absent
+
+    # End-to-end auto_redraft Round 2 prompt stays uncorrupted when Round 1 drifts modality
+    cfg = load_config()
+    orig = r"The boundary phase $\theta$ need not cancel on fixed points."
+    be = MockBackend(["The boundary phase <MATH_1> no longer cancels on fixed points."])
+    resp = await draft_paragraph(
+        skel_equiv,
+        "prl",
+        cfg,
+        backend=be,
+        n=1,
+        original=orig,
+        auto_redraft=True,
+        max_redraft_rounds=1,
+    )
+    assert resp.redraft_rounds_run == 1
+    assert len(be.calls) == 2
+    assert "Specifically, need not" not in str(be.calls[1]["prompt"])
+
+    # 2. English verb inflection fixes (`-ses`, irregular physics verbs, adverb reordering, active/passive)
+    assert {"decomposed", "decomposing"} <= set(expand_predicate_inflections("decomposes"))
+    assert {"imposed", "imposing"} <= set(expand_predicate_inflections("imposes"))
+    assert {"went through", "going through"} <= set(expand_predicate_inflections("goes through"))
+    assert {"lying in", "lay in"} <= set(expand_predicate_inflections("lies in"))
+    assert {"led to", "leading to"} <= set(expand_predicate_inflections("leads to"))
+    assert {"broken", "broke"} <= set(expand_predicate_inflections("breaks"))
+    assert {"bound", "binding"} <= set(expand_predicate_inflections("binds"))
+    assert {"embedded", "embedding"} <= set(expand_predicate_inflections("embeds"))
+    assert {"proven", "proved"} <= set(expand_predicate_inflections("proves"))
+    assert {"uniquely extends to", "unique extension to"} <= set(expand_predicate_inflections("extends uniquely to"))
+    assert {"implements", "implementing"} <= set(expand_predicate_inflections("implemented by"))
+
+
+
 
 
 

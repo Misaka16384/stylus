@@ -22,8 +22,10 @@ from asr.audit import (
     compute_audit_density_comparison,
     evaluate_candidate_drift,
     extract_mandatory_premises,
+    inspect_text_locks,
 )
 from asr.config import ValidationConfig
+from asr.rules import ProjectRules
 from asr.density_remediation import build_density_remediation
 from asr.env import EnvReport, _detect_hardware_backend_hint, detect_environment
 from asr.masker import mask_text
@@ -2278,6 +2280,554 @@ def test_p22_inert_prev_tokens_separated_from_sign_shift_with_dedicated_audit_er
     assert "SIGN_OR_BOUND_SHIFT" in codes_both
     assert "INERT_PREV_TOKEN_LEAK" in codes_both
     assert rep_both.hard_passed is False
+
+
+def test_weak_vs_strong_negation_modality_shift_and_zero_fp_paraphrases() -> None:
+    # 1. Weak -> strong and strong -> weak negation modality shifts MUST trigger HIGH NEGATION_SHIFT
+    shift_pairs = [
+        (
+            "Away from fixed points, the boundary phase $\\theta$ need not cancel.",
+            "Away from fixed points, the boundary phase $\\theta$ no longer cancels.",
+        ),
+        (
+            "Away from fixed points, the boundary phase $\\theta$ need not cancel.",
+            "Away from fixed points, the boundary phase $\\theta$ does not cancel.",
+        ),
+        (
+            "The twisted operators $U$ and $V$ may fail to commute on the finite ring.",
+            "The twisted operators $U$ and $V$ do not commute on the finite ring.",
+        ),
+        (
+            "The twisted operators $U$ and $V$ may fail to commute on the finite ring.",
+            "The twisted operators $U$ and $V$ fail to commute on the finite ring.",
+        ),
+        (
+            "Under open boundary conditions, the identity need not hold.",
+            "Under open boundary conditions, the identity no longer holds.",
+        ),
+        (
+            "The overlap matrix element $M_{ab}$ need not vanish in the broken phase.",
+            "The overlap matrix element $M_{ab}$ does not vanish in the broken phase.",
+        ),
+        (
+            "The overlap matrix element $M_{ab}$ need not vanish in the broken phase.",
+            "The overlap matrix element $M_{ab}$ is nonzero in the broken phase.",
+        ),
+        # Reverse direction (strong -> weak) must also be caught
+        (
+            "In the twisted sector, the boundary phase $\\theta$ no longer cancels.",
+            "In the twisted sector, the boundary phase $\\theta$ need not cancel.",
+        ),
+        (
+            "The operators $U$ and $V$ do not commute on the chain.",
+            "The operators $U$ and $V$ need not commute on the chain.",
+        ),
+    ]
+    for orig, cand in shift_pairs:
+        rep = audit_draft(orig, cand, strict_alerts=True)
+        assert any(
+            a.code == "NEGATION_SHIFT" and a.severity == "high" for a in rep.drift_alerts
+        ), f"Expected HIGH NEGATION_SHIFT for {orig!r} -> {cand!r}; got {rep.drift_alerts}"
+        assert rep.fidelity_passed is False
+        assert rep.hard_passed is False
+
+    # Mandatory premises must capture weak-negation modality and surface it in missing_premises
+    orig_weak = "Away from fixed points, the boundary phase $\\theta$ need not cancel."
+    mp = extract_mandatory_premises(orig_weak)
+    assert set(mp.keys()) == {"math_conditions", "math_qualifiers", "prose_qualifiers"}
+    assert any("need not" in q.lower() for q in mp["prose_qualifiers"])
+    rep_weak_drop = audit_draft(
+        orig_weak,
+        "Away from fixed points, the boundary phase $\\theta$ no longer cancels.",
+        strict_alerts=True,
+    )
+    assert any("need not" in p.lower() for p in rep_weak_drop.missing_premises)
+
+    # 2. Equivalent weak-modality paraphrases and strong-to-strong paraphrases -> ZERO FP
+    equiv_pairs = [
+        (
+            "Away from fixed points, the boundary phase $\\theta$ need not cancel.",
+            "Away from fixed points, the boundary phase $\\theta$ does not necessarily cancel.",
+        ),
+        (
+            "Away from fixed points, the boundary phase $\\theta$ need not cancel.",
+            "Away from fixed points, the boundary phase $\\theta$ may not cancel.",
+        ),
+        (
+            "Away from fixed points, the boundary phase $\\theta$ need not cancel.",
+            "Away from fixed points, the boundary phase $\\theta$ does not always cancel.",
+        ),
+        (
+            "Away from fixed points, the boundary phase $\\theta$ need not cancel.",
+            "Away from fixed points, the boundary phase $\\theta$ does not need to cancel.",
+        ),
+        (
+            "Away from fixed points, the boundary phase $\\theta$ need not cancel.",
+            "Away from fixed points, the boundary phase $\\theta$ may fail to cancel.",
+        ),
+        (
+            "The overlap matrix element $M_{ab}$ need not vanish in the broken phase.",
+            "The overlap matrix element $M_{ab}$ does not necessarily vanish in the broken phase.",
+        ),
+        (
+            "The overlap matrix element $M_{ab}$ need not vanish in the broken phase.",
+            "The overlap matrix element $M_{ab}$ may fail to vanish in the broken phase.",
+        ),
+        (
+            "In the twisted sector, the boundary phase $\\theta$ no longer cancels.",
+            "In the twisted sector, the boundary phase $\\theta$ does not cancel.",
+        ),
+        (
+            "The boundary phase $\\theta$ cancels at the symmetric point.",
+            "The boundary phase $\\theta$ undergoes cancellation at the symmetric point.",
+        ),
+    ]
+    for orig, cand in equiv_pairs:
+        rep = audit_draft(orig, cand, strict_alerts=True)
+        high_codes = [a.code for a in rep.drift_alerts if a.severity == "high"]
+        assert not high_codes, f"Unexpected high alerts {high_codes} for {orig!r} -> {cand!r}"
+        assert rep.fidelity_passed is True
+        assert rep.hard_passed is True
+        assert rep.missing_premises == []
+
+
+def test_dense_operator_algebra_proof_stress_faithful_rewrite_vs_semantic_drifts() -> None:
+    """Stress-test a ~260-word generic synthetic C*-algebraic / GNS / MPS proof paragraph."""
+    dense_orig = (
+        r"Consider a unital quasi-local algebra $\mathcal{A}$ equipped with a faithful normal state $\omega$ "
+        r"whose GNS representation $\pi_\omega$ is irreducible and has trivial center on the Hilbert space $\mathcal{H}$. "
+        r"Because the local transfer channel $\mathcal{E}$ is primitive and possesses a simple dominant eigenvalue $\lambda_0 = 1$, "
+        r"the injective MPS tensor $A$ has full-rank boundary environment $\rho_L$ and an invertible gauge map $X$. "
+        r"Moreover, the symmetry action $\alpha_g$ is implemented by a bounded unitary $U_g$ that commutes with the bulk Hamiltonian $H$, "
+        r"while the finite-rank boundary projection $P_\partial$ anticommutes with the parity operator $\Pi$ and annihilates the defect vector $\ket{v}$. "
+        r"By construction, the representation $\pi_\omega$ is quasi-equivalent to the reference representation $\pi_0$, "
+        r"and the local state homomorphism $\phi$ factors through the quotient algebra $\mathcal{A}/\mathcal{I}$ and extends uniquely to a normal state on $\mathcal{B}$. "
+        r"The cocycle identity forces the projective phase $\eta$ into a discrete class and fixes the winding index $k$, "
+        r"which excludes a trivial symmetric gapped phase and forbids any gapless edge mode under the bulk constraint. "
+        r"In turn, this algebraic obstruction guarantees an exact twofold degeneracy and implies that the dressed operators $W_j$ span the invariant subspace $\mathcal{V}$. "
+        r"As the block size $L$ grows, the truncated correlator $C_L$ converges to the thermodynamic value $C_\infty$, "
+        r"every local observable $O$ supported in the bulk satisfies the Lieb--Robinson bound while $U_g$ preserves the ground-state manifold, "
+        r"and away from fixed points the edge phase $\varphi$ need not cancel."
+    )
+
+    # 1. Faithful rewrite with legal inflections, voice/nominalization shifts, and equivalent weak modality -> 0 HIGH alerts!
+    dense_faithful = (
+        r"On a unital quasi-local algebra $\mathcal{A}$, let $\omega$ be a faithful normal state "
+        r"whose GNS representation $\pi_\omega$ exhibits irreducibility and a center that is trivial on $\mathcal{H}$. "
+        r"Since the local transfer channel $\mathcal{E}$ is primitive with a dominant eigenvalue $\lambda_0 = 1$ that is simple, "
+        r"injectivity of the MPS tensor $A$ yields a full-rank boundary environment $\rho_L$ and an invertible gauge map $X$. "
+        r"Furthermore, a bounded unitary $U_g$ implementing the symmetry action $\alpha_g$ commutes with the bulk Hamiltonian $H$, "
+        r"whereas the finite-rank boundary projection $P_\partial$ anticommutes with $\Pi$ and annihilates the defect vector $\ket{v}$. "
+        r"By construction, quasi-equivalence holds between $\pi_\omega$ and $\pi_0$, "
+        r"with the local state homomorphism $\phi$ factoring through the quotient algebra $\mathcal{A}/\mathcal{I}$ and admitting a unique extension to a normal state on $\mathcal{B}$. "
+        r"The projective phase $\eta$ is forced into a discrete class by the cocycle identity, with the winding index $k$ fixed by that relation; "
+        r"consequently, a trivial symmetric gapped phase is excluded and any gapless edge mode is forbidden under the bulk constraint. "
+        r"This algebraic obstruction guarantees an exact twofold degeneracy and implies that the invariant subspace $\mathcal{V}$ is spanned by the dressed operators $W_j$. "
+        r"With increasing block size $L$, the truncated correlator $C_L$ exhibits convergence to the thermodynamic value $C_\infty$, "
+        r"every local observable $O$ supported in the bulk obeys the Lieb--Robinson bound while the ground-state manifold is preserved by $U_g$, "
+        r"and away from fixed points the edge phase $\varphi$ does not necessarily cancel."
+    )
+
+    rep_ok = audit_draft(dense_orig, dense_faithful, strict_alerts=True)
+    high_ok = [a for a in rep_ok.drift_alerts if a.severity == "high"]
+    assert not high_ok, f"Unexpected high drift alerts on faithful dense proof rewrite: {high_ok}"
+    assert rep_ok.fidelity_passed is True
+    assert rep_ok.hard_passed is True
+    assert rep_ok.missing_premises == []
+
+    # 2. Individual real semantic downgrades/swaps on the SAME dense 260-word proof MUST all be caught!
+    verb_drifts = [
+        ("need not cancel", "no longer cancels", "NEGATION_SHIFT"),
+        ("factors through", "depends on", "CONCEPT_SUBSTITUTION"),
+        ("extends uniquely to", "maps to", "CONCEPT_SUBSTITUTION"),
+        ("is quasi-equivalent to", "is unitarily equivalent to", "CONCEPT_SUBSTITUTION"),
+        ("forces the projective phase", "favors the projective phase", "CONCEPT_SUBSTITUTION"),
+        ("fixes the winding index", "influences the winding index", "CONCEPT_SUBSTITUTION"),
+        ("excludes a trivial", "suppresses a trivial", "CONCEPT_SUBSTITUTION"),
+        ("forbids any gapless", "reduces any gapless", "CONCEPT_SUBSTITUTION"),
+        ("guarantees an exact", "suggests an exact", "CONCEPT_SUBSTITUTION"),
+        ("implies that the dressed", "supports that the dressed", "CONCEPT_SUBSTITUTION"),
+        ("span the invariant subspace", "lie in the invariant subspace", "CONCEPT_SUBSTITUTION"),
+        ("converges to the thermodynamic", "approaches the thermodynamic", "CONCEPT_SUBSTITUTION"),
+        ("commutes with the bulk Hamiltonian", "preserves the bulk Hamiltonian", "CONCEPT_SUBSTITUTION"),
+    ]
+    for old_frag, bad_frag, expected_code in verb_drifts:
+        assert old_frag in dense_orig, f"Test setup bug: {old_frag!r} not in dense_orig"
+        drifted = dense_orig.replace(old_frag, bad_frag, 1)
+        rep_bad = audit_draft(dense_orig, drifted, strict_alerts=True)
+        high_codes = {a.code for a in rep_bad.drift_alerts if a.severity == "high"}
+        assert expected_code in high_codes, (
+            f"Expected {expected_code} for {old_frag!r} -> {bad_frag!r}; got {rep_bad.drift_alerts}"
+        )
+        assert rep_bad.fidelity_passed is False
+        assert rep_bad.hard_passed is False
+
+    # 3. Dropping individual high-precision algebraic qualifiers on the dense proof MUST trigger HIGH DROPPED_CONDITION!
+    dropped_qualifiers = [
+        ("unital quasi-local", "quasi-local"),
+        ("faithful normal", "normal"),
+        ("is irreducible", "is nontrivial"),
+        ("has trivial center", "has small center"),
+        ("is primitive", "is positive"),
+        ("simple dominant eigenvalue", "leading dominant eigenvalue"),
+        ("injective MPS tensor", "uniform MPS tensor"),
+        ("full-rank boundary", "positive boundary"),
+        ("invertible gauge map", "smooth gauge map"),
+        ("bounded unitary", "local unitary"),
+        ("finite-rank boundary", "local boundary"),
+    ]
+    for old_frag, bad_frag in dropped_qualifiers:
+        assert old_frag in dense_orig
+        drifted = dense_orig.replace(old_frag, bad_frag, 1)
+        rep_q = audit_draft(dense_orig, drifted, strict_alerts=True)
+        high_codes = {a.code for a in rep_q.drift_alerts if a.severity == "high"}
+        assert "DROPPED_CONDITION" in high_codes, (
+            f"Expected DROPPED_CONDITION when dropping {old_frag!r} -> {bad_frag!r}; got {rep_q.drift_alerts}"
+        )
+        assert rep_q.fidelity_passed is False
+
+    # 4. Edge-case zero-FP controls: `simple example` (non-algebraic), `not invertible` <-> `non-invertible`, `fixed points`, `not bounded` -> `unbounded` (no DROPPED_CONDITION)
+    edge_ok_pairs = [
+        (
+            "We illustrate the construction with a simple example on $L$ sites.",
+            "We illustrate the construction with a concrete example on $L$ sites.",
+        ),
+        (
+            "The boundary map $X$ is not invertible on the infinite chain.",
+            "The boundary map $X$ is non-invertible on the infinite chain.",
+        ),
+        (
+            "Away from fixed points, the curvature $K$ varies smoothly and influences the phase.",
+            "Away from stationary points, the curvature $K$ varies smoothly and influences the phase.",
+        ),
+    ]
+    for orig, cand in edge_ok_pairs:
+        rep_e = audit_draft(orig, cand, strict_alerts=True)
+        high_codes = [a.code for a in rep_e.drift_alerts if a.severity == "high"]
+        assert not high_codes, f"Unexpected high alerts {high_codes} for {orig!r} -> {cand!r}"
+
+    rep_unbounded = audit_draft(
+        "The perturbation $V$ is not bounded on the infinite chain.",
+        "The perturbation $V$ is unbounded on the infinite chain.",
+    )
+    assert not any(a.code == "DROPPED_CONDITION" for a in rep_unbounded.drift_alerts)
+
+
+def test_citation_and_ref_claim_binding_swaps_slides_and_faithful_reordering() -> None:
+    # 1. Cross-sentence pinpoint citation swap (same BibTeX key, different theorem/proposition pinpoints!)
+    orig_multi = (
+        r"The pure translation-invariant state $\omega$ admits an irreducible GNS representation $\pi_\omega$ "
+        r"with trivial center~\cite[Thms.~1.5--1.6]{bratteli1987}. "
+        r"By injectivity of the transfer operator $\mathcal{E}$ in Eq.~\eqref{eq:transfer}, "
+        r"the boundary correlation length $\xi$ remains finite~\cite[Prop.~1.18]{bratteli1987}. "
+        r"Furthermore, the local splitting property yields the area law~\eqref{eq:area} for the entanglement entropy $S_A$~\cite[Thm.~2.3]{fannes1992}."
+    )
+
+    cand_cross_swap = (
+        r"The pure translation-invariant state $\omega$ admits an irreducible GNS representation $\pi_\omega$ "
+        r"with trivial center~\cite[Prop.~1.18]{bratteli1987}. "
+        r"By injectivity of the transfer operator $\mathcal{E}$ in Eq.~\eqref{eq:transfer}, "
+        r"the boundary correlation length $\xi$ remains finite~\cite[Thms.~1.5--1.6]{bratteli1987}. "
+        r"Furthermore, the local splitting property yields the area law~\eqref{eq:area} for the entanglement entropy $S_A$~\cite[Thm.~2.3]{fannes1992}."
+    )
+    rep_xswap = audit_draft(orig_multi, cand_cross_swap, strict_alerts=True)
+    assert any(a.code == "ENTITY_BINDING_SHIFT" and a.severity == "high" for a in rep_xswap.drift_alerts)
+    assert rep_xswap.fidelity_passed is False
+    assert rep_xswap.hard_passed is False
+
+    # 2. Cross-sentence \eqref swap
+    cand_ref_swap = (
+        r"The pure translation-invariant state $\omega$ admits an irreducible GNS representation $\pi_\omega$ "
+        r"with trivial center~\cite[Thms.~1.5--1.6]{bratteli1987}. "
+        r"By injectivity of the transfer operator $\mathcal{E}$ in Eq.~\eqref{eq:area}, "
+        r"the boundary correlation length $\xi$ remains finite~\cite[Prop.~1.18]{bratteli1987}. "
+        r"Furthermore, the local splitting property yields the area law~\eqref{eq:transfer} for the entanglement entropy $S_A$~\cite[Thm.~2.3]{fannes1992}."
+    )
+    rep_rswap = audit_draft(orig_multi, cand_ref_swap, strict_alerts=True)
+    assert any(a.code == "ENTITY_BINDING_SHIFT" and a.severity == "high" for a in rep_rswap.drift_alerts)
+    assert rep_rswap.fidelity_passed is False
+
+    # 3. Single citation sliding onto another sentence's claim
+    cand_slide = (
+        r"The pure translation-invariant state $\omega$ admits an irreducible GNS representation $\pi_\omega$ "
+        r"with trivial center. "
+        r"By injectivity of the transfer operator $\mathcal{E}$ in Eq.~\eqref{eq:transfer}, "
+        r"the boundary correlation length $\xi$ remains finite~\cite[Thms.~1.5--1.6]{bratteli1987}~\cite[Prop.~1.18]{bratteli1987}. "
+        r"Furthermore, the local splitting property yields the area law~\eqref{eq:area} for the entanglement entropy $S_A$~\cite[Thm.~2.3]{fannes1992}."
+    )
+    rep_slide = audit_draft(orig_multi, cand_slide, strict_alerts=True)
+    assert any(a.code == "ENTITY_BINDING_SHIFT" and a.severity == "high" for a in rep_slide.drift_alerts)
+    assert rep_slide.fidelity_passed is False
+
+    # 4. Intra-sentence two-citation swap (both `, and` and comma-separated clause pair)
+    orig_intra_and = (
+        r"The GNS representation $\pi_\omega$ is irreducible~\cite[Thm.~1.5]{bratteli1987}, "
+        r"and the transfer operator $\mathcal{E}$ is primitive~\cite[Prop.~1.18]{fannes1992}."
+    )
+    cand_intra_and_swap = (
+        r"The GNS representation $\pi_\omega$ is irreducible~\cite[Prop.~1.18]{fannes1992}, "
+        r"and the transfer operator $\mathcal{E}$ is primitive~\cite[Thm.~1.5]{bratteli1987}."
+    )
+    rep_intra_and = audit_draft(orig_intra_and, cand_intra_and_swap, strict_alerts=True)
+    assert any(a.code == "ENTITY_BINDING_SHIFT" and a.severity == "high" for a in rep_intra_and.drift_alerts)
+    assert rep_intra_and.fidelity_passed is False
+
+    orig_intra_comma = (
+        r"From the injectivity of the tensor $A$~\cite[Thm.~1.5]{bratteli1987}, "
+        r"the transfer operator $\mathcal{E}$ is primitive~\cite[Prop.~1.18]{fannes1992}."
+    )
+    cand_intra_comma_swap = (
+        r"From the injectivity of the tensor $A$~\cite[Prop.~1.18]{fannes1992}, "
+        r"the transfer operator $\mathcal{E}$ is primitive~\cite[Thm.~1.5]{bratteli1987}."
+    )
+    rep_intra_comma = audit_draft(orig_intra_comma, cand_intra_comma_swap, strict_alerts=True)
+    assert any(a.code == "ENTITY_BINDING_SHIFT" and a.severity == "high" for a in rep_intra_comma.drift_alerts)
+
+    # 5. Intra-sentence single citation sliding from clause A onto clause B
+    orig_intra_slide = (
+        r"The GNS representation $\pi_\omega$ is irreducible~\cite[Thm.~1.5]{bratteli1987}, "
+        r"and the transfer operator $\mathcal{E}$ has spectral gap $\Delta > 0$."
+    )
+    cand_intra_slide = (
+        r"The GNS representation $\pi_\omega$ is irreducible, "
+        r"and the transfer operator $\mathcal{E}$ has spectral gap $\Delta > 0$~\cite[Thm.~1.5]{bratteli1987}."
+    )
+    rep_islide = audit_draft(orig_intra_slide, cand_intra_slide, strict_alerts=True)
+    assert any(a.code == "ENTITY_BINDING_SHIFT" and a.severity == "high" for a in rep_islide.drift_alerts)
+
+    # 6. Skeleton-to-prose (`evaluate_candidate_drift`) and Original-to-skeleton (`check_skeleton_drift`) catch swaps too!
+    skel_ok = (
+        "[ROLE] derivation\n"
+        "[POINTS]\n"
+        r"- [rigor: proof] The GNS representation $\pi_\omega$ is irreducible~\cite[Thm.~1.5]{bratteli1987}." "\n"
+        r"- [rigor: proof] The transfer operator $\mathcal{E}$ is primitive~\cite[Prop.~1.18]{fannes1992}." "\n"
+    )
+    skel_swapped = (
+        "[ROLE] derivation\n"
+        "[POINTS]\n"
+        r"- [rigor: proof] The GNS representation $\pi_\omega$ is irreducible~\cite[Prop.~1.18]{fannes1992}." "\n"
+        r"- [rigor: proof] The transfer operator $\mathcal{E}$ is primitive~\cite[Thm.~1.5]{bratteli1987}." "\n"
+    )
+    eval_alerts = evaluate_candidate_drift(skel_ok, cand_intra_and_swap)
+    assert any(a.code == "ENTITY_BINDING_SHIFT" and a.severity == "high" for a in eval_alerts)
+    skel_rep = check_skeleton_drift(orig_intra_and, skel_swapped)
+    assert any(a.code == "ENTITY_BINDING_SHIFT" and a.severity == "high" for a in skel_rep.drift_alerts)
+
+    # 7. Faithful controls: reordering clauses/sentences WITH their own citations + lead-in attribution -> 0 FP!
+    cand_reordered_multi = (
+        r"By Ref.~\cite[Thm.~2.3]{fannes1992}, the local splitting property yields the area law~\eqref{eq:area} "
+        r"for the entanglement entropy $S_A$. "
+        r"Moreover, injectivity of the transfer operator $\mathcal{E}$ in Eq.~\eqref{eq:transfer} ensures that "
+        r"the boundary correlation length $\xi$ remains finite~\cite[Prop.~1.18]{bratteli1987}. "
+        r"Following Ref.~\cite[Thms.~1.5--1.6]{bratteli1987}, the pure translation-invariant state $\omega$ admits "
+        r"an irreducible GNS representation $\pi_\omega$ with trivial center."
+    )
+    rep_reorder_multi = audit_draft(orig_multi, cand_reordered_multi, strict_alerts=True)
+    assert not any(a.code == "ENTITY_BINDING_SHIFT" for a in rep_reorder_multi.drift_alerts)
+    assert rep_reorder_multi.fidelity_passed is True
+    assert rep_reorder_multi.hard_passed is True
+
+    cand_reordered_intra = (
+        r"The transfer operator $\mathcal{E}$ is primitive~\cite[Prop.~1.18]{fannes1992}, "
+        r"while the GNS representation $\pi_\omega$ is irreducible~\cite[Thm.~1.5]{bratteli1987}."
+    )
+    rep_reorder_intra = audit_draft(orig_intra_and, cand_reordered_intra, strict_alerts=True)
+    assert not any(a.code == "ENTITY_BINDING_SHIFT" for a in rep_reorder_intra.drift_alerts)
+    assert rep_reorder_intra.fidelity_passed is True
+
+
+def test_inspect_text_locks_previews_all_lock_layers() -> None:
+    rules = ProjectRules(
+        locked_terms=["quasi-equivalent", "unused project term"],
+        locked_predicates=[
+            {
+                "term": "factors through",
+                "forms": ["factorization through"],
+                "forbid_substitutes": ["depends on"],
+            },
+            {
+                "term": "commutes with",
+                "forms": [],
+                "forbid_substitutes": ["preserves"],
+            },
+        ],
+        source_path="/tmp/test/.asr-rules.yaml",
+    )
+    text = (
+        r"The [[GNS]] representation $\pi_\omega$ is quasi-equivalent to $\pi_0$~\cite[Thm.~1.5]{bratteli1987}, "
+        r"factors through $\mathcal{A}/\mathcal{I}$, and the boundary phase $\theta$ need not cancel."
+    )
+    info = inspect_text_locks(text, rules=rules)
+    assert info["explicit_locked_terms"] == ["GNS"]
+    # Source-scoped: only terms/predicates actually present in `text` activate!
+    assert info["project_locked_terms"] == ["quasi-equivalent"]
+    assert [p["term"] for p in info["project_locked_predicates"]] == ["factors through"]
+    assert any("need not" in q.lower() for q in info["mandatory_premises"]["prose_qualifiers"])
+    assert any("quasi-equivalent" in q.lower() for q in info["mandatory_premises"]["prose_qualifiers"])
+    assert len(info["tracked_citations_and_refs"]) == 1
+    assert info["tracked_citations_and_refs"][0]["id"] == "cite:bratteli1987[thm. 1.5]"
+    assert info["tracked_citations_and_refs"][0]["surface"] == r"\cite[Thm.~1.5]{bratteli1987}"
+    builtin_rules = {b["rule"] for b in info["builtin_guarded_predicates"]}
+    assert "factorization_weakened" in builtin_rules
+    assert "quasi_equivalence_substituted" in builtin_rules
+    assert "cancellation_weakened" in builtin_rules
+
+
+def test_extended_weak_negation_negated_verbs_adjective_chains_and_citation_stress() -> None:
+    """Regression suite for subtle modality, negated-verb, adjective-chain, and multi-cite binding corner cases."""
+    # 1. Extended weak-negation phrasings -> strong negation caught; equivalent weak phrasings -> 0 FP
+    ext_weak_shifts = [
+        (r"The phase $\theta$ does not generally cancel.", r"The phase $\theta$ no longer cancels."),
+        (r"The phase $\theta$ does not, in general, cancel.", r"The phase $\theta$ no longer cancels."),
+        (r"In general, the phase $\theta$ does not cancel.", r"The phase $\theta$ no longer cancels."),
+        (r"The phase $\theta$ is not required to cancel.", r"The phase $\theta$ no longer cancels."),
+    ]
+    for orig, cand in ext_weak_shifts:
+        rep = audit_draft(orig, cand, strict_alerts=True)
+        assert any(a.code == "NEGATION_SHIFT" and a.severity == "high" for a in rep.drift_alerts), (orig, rep.drift_alerts)
+        assert rep.hard_passed is False
+
+    rep_gen_ok = audit_draft(
+        r"The phase $\theta$ need not cancel.",
+        r"The phase $\theta$ does not generally cancel.",
+        strict_alerts=True,
+    )
+    assert rep_gen_ok.hard_passed is True
+    assert rep_gen_ok.fidelity_passed is True
+
+    # `not bounded` <-> `unbounded` passes cleanly with zero NEGATION_SHIFT or DROPPED_CONDITION FP
+    rep_unb_ok = audit_draft(
+        r"The perturbation $V$ is not bounded on the infinite chain.",
+        r"The perturbation $V$ is unbounded on the infinite chain.",
+        strict_alerts=True,
+    )
+    assert rep_unb_ok.hard_passed is True
+    assert rep_unb_ok.fidelity_passed is True
+
+    # `does not necessarily` alongside `sufficient` must NOT false-trigger `sufficiency_to_necessity`
+    rep_suf = audit_draft(
+        r"Condition $A$ is sufficient, and the phase $\theta$ need not cancel.",
+        r"Condition $A$ suffices, and the phase $\theta$ does not necessarily cancel.",
+        strict_alerts=True,
+    )
+    assert not any(a.code == "CONCEPT_SUBSTITUTION" for a in rep_suf.drift_alerts)
+
+    # 2. Plural `fix`, negated/weak-negated precision verbs, transitive-object verbs, and reverse unitary equivalence
+    verb_cases = [
+        (r"The boundary conditions fix the phase $\theta$.", r"The boundary conditions influence the phase $\theta$.", "CONCEPT_SUBSTITUTION"),
+        (r"The symmetry does not forbid a gapless phase.", r"The symmetry does not suppress a gapless phase.", "CONCEPT_SUBSTITUTION"),
+        (r"The map $\phi$ need not preserve the subalgebra $\mathcal{B}$.", r"The map $\phi$ need not affect the subalgebra $\mathcal{B}$.", "CONCEPT_SUBSTITUTION"),
+        (r"Condition $A$ does not imply a gap $\Delta > 0$.", r"Condition $A$ does not suggest a gap $\Delta > 0$.", "CONCEPT_SUBSTITUTION"),
+        (r"The anomaly does not force ground-state degeneracy.", r"The anomaly does not favor ground-state degeneracy.", "CONCEPT_SUBSTITUTION"),
+        (r"The unitary $U$ commutes with $H$.", r"The unitary $U$ leaves $H$ invariant.", "CONCEPT_SUBSTITUTION"),
+        (r"The homomorphism $\phi$ extends uniquely to $\mathcal{B}$.", r"The homomorphism $\phi$ maps $\mathcal{A}$ uniquely to $\mathcal{B}$.", "CONCEPT_SUBSTITUTION"),
+        (r"The functional $\omega$ extends uniquely to a normal state on $\mathcal{B}$.", r"The functional $\omega$ determines a unique normal state on $\mathcal{B}$.", "DROPPED_CONDITION"),
+        (r"The representations $\pi_1$ and $\pi_2$ are unitarily equivalent.", r"The representations $\pi_1$ and $\pi_2$ are quasi-equivalent.", "CONCEPT_SUBSTITUTION"),
+        (r"The representations $\pi_1$ and $\pi_2$ are unitarily equivalent.", r"The representations $\pi_1$ and $\pi_2$ are isomorphic.", "CONCEPT_SUBSTITUTION"),
+        (r"The construction factors $\phi$ through $\mathcal{A}/\mathcal{I}$.", r"The construction depends on $\phi$ and $\mathcal{A}/\mathcal{I}$.", "CONCEPT_SUBSTITUTION"),
+    ]
+    for orig, cand, expected_code in verb_cases:
+        rep = audit_draft(orig, cand, strict_alerts=True)
+        codes = {a.code for a in rep.drift_alerts if a.severity == "high"}
+        assert expected_code in codes, (orig, cand, rep.drift_alerts)
+        assert rep.hard_passed is False
+        assert not any("PH" in p for p in rep.missing_premises), rep.missing_premises
+
+    # 3. Adjective-chain `normal` and spectral-modifier `simple` drops caught
+    adj_cases = [
+        (
+            r"The representation $\pi$ is a faithful, normal, unital representation of $\mathcal{A}$.",
+            r"The representation $\pi$ is a faithful, unital representation of $\mathcal{A}$.",
+        ),
+        (
+            r"Let $\omega$ be a normal, faithful state on $\mathcal{A}$.",
+            r"Let $\omega$ be a faithful state on $\mathcal{A}$.",
+        ),
+        (
+            r"The transfer matrix $T$ has a simple unit eigenvalue.",
+            r"The transfer matrix $T$ has a unit eigenvalue.",
+        ),
+        (
+            r"The transfer matrix $T$ has a simple peripheral eigenvalue.",
+            r"The transfer matrix $T$ has a peripheral eigenvalue.",
+        ),
+        (
+            r"The operator $T$ has a simple, dominant eigenvalue $\lambda_0$.",
+            r"The operator $T$ has a dominant eigenvalue $\lambda_0$.",
+        ),
+    ]
+    for orig, cand in adj_cases:
+        rep = audit_draft(orig, cand, strict_alerts=True)
+        assert any(a.code == "DROPPED_CONDITION" and a.severity == "high" for a in rep.drift_alerts), (orig, rep.drift_alerts)
+        assert rep.hard_passed is False
+
+    # 4. Advanced citation/ref binding: colon swap, infinitive-clause swap, 3-shared-symbol swap,
+    # repeated same-key slide & cross-swap, pre-masked with raw numbers, and detached [CONDITIONS] citation
+    cite_bad_pairs = [
+        (
+            r"The map $\phi$ is injective~\cite[Thm.~1.5]{k1}: the GNS representation $\pi$ is irreducible~\cite[Prop.~1.18]{k2}.",
+            r"The map $\phi$ is injective~\cite[Prop.~1.18]{k2}: the GNS representation $\pi$ is irreducible~\cite[Thm.~1.5]{k1}.",
+        ),
+        (
+            r"We apply the GNS construction~\cite[Thm.~1.5]{k1} to establish irreducibility of $\pi$~\cite[Prop.~1.18]{k2}.",
+            r"We apply the GNS construction~\cite[Prop.~1.18]{k2} to establish irreducibility of $\pi$~\cite[Thm.~1.5]{k1}.",
+        ),
+        (
+            r"For the state $\omega$, the GNS representation $\pi$ of $\mathcal{A}$ is irreducible~\cite[Thm.~1.5]{k1}, and for the state $\omega$, the GNS representation $\pi$ of $\mathcal{A}$ is faithful~\cite[Prop.~1.18]{k2}.",
+            r"For the state $\omega$, the GNS representation $\pi$ of $\mathcal{A}$ is irreducible~\cite[Prop.~1.18]{k2}, and for the state $\omega$, the GNS representation $\pi$ of $\mathcal{A}$ is faithful~\cite[Thm.~1.5]{k1}.",
+        ),
+        (
+            r"The map $\phi$ is injective~\cite{k1}. The phase $\theta$ need not cancel. The representation $\pi$ is irreducible~\cite{k1}.",
+            r"The map $\phi$ is injective. The phase $\theta$ need not cancel~\cite{k1}. The representation $\pi$ is irreducible~\cite{k1}.",
+        ),
+        (
+            r"The map $\phi$ is injective~\cite{k1}. The state $\omega$ is pure~\cite{k2}. The operator $T$ is primitive~\cite{k1}. The center $\mathcal{Z}$ is trivial~\cite{k2}.",
+            r"The map $\phi$ is injective~\cite{k2}. The state $\omega$ is pure~\cite{k1}. The operator $T$ is primitive~\cite{k1}. The center $\mathcal{Z}$ is trivial~\cite{k2}.",
+        ),
+        (
+            r"The operator <MATH_1> is faithful in 2 dimensions <CITE_1>, and <MATH_2> is primitive <CITE_2>.",
+            r"The operator <MATH_1> is faithful in 2 dimensions <CITE_2>, and <MATH_2> is primitive <CITE_1>.",
+        ),
+    ]
+    for orig, cand in cite_bad_pairs:
+        rep = audit_draft(orig, cand, strict_alerts=True)
+        assert any(a.code == "ENTITY_BINDING_SHIFT" and a.severity == "high" for a in rep.drift_alerts), (orig, cand, rep.drift_alerts)
+        assert rep.hard_passed is False
+
+    # Faithful controls on repeated same-key and 3-shared-symbol reordering -> 0 FP!
+    cite_ok_pairs = [
+        (
+            r"The map $\phi$ is injective~\cite{k1}. The phase $\theta$ need not cancel. The representation $\pi$ is irreducible~\cite{k1}.",
+            r"The representation $\pi$ is irreducible~\cite{k1}. The phase $\theta$ need not cancel. The map $\phi$ is injective~\cite{k1}.",
+        ),
+        (
+            r"For the state $\omega$, the GNS representation $\pi$ of $\mathcal{A}$ is irreducible~\cite[Thm.~1.5]{k1}, and for the state $\omega$, the GNS representation $\pi$ of $\mathcal{A}$ is faithful~\cite[Prop.~1.18]{k2}.",
+            r"For the state $\omega$, the GNS representation $\pi$ of $\mathcal{A}$ is faithful~\cite[Prop.~1.18]{k2}, and for the state $\omega$, the GNS representation $\pi$ of $\mathcal{A}$ is irreducible~\cite[Thm.~1.5]{k1}.",
+        ),
+    ]
+    for orig, cand in cite_ok_pairs:
+        rep = audit_draft(orig, cand, strict_alerts=True)
+        assert not any(a.code == "ENTITY_BINDING_SHIFT" for a in rep.drift_alerts), (orig, cand, rep.drift_alerts)
+        assert rep.hard_passed is True
+        assert rep.fidelity_passed is True
+
+    # Detached citation floated into [CONDITIONS] caught by check_skeleton_drift(..., strict_alerts=True)
+    skel_detached = (
+        "[ROLE] derivation\n"
+        "[POINTS]\n"
+        r"- [rigor: proof] The transfer matrix $T$ is primitive." "\n"
+        r"- [rigor: proof] Its peripheral spectrum is simple~\cite[Prop.~1.18]{k2}." "\n"
+        "[CONDITIONS]\n"
+        r"- Using Ref.~\cite[Thm.~1.5]{k1}." "\n"
+    )
+    orig_two = r"The transfer matrix $T$ is primitive~\cite[Thm.~1.5]{k1}. Its peripheral spectrum is simple~\cite[Prop.~1.18]{k2}."
+    srep_adv = check_skeleton_drift(orig_two, skel_detached, strict_alerts=False)
+    assert srep_adv.passed is True
+    assert any(a.code == "ENTITY_BINDING_SHIFT" and a.severity == "high" for a in srep_adv.drift_alerts)
+    srep_strict = check_skeleton_drift(orig_two, skel_detached, strict_alerts=True)
+    assert srep_strict.passed is False
+    assert "high_drift_alert:ENTITY_BINDING_SHIFT" in srep_strict.hard_errors
+
 
 
 

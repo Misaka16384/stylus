@@ -275,17 +275,22 @@ Exported by `stylus scan-paper main.tex [--sm supplement.tex] --export-context p
 3. **Vary grammatical role anchors naturally**: pair each LaTeX object with a crisp 1–2 word role noun (`Hamiltonian $H$`, `bulk gap $\Delta$`, `Eq.~\eqref{eq:1}`).
 4. **No duplicate entities**: never repeat the same raw `$...$` / `\cite{}` / `\eqref{}` across `[POINTS]` and `[CONDITIONS]`.
 5. **Apply macro & Phase 1.5 cleanups inside the skeleton**: unpack coined hyphen compounds, remove R12/R13 jargon/shorthand, and apply approved rephrases in the skeleton itself.
+6. **Dense-proof modality, precision predicates & multi-citation hygiene**:
+   - Keep weak/contingent negation modality (`need not`, `may fail to`, `does not necessarily`) strictly distinct from strong negation (`no longer`, `does not`, `cannot`) and preserve high-precision mathematical/algebraic predicates (`factors through`, `extends uniquely to`, `excludes`/`forbids`, `forces`/`fixes`, `guarantees`/`implies`, `spans`, `converges to`, `commutes with`, `is quasi-equivalent to`) and qualifiers (`irreducible`, `faithful`, `primitive`, `unital`, `injective`, `normal`, `simple`, `full rank`, `finite-rank`, `trivial center`).
+   - Keep every `\cite[...]{...}` / `\ref{...}` / `\eqref{...}` tightly bound to its exact atomic claim inside `[POINTS]` — **never** float citations into `[CONDITIONS]` or merge distinct cited claims into a single bullet. On ultra-dense multi-citation proof paragraphs, split the paragraph into logical sub-steps before drafting so Comet never swaps citations across clauses.
+   - Preview all active locks, built-in guarded precision predicates, auto-extracted premises, and per-clause citation/ref anchors beforehand via `stylus inspect-locks draft.tex [--rules .asr-rules.yaml] [--no-json]`.
 
 ### Pre-Draft Skeleton Overload Gate (`stylus check-skeleton` / `check_skeleton_draft`)
 
 Before sending a skeleton to Comet 4.0, `check_skeleton_drift(..., profile="prl_main", strict_density=False)` computes `density_assessment` (bullets, estimated reading words, placeholders, distinct new/active symbols vs `prl_main` / `sm_appendix` / `abstract` caps):
 - **`recommended_action`**: `keep` (within budget) | `prune_cut_candidates` (overload disappears once `[weight: cut_candidate]` bullets are pruned, or `[ROLE] abstract` where paragraph splitting is forbidden: `split_allowed: false`) | `split_paragraph` (outputs bullet-level `suggested_split` partitioning `[POINTS]` into `paragraph_1_bullets` vs `paragraph_2_bullets` and routing `[CONDITIONS]`/`[CAVEATS]` by symbol affinity, with global items in `shared_conditions_or_caveats`).
-- **Advisory by default, opt-in hard gate**: default `strict_density=False` keeps `passed: true` and appends `skeleton_overload:<action>` to `warnings`. Passing `--strict-density` / `strict_density=True` escalates **unprunable** overload (`overload_reasons_after_prune` non-empty) to `hard_errors` (exit code `2`), while still allowing prunable-only skeletons (`overload_reasons_after_prune == []`) to pass with an advisory prune warning.
+- **Advisory by default, opt-in hard gates**: default `strict_density=False` keeps `passed: true` and appends `skeleton_overload:<action>` to `warnings`. Passing `--strict-density` / `strict_density=True` escalates **unprunable** overload (`overload_reasons_after_prune` non-empty) to `hard_errors` (exit code `2`), while still allowing prunable-only skeletons (`overload_reasons_after_prune == []`) to pass with an advisory prune warning. Passing `--strict-alerts` / `strict_alerts=True` additionally escalates any HIGH-severity `drift_alerts` (weak-vs-strong `NEGATION_SHIFT`, precision-verb `CONCEPT_SUBSTITUTION`, algebraic `DROPPED_CONDITION`, project `MISSING_LOCKED_TERM`, or citation swap/detachment `ENTITY_BINDING_SHIFT`) to `hard_errors` (`high_drift_alert:<CODE>`, exit code `2`).
 
-### Transparent Term Locking (`[[...]]`, `[LOCKED_TERMS]`, `--locked-term`) & Auto-Premise Locking
+### Transparent Term Locking (`[[...]]`, `[LOCKED_TERMS]`, `--locked-term`), Project Locks & Auto-Premise Locking
 
 - Wrap exact proper nouns, model/class identifiers, and precision physics qualifiers **outside** `$...$` math in `[[...]]` (e.g., `[[Lieb--Schultz--Mattis]]`, `[[linear system size]]`, `[[coherence]]`, `[[C1S2]]`), list them in `[LOCKED_TERMS]`, or pass repeatable `--locked-term "TERM"` / `locked_terms=[...]`.
-- **Auto-Premise Locking (`--auto-lock-premises`, default `True`):** Stylus automatically calls `extract_mandatory_premises(original or skeleton)` to lock high-precision qualifiers present in the skeleton (`multiplicity-free`, `square-free`, `frustration-free`, `translation-invariant`, `reflection-invariant`, `single-quasiparticle`, `upper bound`, `lower bound`, `variational`, `multiplet`, `whenever`, `if and only if`, `thermodynamic limit`, etc.), surfaced in `auto_locked_premises`.
+- **Project-Level Extensible Locking (`.asr-rules.yaml` `locked_terms` & `locked_predicates`):** Define project-wide verbatim `locked_terms` and inflection-safe `locked_predicates` (string or `{term, forms, forbid_substitutes}`) in `.asr-rules.yaml`. Both are **source-scoped** — they activate automatically on any paragraph/skeleton where the term or predicate appears (0 false positives on unrelated paragraphs) and propagate through `paper_context.json`, `check-skeleton`, `draft`, `redraft`, `draft-batch`, `audit`, and all matching MCP tools. Inspect active locks on any paragraph with `stylus inspect-locks [FILE]`.
+- **Auto-Premise Locking (`--auto-lock-premises`, default `True`):** Stylus automatically calls `extract_mandatory_premises(original or skeleton)` to lock high-precision qualifiers present in the skeleton — including weak-negation modality (`need not`, `may fail to`, `does not necessarily`, `may not`, `not always`), algebraic qualifiers (`irreducible`, `faithful`, `primitive`, `unital`, `injective`, `surjective`, `bijective`, `normal`, `simple` eigenvalue/algebra, `full rank`, `invertible`, `finite-rank`, `quasi-equivalent`, `bounded`, `trivial center`), unique technical predicates (`factors through`, `extends uniquely to`, `anticommutes`), and regime/bound cues (`multiplicity-free`, `square-free`, `frustration-free`, `translation-invariant`, `reflection-invariant`, `single-quasiparticle`, `upper bound`, `lower bound`, `variational`, `multiplet`, `whenever`, `if and only if`, `thermodynamic limit`) — surfaced in `auto_locked_premises`. Matching is equivalence-aware (`need not` ↔ `does not necessarily`, `quasi-equivalent` ↔ `quasi-equivalence`, `irreducible` ↔ `irreducibility`, `extends uniquely to` ↔ `admits a unique extension to`), preventing false rejections on fluent academic rewrites.
 - **Forbidden Terms (`--forbidden-term` / `forbidden_terms`):** Automatically populated from `banned_phrases` and `approved_rephrases` keys whenever `--context` or `--rules` is supplied; any hit demotes the candidate to Tier 2 (`forbidden_term:<term>`).
 - **Pre-Brush stripping & Post-Brush canonical restoration:** Stylus strips `[[...]]` to plain English before masking/prompting (zero OOD bracket tokens), restores canonical spelling/dashes post-generation (`canonical_restorations`), flags absences in `repair_needed` (`missing_locked_term:<term>`), and hard-enforces them in `audit` (`MISSING_LOCKED_TERM`).
 
@@ -356,15 +361,15 @@ Under Stylus v5.3.0, candidates are sorted by **`(fidelity_tier, style_penalty, 
 
 | Alert | Severity | Trigger / Action |
 |---|---|---|
-| `NEGATION_SHIFT` | **high** *(hard-block)* | Polarity or negation flipped between original and candidate *(dynamically exempts closed-up `non<stem>` ↔ `non-<stem>` and single-negation `non-<adj>` ↔ `not <adj>` equivalences while still blocking true polarity flips and double-negation drops)* |
-| `QUANTIFIER_SHIFT` | **high** *(hard-block)* | Count-aware quantifier drop or mismatch (`all`, `every`, `each`, `some`, `unique`, `only`, `sufficient`, `necessary`; `each other` exempted) |
-| `DROPPED_CONDITION` | **high** *(hard-block)* | Regime, limit, divisibility (`divides`/`modulo`), `whenever`/`iff`, variational bound, or spectral qualifier (`multiplicity-free`, `frustration-free`, etc.) omitted |
+| `NEGATION_SHIFT` | **high** *(hard-block)* | Polarity, negation, or **weak-vs-strong negation modality** shifted between original and candidate *(distinguishes weak/contingent negation `need not`, `may fail to`, `does not necessarily`, `may not`, `not always` from strong negation `no longer`, `does not`, `cannot`, `never`, `fails to`; allows equivalent weak paraphrases like `need not cancel` ↔ `does not necessarily cancel`, plus closed-up `non<stem>` ↔ `non-<stem>` and `non-<adj>` ↔ `not <adj>`)* |
+| `QUANTIFIER_SHIFT` | **high** *(hard-block)* | Count-aware quantifier drop or mismatch (`all`, `every`, `each`, `some`, `unique`, `only`, `sufficient`, `necessary`; `each other` and weak-negation idioms `not always`/`not necessarily` exempted) |
+| `DROPPED_CONDITION` | **high** *(hard-block)* | Regime, limit, divisibility (`divides`/`modulo`), `whenever`/`iff`, variational bound, spectral qualifier (`multiplicity-free`, `frustration-free`, etc.), or **algebraic/operator-algebra qualifier** (`irreducible`, `faithful`, `primitive`, `unital`, `injective`, `surjective`, `bijective`, `normal`, `simple` eigenvalue/algebra, `full rank`, `invertible`, `finite-rank`, `quasi-equivalent`, `bounded`, `trivial center`, `factors through`, `anticommutes`, `annihilates`; inflection/nominalization-safe) omitted |
 | `CERTAINTY_INFLATION` | **high** *(hard-block)* | Unnegated epistemic inflation (negation-aware: `"suggests---but does not prove---that"` produces **zero** false alarms) |
 | `SIGN_OR_BOUND_SHIFT` | **high** *(hard-block)* | Sign, inequality direction, or bound qualifier changed *(strips inert `<EXPR>`/`<CITE>` tags before counting `<`/`>`)* |
-| `MISSING_LOCKED_TERM` | **high** *(hard-block)* | A `[[...]]` / `[LOCKED_TERMS]` / `--locked-term` term is absent |
+| `MISSING_LOCKED_TERM` | **high** *(hard-block)* | A `[[...]]` / `[LOCKED_TERMS]` / `--locked-term` term or source-scoped `.asr-rules.yaml` `locked_terms` / `locked_predicates` entry is absent |
 | `MISSING_MATH_QUALIFIER` | **high** *(hard-block)* | Math-prefixed hyphen compound (e.g. `$\tau$-invariant`, `$G$-symmetric`, `$\mathbb{Z}_2$-odd`) dropped and not unpacked nearby |
-| `CONCEPT_SUBSTITUTION` | **high** *(hard-block)* | High-precision physical object swapped for a conflicting concept (variational bound → bulk gap; multiplet → minima; obstruction → existence; sufficiency ↔ necessity) |
-| `ENTITY_BINDING_SHIFT` | **high** *(hard-block)* | Exclusive parameter/value anchors cross-wired across sentences (e.g., `$\chi=128$` paired with `$E_2$` instead of `$E_1$`) |
+| `CONCEPT_SUBSTITUTION` | **high** *(hard-block)* | High-precision physical object or **mathematical/academic predicate verb** replaced with a conflicting/weaker substitute (count-aware & inflection-safe: `factors through` → `depends on`/`passes through`, `extends uniquely to` → `maps to`/`induces`, `quasi-equivalent` → `unitarily equivalent`/`isomorphic`, `forces`/`fixes` → `favors`/`suggests`/`influences`, `excludes`/`forbids`/`precludes`/`rules out` → `suppresses`/`disfavors`/`reduces`, `guarantees`/`implies`/`entails` → `suggests`/`indicates`/`supports`, `spans` → `covers`/`generates`/`lies in`, `converges to` → `approaches`/`approximates`, `commutes with` → `preserves`/`stabilizes`, `cancels` → `suppresses`, `preserves`/`stabilizes` → `breaks`/`affects`, `obeys`/`satisfies` → `approximates`/`violates`, `supported in` → `localized near`, `implemented by` → `approximated by`, plus `.asr-rules.yaml` `locked_predicates` `forbid_substitutes` and variational bound → bulk gap / multiplet → minima / obstruction → existence / sufficiency ↔ necessity) |
+| `ENTITY_BINDING_SHIFT` | **high** *(hard-block)* | Exclusive math/number anchors cross-wired across sentences (e.g., `$\chi=128$` paired with `$E_2$` instead of `$E_1$`), OR **citation/reference claim misbinding** — cross-sentence swap, intra-sentence clause swap, or citation/ref sliding onto a different claim (tracks `\cite[...]{...}` pinpoint theorem/prop args & `\ref`/`\eqref` across `check-skeleton`, `draft`, `redraft`, and `audit`; 0 FP when clauses reorder *together with* their own citations) |
 | `PAREN_PATCH_REGRESSION` | medium | Candidate adds more long/conditional parentheticals `(...)` than original — use `stylus redraft` instead |
 | `DENSITY_REGRESSION` | medium | Advisory diagnostic when candidate crosses readability caps relative to original (merged `>cap` sentence with `+8w` jump, `>=2` parens/sent, Track 1 `+2` load & `+1.5/100w`, or Track 3 `+2` prose load & `+2/100w`; PRL prose tightening with conserved symbols never false-triggers). Reported alongside `density_comparison` (`original`, `candidate`, `delta`, `verdict: improved \| neutral \| regressed`). |
 | `INERT_PREV_TOKEN_LEAK` | medium *(also sets `hard_passed=False`)* | Candidate leaked inert `### PREV_END` continuity tags (`<EXPR>`, `<CITE>`, `<REF>`, `<TERM>`, `<NUM>`) |
@@ -418,7 +423,10 @@ stylus from-physanchor path/to/physanchor.toml [--list-nodes] [--eval-json front
   [--nodes C-1,S-2] [--role derivation] [--transition "..."] [--allow-refuted]
 stylus check-skeleton --original draft.tex --skeleton skeleton.txt \
   [--variant auto|physanchor_ir|plain_bullets] [--profile auto|prl_main|sm_appendix] \
-  [--strict-density | --no-strict-density] [--context paper_context.json] [--rules .asr-rules.yaml] [--json | --no-json]
+  [--strict-density | --no-strict-density] [--strict-alerts | --no-strict-alerts] \
+  [--context paper_context.json] [--rules .asr-rules.yaml] [--json | --no-json]
+stylus inspect-locks [FILE|-] [--rules .asr-rules.yaml] [--context paper_context.json] \
+  [--mask-numbers | --no-mask-numbers] [--json | --no-json]
 stylus draft --style <prl|prb_prx> --n 4 --input skeleton.txt [--original draft.tex] \
   [--prev-paragraph "..." | --prev-file prev.tex] [--seed 42] \
   [--selection-mode style_first|clean_first] [--mix prb_prx:2,prl:2] \
@@ -496,6 +504,17 @@ canonical_glossary:                # Optional canonical terms + retired aliases 
   "excitation gap":
     symbol: "\\Delta"
     aliases: ["spectral gap", "energy gap"]
+locked_terms:                      # Optional source-scoped verbatim terms enforced whenever present in original/skeleton
+  - "quasi-equivalent"
+  - "trivial center"
+locked_predicates:                 # Optional source-scoped inflection-safe mathematical/academic verbs (string or {term, forms, forbid_substitutes})
+  - term: "factors through"
+    forms: ["factorization through"]
+    forbid_substitutes: ["depends on", "passes through", "involves"]
+  - term: "extends uniquely to"
+    forms: ["unique extension to", "uniquely extends to"]
+    forbid_substitutes: ["maps to", "induces"]
+  - "commutes with"
 ```
 
 ### Optional `PhysAnchor` Workflow (`physanchor_static` / `physanchor_full`)
