@@ -1670,7 +1670,7 @@ def test_cli_version_help_panels_and_mcp_help() -> None:
 
     from asr import __version__
 
-    assert __version__ == "5.3.1"
+    assert __version__ == "5.3.2"
     expected_version = f"Stylus {__version__} (Comet-4.0-L-12B / Comet-4.0-B-12B)"
 
     for flag in ("--version", "-V"):
