@@ -474,6 +474,7 @@ class PaperScanReport:
             source_main_tex=self.main_tex,
             known_acronyms=sorted(set(self.known_acronyms)),
             defined_symbols=sorted(set(self.defined_symbols)),
+            abstract_core_symbols=list(dict.fromkeys(rules.abstract_core_symbols)) if rules else [],
             approved_rephrases=approved_rephrases,
             banned_phrases=list(rules.banned_phrases) if rules else [],
             preferred_terms=preferred_terms,
@@ -2355,6 +2356,7 @@ def _scan_once_used_symbols_or_terms(
 def _scan_abstract_symbol_budget(
     lines: list[SourceLine],
     main_profile: str,
+    rules: ProjectRules | None = None,
 ) -> dict[str, Any]:
     abs_lines = [
         cleaned
@@ -2368,7 +2370,12 @@ def _scan_abstract_symbol_budget(
         return {"profile": main_profile, "checked": False, "disallowed_symbols": [], "count": 0, "passed": True}
     if main_profile != "prl_main":
         return {"profile": main_profile, "checked": False, "disallowed_symbols": [], "count": 0, "passed": True}
-    disallowed = check_abstract_symbol_budget(abs_text, is_raw_latex=True)
+    disallowed = check_abstract_symbol_budget(
+        abs_text,
+        is_raw_latex=True,
+        abstract_core_symbols=rules.abstract_core_symbols if rules else None,
+        known_symbols=rules.known_symbols if rules else None,
+    )
     return {
         "profile": main_profile,
         "checked": True,
@@ -3656,7 +3663,7 @@ def scan_paper(
         mask_cache=mask_cache,
     )
     once_used_sym_set = {item.term for item in once_used if item.kind == "symbol"}
-    abstract_budget = _scan_abstract_symbol_budget(lines, main_profile)
+    abstract_budget = _scan_abstract_symbol_budget(lines, main_profile, rules=effective_rules)
     core_symbol_audit = _scan_core_symbol_anchor_audit(
         lines,
         root_dir,

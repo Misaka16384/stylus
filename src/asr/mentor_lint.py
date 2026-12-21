@@ -1618,6 +1618,12 @@ def lint_physics_prose(
             raw_text,
             is_raw_latex=is_raw_latex,
             mask_res=active_mask_res,
+            abstract_core_symbols=rules.abstract_core_symbols if rules is not None else None,
+            known_symbols=(
+                exempt_symbols
+                if exempt_symbols is not None
+                else (rules.known_symbols if rules is not None else None)
+            ),
         )
         if abstract_disallowed:
             issues.append(

@@ -1562,7 +1562,38 @@ def _check_quantifier_shift(orig_prose: str, cand_prose: str) -> DriftAlert | No
 
 
 # 3) DROPPED_CONDITION
+_CE_NP_WORD = (
+    r"(?!(?:no|not|never|none|neither|nor|nothing|without|cannot|"
+    r"is|are|was|were|be|been|being|has|have|had|do|does|did|"
+    r"will|would|shall|should|may|might|must|can|could|"
+    r"holds?|satisf(?:y|ies)|obey(?:s)?|vanish(?:es)?|commut(?:e|es)|"
+    r"and|or|but|if|when|whenever|unless|while|whereas|because|since|"
+    r"although|though|that|which|who|where|then|exist|exists|ph)\b)"
+    r"[A-Za-z0-9-]+"
+)
+_CE_NP_PHRASE = (
+    r"(?:such\s+(?:an?\s+)?|an?\s+|the\s+|any\s+(?:such\s+)?)"
+    rf"(?:PH\s+)?{_CE_NP_WORD}(?:\s+{_CE_NP_WORD}){{0,4}}(?:\s+PH)?"
+)
+_CONDITIONAL_EXISTENCE_BODY = (
+    r"(?:"
+    rf"(?:(?<!only\s)if|when|whenever|provided(?:\s+that)?|assuming(?:\s+that)?)\s+"
+    rf"(?:(?:it|one|any|{_CE_NP_PHRASE})\s+exists?|they\s+exist)|"
+    rf"should\s+(?:it|they|one|any|{_CE_NP_PHRASE})\s+exist|"
+    r"(?:assuming|contingent\s+on|conditional\s+on)\s+(?:its|their)\s+existence"
+    r")"
+)
+_CONDITIONAL_EXISTENCE_RE = re.compile(
+    rf"\b{_CONDITIONAL_EXISTENCE_BODY}\b",
+    re.IGNORECASE,
+)
+
 _CONDITION_GROUPS: tuple[tuple[str, str, re.Pattern[str]], ...] = (
+    (
+        "conditional_existence",
+        "high",
+        _CONDITIONAL_EXISTENCE_RE,
+    ),
     (
         "assumption",
         "high",
@@ -1708,6 +1739,12 @@ _CONDITION_GROUPS: tuple[tuple[str, str, re.Pattern[str]], ...] = (
 # (keeping one must NOT mask dropping another, e.g. keeping `variational` while dropping `upper bound`
 # or keeping `translation-invariant` while dropping `multiplicity-free`).
 _INDEPENDENT_CONDITION_SUBGROUPS: dict[str, tuple[tuple[re.Pattern[str], re.Pattern[str]], ...]] = {
+    "conditional_existence": (
+        (
+            _CONDITIONAL_EXISTENCE_RE,
+            _CONDITIONAL_EXISTENCE_RE,
+        ),
+    ),
     "variational_bound": (
         (
             re.compile(r"\bvariational(?:ly)?\b", re.IGNORECASE),
@@ -1894,16 +1931,26 @@ def _check_dropped_condition(orig_prose: str, cand_prose: str) -> DriftAlert | N
     orig_matches: list[str] = []
     max_sev = "medium"
 
+    # Neutralize conditional-existence clauses before checking generic `assumption` /
+    # `conditional_whenever` so equivalent paraphrases (`provided it exists` <-> `if it exists`,
+    # `whenever it exists` <-> `if it exists`, `assuming it exists` <-> `if it exists`)
+    # never false-positive, while unrelated assumptions remain strictly enforced.
+    orig_no_ce = _CONDITIONAL_EXISTENCE_RE.sub(" ", orig_prose)
+    cand_no_ce = _CONDITIONAL_EXISTENCE_RE.sub(" ", cand_prose)
+
     for name, sev, pat in _CONDITION_GROUPS:
+        cur_orig = orig_no_ce if name in ("assumption", "conditional_whenever") else orig_prose
+        cur_cand = cand_no_ce if name in ("assumption", "conditional_whenever") else cand_prose
+
         sub_pats = _INDEPENDENT_CONDITION_SUBGROUPS.get(name)
         if sub_pats is not None:
             grp_dropped = False
             for orig_sub_pat, cand_sub_pat in sub_pats:
                 sub_hits = [
                     _strip_internal_ph(m.group(0)).lower()
-                    for m in orig_sub_pat.finditer(orig_prose)
+                    for m in orig_sub_pat.finditer(cur_orig)
                 ]
-                if sub_hits and not cand_sub_pat.search(cand_prose):
+                if sub_hits and not cand_sub_pat.search(cur_cand):
                     grp_dropped = True
                     orig_matches.extend(sub_hits)
             if grp_dropped:
@@ -1912,8 +1959,8 @@ def _check_dropped_condition(orig_prose: str, cand_prose: str) -> DriftAlert | N
                     max_sev = "high"
             continue
 
-        o_hits = [_strip_internal_ph(m.group(0)).lower() for m in pat.finditer(orig_prose)]
-        if o_hits and not pat.search(cand_prose):
+        o_hits = [_strip_internal_ph(m.group(0)).lower() for m in pat.finditer(cur_orig)]
+        if o_hits and not pat.search(cur_cand):
             dropped_labels.append(name)
             orig_matches.extend(o_hits)
             if sev == "high":
@@ -5110,6 +5157,9 @@ _MATH_CONDITION_OP_RE = re.compile(
 )
 _MANDATORY_PROSE_QUALIFIER_RE = re.compile(
     r"\b(?:"
+    # Conditional-existence premise clauses (placed before bare `whenever` so full clause matches)
+    + _CONDITIONAL_EXISTENCE_BODY
+    + r"|"
     r"multiplicity[\s-]+free|square[\s-]*free|frustration[\s-]+free|"
     r"translation[\s-]+invariant|reflection[\s-]+invariant|"
     r"single[\s-]+quasiparticle|upper\s+bounds?|lower\s+bounds?|"
@@ -5151,6 +5201,7 @@ _MANDATORY_PROSE_QUALIFIER_RE = re.compile(
 )
 
 _PROSE_QUALIFIER_EQUIVALENCE_FAMILIES: tuple[tuple[re.Pattern[str], re.Pattern[str]], ...] = (
+    (_CONDITIONAL_EXISTENCE_RE, _CONDITIONAL_EXISTENCE_RE),
     (_WEAK_NEG_RE, _WEAK_NEG_RE),
     (
         re.compile(r"\birreducib(?:le|ility|ly)\b", re.IGNORECASE),

@@ -468,6 +468,7 @@ class ProjectRules:
     preferred_terms: dict[str, str] = field(default_factory=dict)  # deprecated/vague -> canonical
     known_acronyms: list[str] = field(default_factory=list)
     known_symbols: list[str] = field(default_factory=list)
+    abstract_core_symbols: list[str] = field(default_factory=list)  # compact core symbols explicitly whitelisted in Abstract
     allowed_compounds: list[str] = field(default_factory=list)  # exempt from coined-jargon warnings
     allowed_jargon: list[str] = field(default_factory=list)  # exempt from R12/R13 non-academic jargon & shorthand warnings
     locked_terms: list[str] = field(default_factory=list)  # source-scoped project-wide locked terms
@@ -527,6 +528,7 @@ class ProjectRules:
             preferred_terms=preferred,
             known_acronyms=_str_list("known_acronyms"),
             known_symbols=_str_list("known_symbols"),
+            abstract_core_symbols=list(dict.fromkeys(_str_list("abstract_core_symbols"))),
             allowed_compounds=_str_list("allowed_compounds"),
             allowed_jargon=_str_list("allowed_jargon"),
             locked_terms=list(dict.fromkeys(_str_list("locked_terms"))),
@@ -545,6 +547,7 @@ class PaperContext:
     source_main_tex: str = ""
     known_acronyms: list[str] = field(default_factory=list)
     defined_symbols: list[str] = field(default_factory=list)
+    abstract_core_symbols: list[str] = field(default_factory=list)
     approved_rephrases: dict[str, str] = field(default_factory=dict)  # old vague/coined -> concrete
     banned_phrases: list[str] = field(default_factory=list)
     preferred_terms: dict[str, str] = field(default_factory=dict)
@@ -574,6 +577,7 @@ class PaperContext:
             preferred_terms=merged_pref,
             known_acronyms=list(self.known_acronyms),
             known_symbols=list(self.defined_symbols),
+            abstract_core_symbols=list(self.abstract_core_symbols),
             allowed_compounds=list(self.allowed_compounds),
             allowed_jargon=list(self.allowed_jargon),
             locked_terms=list(self.locked_terms),
@@ -615,6 +619,11 @@ class PaperContext:
             source_main_tex=str(raw.get("source_main_tex") or ""),
             known_acronyms=[str(x).strip() for x in (raw.get("known_acronyms") or []) if str(x).strip()],
             defined_symbols=[str(x).strip() for x in (raw.get("defined_symbols") or []) if str(x).strip()],
+            abstract_core_symbols=list(
+                dict.fromkeys(
+                    str(x).strip() for x in (raw.get("abstract_core_symbols") or []) if str(x).strip()
+                )
+            ),
             approved_rephrases={
                 str(k).strip(): str(v).strip()
                 for k, v in (raw.get("approved_rephrases") or {}).items()
@@ -701,6 +710,7 @@ def merge_rules_and_context(
     pref: dict[str, str] = {}
     acronyms: set[str] = set(extra_known_acronyms or ())
     symbols: list[str] = []
+    abstract_core_symbols: list[str] = []
     compounds: list[str] = []
     allowed_jargon: list[str] = []
     locked_terms: list[str] = []
@@ -723,6 +733,7 @@ def merge_rules_and_context(
         approved.update(context.approved_rephrases)
         acronyms.update(context.known_acronyms)
         symbols.extend(context.defined_symbols)
+        abstract_core_symbols.extend(context.abstract_core_symbols)
         compounds.extend(context.allowed_compounds)
         allowed_jargon.extend(context.allowed_jargon)
         locked_terms.extend(context.locked_terms)
@@ -744,6 +755,7 @@ def merge_rules_and_context(
         approved.update(rules.preferred_terms)
         acronyms.update(rules.known_acronyms)
         symbols.extend(rules.known_symbols)
+        abstract_core_symbols.extend(rules.abstract_core_symbols)
         compounds.extend(rules.allowed_compounds)
         allowed_jargon.extend(rules.allowed_jargon)
         locked_terms.extend(rules.locked_terms)
@@ -772,6 +784,7 @@ def merge_rules_and_context(
         preferred_terms=pref,
         known_acronyms=sorted(acronyms),
         known_symbols=list(dict.fromkeys(symbols)),
+        abstract_core_symbols=list(dict.fromkeys(abstract_core_symbols)),
         allowed_compounds=list(dict.fromkeys(compounds)),
         allowed_jargon=list(dict.fromkeys(allowed_jargon)),
         locked_terms=list(dict.fromkeys(locked_terms)),
@@ -1840,16 +1853,32 @@ _ABSTRACT_ALLOWED_SPAN_RE = re.compile(
 )
 
 
+_SIMPLE_REL_NUM_RE = re.compile(
+    r"^(.+?)(?:=|\\neq|\\ne|<|>|\\le|\\leq|\\leqslant|\\ge|\\geq|\\geqslant)[+-]?\d+(?:\.\d+)?(?:/\d+)?$"
+)
+
+
+def _normalize_abstract_symbol_token(raw: str) -> str:
+    s = re.sub(r"\s+", "", _strip_math_delimiters(raw).strip())
+    s = re.sub(r"([_^])\{([A-Za-z0-9])\}", r"\1\2", s)
+    return s
+
+
 def check_abstract_symbol_budget(
     text: str,
     *,
     is_raw_latex: bool = True,
     mask_res: MaskResult | None = None,
+    abstract_core_symbols: list[str] | set[str] | tuple[str, ...] | None = None,
+    known_symbols: list[str] | set[str] | tuple[str, ...] | None = None,
+    rules: ProjectRules | None = None,
 ) -> list[str]:
     """Return disallowed math spans in a PRL Abstract (`ABSTRACT_SYMBOL_BUDGET`).
 
-    Exempts only a minimal domain-conventional allowlist: `Pauli-$[XYZ]$`,
-    `$\\mathbb{Z}_2$`, `$\\mathbb{Z}_N$`, `$\\mathrm{U}(1)$`, and `$1\\mathrm{D}$`/`$2\\mathrm{D}$`/`$3\\mathrm{D}$`.
+    Exempts only a minimal domain-conventional allowlist (`Pauli-$[XYZ]$`,
+    `$\\mathbb{Z}_2$`, `$\\mathbb{Z}_N$`, `$\\mathrm{U}(1)$`, and `$1\\mathrm{D}$`/`$2\\mathrm{D}$`/`$3\\mathrm{D}$`),
+    plus any compact core symbols explicitly whitelisted via `abstract_core_symbols`,
+    `known_symbols`, or `rules`.
     """
     if not is_raw_latex and mask_res is None:
         return []
@@ -1858,6 +1887,21 @@ def check_abstract_symbol_budget(
         if mask_res is not None
         else mask_text(text.replace("\r\n", "\n"), mask_numbers=False, preserve_comments=False)
     )
+
+    allowed_exact: set[str] = set()
+    for src in (
+        abstract_core_symbols,
+        known_symbols,
+        rules.abstract_core_symbols if rules is not None else None,
+        rules.known_symbols if rules is not None else None,
+    ):
+        if not src:
+            continue
+        for item in src:
+            norm = _normalize_abstract_symbol_token(str(item))
+            if norm:
+                allowed_exact.add(norm)
+
     disallowed: list[str] = []
     for tok, raw_math in mres.mapping.items():
         if not tok.startswith(("<MATH_", "<DMATH_")):
@@ -1870,8 +1914,15 @@ def check_abstract_symbol_budget(
             r"(?:[XYZ]|\\sigma_[xyz]|\\tau_[xyz])", inner
         ):
             continue
+        compact = _normalize_abstract_symbol_token(inner)
         if _ABSTRACT_ALLOWED_SPAN_RE.fullmatch(re.sub(r"\s+", "", inner)):
             continue
+        if allowed_exact:
+            if compact in allowed_exact:
+                continue
+            m_rel = _SIMPLE_REL_NUM_RE.fullmatch(compact)
+            if m_rel and m_rel.group(1) in allowed_exact:
+                continue
         disallowed.append(raw_math)
     return disallowed
 

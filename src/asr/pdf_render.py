@@ -176,9 +176,13 @@ LAYER_V2_CHECKLIST: list[dict[str, str]] = [
         "id": "SELF_EVIDENCE_AND_LEGEND_TAX",
         "title": "Self-Evidence & Legend Tax",
         "check": (
-            "Confirm schematics are self-evident without decoding an auxiliary key box, and flag "
-            "visual legend jargon (e.g., 'ringed bead', 'dashed even-d', 'open symbols', 'hollow', "
-            "'solid arcs', 'dashed arcs') leaking into captions or body prose."
+            "Observe whether schematics have standalone readability without long captions or "
+            "decoding an auxiliary key box—flagging unanchored orphan labels whose meaning cannot "
+            "be inferred from the figure, visual legend jargon (e.g., 'ringed bead', 'dashed "
+            "even-d', 'open symbols', 'hollow', 'solid arcs', 'dashed arcs') leaking into captions "
+            "or body prose, and premise misalignment (never print a truncated partial subset of "
+            "theorem premises in a figure label; if full conditions do not fit, use an honest "
+            "general label)."
         ),
     },
     {
@@ -193,9 +197,11 @@ LAYER_V2_CHECKLIST: list[dict[str, str]] = [
         "id": "CROSS_PANEL_ENCODING_CONSISTENCY",
         "title": "Cross-Panel Encoding Consistency",
         "check": (
-            "Confirm open vs. filled markers, dashed vs. solid lines, legend encodings, and "
-            "schematic/flowchart row-order and semantic color-encoding rules maintain identical "
-            "semantics across all subpanels and diagram branches of the figure and manuscript."
+            "Observe whether open vs. filled markers, dashed vs. solid lines, legend encodings, "
+            "and schematic/flowchart row-order and semantic color-encoding rules maintain identical "
+            "semantics across all subpanels and diagram branches of the figure and manuscript, and "
+            "whether visual encoding and layout accurately match physical and logical roles (with "
+            "clear visual separation between adjacent subpanels and legible visual hierarchy)."
         ),
     },
     {
@@ -203,9 +209,12 @@ LAYER_V2_CHECKLIST: list[dict[str, str]] = [
         "title": "Flowchart Grammar & Clutter",
         "check": (
             "Observe whether decision nodes use standard diamond shapes rather than plain rectangles "
-            "or heavy double black borders, confirm 100% theorem-label coverage across all diagram "
-            "branches (no branch silently omitting its theorem reference), and spot figure clutter "
-            "such as embedded author-year citations or ambiguous 'SM Sx' tags."
+            "or heavy double black borders, whether Yes/No decision branches lead to logical "
+            "consequences or operational next steps—never hanging illustrative examples directly at "
+            "decision endpoints (put examples in separate labeled sideboxes/callouts)—confirm 100% "
+            "theorem-label coverage across all diagram branches (no branch silently omitting its "
+            "theorem reference), and spot figure clutter such as embedded author-year citations or "
+            "ambiguous 'SM Sx' tags."
         ),
     },
     {
@@ -241,15 +250,23 @@ VISUAL_REVIEW_PROTOCOL: str = (
     "illegible small font sizes, overlapping text/legends, broken aspect ratios, and awkward page breaks. "
     "Layer V2 (Visual Information Architecture — diagnostic observations only): (1) VISUAL_HIERARCHY — "
     "top-3 core concepts/quantities occupy primary visual focus (not footnotes/arrow tags); "
-    "(2) SELF_EVIDENCE_AND_LEGEND_TAX — schematics are self-evident without auxiliary key decoding and "
-    "captions/prose avoid visual legend jargon; (3) MINIMAL_DATA_FOCUS — numeric plots avoid crowding "
-    "focal curves with near-zero flat baselines or redundant scatter; (4) CROSS_PANEL_ENCODING_CONSISTENCY — "
-    "open/filled markers, dashed/solid styles, and schematic/flowchart row-order and semantic "
-    "color-encoding rules keep identical semantics across all subpanels and branches; "
+    "(2) SELF_EVIDENCE_AND_LEGEND_TAX — schematics have standalone readability without long "
+    "captions or auxiliary key decoding (no unanchored orphan labels whose meaning cannot be "
+    "inferred from the figure), captions/prose avoid visual legend jargon, and figure labels "
+    "maintain premise alignment (never print a truncated partial subset of theorem premises; if "
+    "full conditions do not fit, use an honest general label); "
+    "(3) MINIMAL_DATA_FOCUS — numeric plots avoid crowding focal curves with near-zero flat "
+    "baselines or redundant scatter; (4) CROSS_PANEL_ENCODING_CONSISTENCY — open/filled markers, "
+    "dashed/solid styles, and schematic/flowchart row-order and semantic color-encoding rules keep "
+    "identical semantics across all subpanels and branches, while visual encoding and layout "
+    "accurately match physical/logical roles (clear visual separation between adjacent subpanels "
+    "and legible visual hierarchy); "
     "(5) FLOWCHART_GRAMMAR_AND_CLUTTER — decision nodes use standard diamonds (not plain rectangles or "
-    "heavy double borders), all diagram branches maintain 100% theorem-label coverage (no branch "
-    "silently omitting its theorem reference), and figures avoid embedded author-year citations or "
-    "'SM Sx' clutter; "
+    "heavy double borders), Yes/No decision branches lead to logical consequences or operational "
+    "next steps rather than hanging illustrative examples directly at decision endpoints (put "
+    "examples in separate labeled sideboxes/callouts), all diagram branches maintain 100% "
+    "theorem-label coverage (no branch silently omitting its theorem reference), and figures avoid "
+    "embedded author-year citations or 'SM Sx' clutter; "
     "(6) SLOT_VALUE_AND_INLINE_FIT — two-column slots carry core mechanisms/primary data rather than "
     "formula-level repetition and compact examples fit single-column inline diagrams; "
     "(7) AXIS_AND_CALLOUT_ALIGNMENT — top phase-bar x-axes align pixel-for-pixel with main panels, "

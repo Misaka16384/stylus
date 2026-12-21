@@ -442,3 +442,72 @@ def test_check_pdf_caption_sync_figure_ambiguous_or_informal_abbr(tmp_path: Path
     assert sync_clean["synced"] is True
     assert sync_clean["issues"] == []
 
+
+def test_layer_v2_v54_checklist_and_protocol_upgrades() -> None:
+    """Verify universal Layer V2 upgrades for items (2), (4), (5), Visibility Lens invariant, and zero color policing."""
+    assert len(LAYER_V2_CHECKLIST) == 8
+    ids = [item["id"] for item in LAYER_V2_CHECKLIST]
+    assert ids == [
+        "VISUAL_HIERARCHY",
+        "SELF_EVIDENCE_AND_LEGEND_TAX",
+        "MINIMAL_DATA_FOCUS",
+        "CROSS_PANEL_ENCODING_CONSISTENCY",
+        "FLOWCHART_GRAMMAR_AND_CLUTTER",
+        "SLOT_VALUE_AND_INLINE_FIT",
+        "AXIS_AND_CALLOUT_ALIGNMENT",
+        "FIRST_PAGE_ANCHOR_CHECK",
+    ]
+
+    by_id = {item["id"]: item["check"].lower() for item in LAYER_V2_CHECKLIST}
+    proto = VISUAL_REVIEW_PROTOCOL
+    proto_lower = proto.lower()
+
+    # Visibility Lens Only + Hard Red Line: never police color palettes or decorative aesthetics
+    assert "diagnostic observations only" in proto_lower
+    assert "NEVER police color palettes or decorative aesthetics." in proto
+    all_v2_text = proto_lower + "\n" + "\n".join(by_id.values())
+    forbidden_color_policing_terms = (
+        "background tint",
+        "tint fill",
+        "light tint",
+        "colored box",
+        "color scheme",
+        "pastel",
+        "box fill",
+        "fill color",
+    )
+    for term in forbidden_color_policing_terms:
+        assert term not in all_v2_text, f"Unexpected color-policing phrasing found: {term!r}"
+
+    # Universal enhancement 1: Item (2) SELF_EVIDENCE_AND_LEGEND_TAX
+    item2 = by_id["SELF_EVIDENCE_AND_LEGEND_TAX"]
+    for phrase in (
+        "standalone readability without long captions",
+        "unanchored orphan labels",
+        "truncated partial subset of theorem premises",
+        "honest general label",
+    ):
+        assert phrase in item2, f"Missing {phrase!r} in item (2) checklist"
+        assert phrase in proto_lower, f"Missing {phrase!r} in VISUAL_REVIEW_PROTOCOL"
+
+    # Universal enhancement 2: Item (4) CROSS_PANEL_ENCODING_CONSISTENCY
+    item4 = by_id["CROSS_PANEL_ENCODING_CONSISTENCY"]
+    for phrase in (
+        "visual encoding and layout accurately match",
+        "clear visual separation between adjacent subpanels",
+        "legible visual hierarchy",
+    ):
+        assert phrase in item4, f"Missing {phrase!r} in item (4) checklist"
+        assert phrase in proto_lower, f"Missing {phrase!r} in VISUAL_REVIEW_PROTOCOL"
+
+    # Universal enhancement 2: Item (5) FLOWCHART_GRAMMAR_AND_CLUTTER
+    item5 = by_id["FLOWCHART_GRAMMAR_AND_CLUTTER"]
+    for phrase in (
+        "yes/no decision branches",
+        "logical consequences or operational next steps",
+        "illustrative examples directly at decision endpoints",
+        "separate labeled sideboxes/callouts",
+    ):
+        assert phrase in item5, f"Missing {phrase!r} in item (5) checklist"
+        assert phrase in proto_lower, f"Missing {phrase!r} in VISUAL_REVIEW_PROTOCOL"
+
