@@ -11,6 +11,8 @@ Use this distilled rubric during **Phase 2 Step 2** when selecting the single be
 - **Avoid suffocating chains:** Prefer 2–3 crisp sentences over one over-compressed multi-clause pileup.
 - **Natural cohesion without skeleton-anchor echoing:** Reject candidates that mechanically repeat skeleton bullet prefixes word-for-word across adjacent sentences.
 - **No dangling `This`:** Reject sentence-initial bare `"This <verb>..."` lacking an explicit noun head (*"This potential..."* is clear; *"This yields..."* is ambiguous).
+- **Equal-footing coordination & anti-defensive over-hedging:** Prefer candidates that state equal-footing facts, phases, or branches directly in parallel rather than wrapping them in chains of defensive concessives (`although`/`but`/`however`), and state community-standard domain facts directly without chains of defensive `because`/`since`.
+- **Explicit anchors over floating spatial back-references:** Avoid bare floating spatial references (`the results above`, `as shown below`) where LaTeX floats can break adjacency—prefer explicit `Eq./Fig./Sec.` references or concrete noun phrases (distinct from physical/mathematical comparisons and bounds).
 
 ## 2. Idiomatic Physics Register, Syntactic Disambiguation & Conciseness
 - **Unpack coined compounds:** Reject stacked synthetic hyphens (`tau-commuting`, `support-minimal`) unless universally standard (`short-range`, `time-reversal`, `non-invertible`, `many-body`, `Kramers-Wannier`).
@@ -25,6 +27,7 @@ Use this distilled rubric during **Phase 2 Step 2** when selecting the single be
 ## 4. Natural Integration of `[POINTS]`, `[CONDITIONS]` & Physical-Level Precision
 - **No trailing condition dumps:** On dense paragraphs, prefer the candidate that places each regime, symmetry, or boundary condition (`periodic boundary conditions`, `thermodynamic limit`) where it physically acts rather than tacking a list onto the final clause.
 - **Physical-level & subject precision:** Align grammatical subjects and predicates with their physical level—distinguish microscopic conditions from the macroscopic phases or ground states they constrain, and attribute phase properties to states or observables rather than directly to operators.
+- **Physical-mediator continuity, orthogonal contrasting qualifiers & claim plurality/exclusivity:** Reject candidates that omit the physical mediator between cause and effect (no pseudo-causality), contrast a hypernym against one of its own subclasses instead of using same-level orthogonal terms, or distort claim plurality/exclusivity (prefer accurate multi-result/family framing and avoid bare `the + superlative` subjects).
 - **Exact quantifiers & unambiguous modifiers:** Reject candidates that drop limiting qualifiers (including conditional-existence clauses such as `"if it exists"`), introduce ambiguous `, which` clauses, or leave overloaded qualifiers (e.g., bare `symmetric`) ambiguous when multiple symmetries exist.
 
 ## 5. Calibrated Conviction, Objective Attribution & Method-Anchored Pivots

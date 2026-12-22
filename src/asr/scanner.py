@@ -40,6 +40,7 @@ from typing import Any
 
 from asr.glossary_audit import audit_terminology_and_domain
 from asr.manuscript_audits import (
+    _collapse_ws,
     audit_crossref_style_uniformity,
     audit_figure_forward_spoilers,
     audit_hygiene_observations,
@@ -222,6 +223,98 @@ _ACRONYM_DEF_RE = re.compile(
     r"(?:[A-Za-z][A-Za-z0-9-]+\s+){1,6}\(((?=[A-Z0-9]*[A-Z][A-Z0-9]*[A-Z])[A-Z][A-Z0-9]{1,5})\)"
 )
 _ACRONYM_USE_RE = re.compile(r"\b((?=[A-Z0-9]*[A-Z][A-Z0-9]*[A-Z])[A-Z][A-Z0-9]{2,5})\b")
+
+# v5.6.0 Visibility-lens acronym caps & regexes (redundant redefinition & stacked acronyms)
+REDUNDANT_ACRONYM_REDEF_CAP = 25
+STACKED_ACRONYMS_CAP = 20
+
+_ACRONYM_PAREN_CAND_RE = re.compile(
+    r"\(((?=[A-Z0-9]*[A-Z][A-Z0-9]*[A-Z])[A-Z][A-Z0-9]{1,5})s?\)"
+)
+_ACRONYM_REDEF_IGNORE: frozenset[str] = frozenset(
+    {
+        "PH", "II", "III", "IV", "VI", "VII", "VIII", "IX", "XI", "XII",
+        "XIII", "XIV", "XV", "XVI", "XVII", "XVIII", "XIX", "XX",
+    }
+)
+_ACRONYM_STOPWORDS: frozenset[str] = frozenset(
+    {"of", "the", "and", "for", "in", "on", "to", "with", "a", "an", "by", "from", "at", "as"}
+)
+_ACRONYM_TRAILING_HEADS: frozenset[str] = frozenset(
+    {
+        "state", "states", "phase", "phases", "model", "models", "system", "systems",
+        "theory", "theories", "effect", "effects", "method", "methods", "limit", "limits",
+        "regime", "regimes", "order", "orders", "class", "classes", "flow", "flows",
+        "transition", "transitions", "insulator", "insulators", "liquid", "liquids",
+        "chain", "chains", "lattice", "lattices", "invariant", "invariants", "duality",
+        "dualities", "correspondence", "symmetry", "symmetries", "operator", "operators",
+        "problem", "equation", "equations", "approach", "framework", "formalism",
+    }
+)
+_ACRONYM_DIGIT_WORDS: dict[str, tuple[str, ...]] = {
+    "1": ("1", "one", "first", "single"),
+    "2": ("2", "two", "second", "double"),
+    "3": ("3", "three", "third", "triple"),
+    "4": ("4", "four", "fourth"),
+}
+_ACRONYM_HARD_BREAK_RE = re.compile(r"[.;:?!()\[\]—]|---|__ph__")
+_INLINE_FMT_UNWRAP_RE = re.compile(
+    r"\\(?:emph|textbf|textit|textrm|textsl|textsc|textnormal|textup|textsf|underline)\{([^{}]*)\}"
+)
+_METADATA_MACRO_STRIP_RE = re.compile(
+    r"\\(?:author|affiliation|altaffiliation|address|email|homepage|collaboration|date|"
+    r"pacs|keywords|preprint|thanks|bibliography|bibliographystyle|documentclass|usepackage|"
+    r"includegraphics|label|ref|eqref|extref|Extref|cref|Cref|autoref|cite|citep|citet|"
+    r"onlinecite|url|href|texttt|path|newcommand|renewcommand|providecommand|"
+    r"DeclareMathOperator|def|begin|end)\*?(?:\[[^\]]*\])?\s*\{"
+)
+_TITLE_CMD_RE = re.compile(r"\\title\*?(?:\[[^\]]*\])?\s*\{")
+_PROSE_CMD_UNWRAP_RE = re.compile(
+    r"\\(?:section|subsection|subsubsection|paragraph|caption)\*?(?:\[[^\]]*\])?\s*\{"
+)
+_LETTERHEAD_CMD_RE = re.compile(r"\\letterhead\*?\s*\{")
+_STACKED_ACRONYM_IGNORE: frozenset[str] = frozenset(
+    {
+        # Roman numerals (>=2 letters)
+        "II", "III", "IV", "VI", "VII", "VIII", "IX", "XI", "XII",
+        "XIII", "XIV", "XV", "XVI", "XVII", "XVIII", "XIX", "XX",
+        # Document, reference, web, file, publisher, funding & institution markers
+        "SM", "SI", "URL", "URI", "PDF", "DOI", "HTML", "XML", "JSON", "YAML",
+        "CSV", "PNG", "SVG", "EPS", "JPG", "JPEG", "TEX", "BIB", "TOC",
+        "APS", "PRL", "PRB", "PRA", "PRC", "PRD", "PRE", "PRX", "PRR", "RMP",
+        "JHEP", "NPB", "PLB", "CMP", "JMP", "PNAS", "IEEE", "IOP", "NJP",
+        "ISSN", "ISBN", "ORCID", "ARXIV", "NSF", "DOE", "ERC", "NSFC", "JSPS",
+        "DFG", "UKRI", "CNRS", "MPG", "CERN", "NIST", "NASA", "USA", "UK", "EU", "US",
+        "FIG", "FIGS", "EQ", "EQS", "SEC", "SECS", "REF", "REFS", "TAB", "APP",
+        "THM", "PROP", "LEM", "COR", "DEF", "REM", "EX", "SUPP",
+        "TODO", "FIXME", "TBD", "XXX", "NOTE", "PH",
+        # All-caps SI / physics units & standard non-domain acronyms
+        "HZ", "KHZ", "MHZ", "GHZ", "THZ", "EV", "MEV", "KEV", "GEV", "TEV", "PEV",
+        "PA", "KPA", "MPA", "GPA", "DB", "AU", "LY", "PC", "KPC", "MPC", "GPC",
+        "AMU", "MOL", "RAD", "SR", "LM", "LX", "BQ", "GY", "SV", "KAT", "WB",
+        "OE", "KOE", "EMU", "ESU", "CGS", "MKS", "MKSA", "STP", "NTP",
+        # Common short English / Latin words when uppercased
+        "IN", "ON", "OF", "TO", "BY", "AS", "AT", "AN", "OR", "IF", "IS", "IT",
+        "BE", "WE", "NO", "SO", "DO", "UP", "GO", "HE", "ME", "MY", "OK", "ID",
+        "VS", "ET", "AL", "EG", "IE", "CF", "NB", "PS", "AM", "PM", "AD", "BC",
+        "CE", "BCE", "THE", "AND", "FOR", "NOT", "BUT", "ARE", "WAS", "ALL",
+        "ANY", "CAN", "HAD", "HAS", "HER", "HIS", "HOW", "ITS", "MAY", "NEW",
+        "NOW", "OLD", "ONE", "OUR", "OUT", "OWN", "PER", "RUN", "SEE", "SET",
+        "SUM", "TOP", "TWO", "USE", "VIA", "WAY", "WHO", "WHY", "YET", "END",
+        "LOW", "MAX", "MIN", "MOD", "NUM", "RAW", "RED", "SUB", "SUP", "VAR",
+    }
+)
+_COMMON_UPPER_HEADING_WORDS: frozenset[str] = frozenset(
+    {
+        "THE", "AND", "FOR", "WITH", "FROM", "INTO", "OVER", "UNDER", "BETWEEN",
+        "INTRODUCTION", "RESULTS", "RESULT", "DISCUSSION", "CONCLUSION", "CONCLUSIONS",
+        "METHOD", "METHODS", "MODEL", "MODELS", "SETUP", "PROOF", "PROOFS",
+        "SUMMARY", "APPENDIX", "THEOREM", "LEMMA", "MAIN", "DATA", "TABLE",
+        "FIGURE", "SECTION", "PART", "CASE", "NOTES", "TEXT", "MATTER",
+        "ACKNOWLEDGMENTS", "ACKNOWLEDGEMENTS", "REFERENCES", "SUPPLEMENTAL", "MATERIAL",
+    }
+)
+_STACKED_TOKEN_RE = re.compile(r"(?<![A-Za-z0-9_\\/])([A-Z]{2,8})s?(?![A-Za-z0-9_/])")
 
 _DISPLAY_MATH_BEGIN_RE = re.compile(
     r"\\begin\{(?:equation|align|alignat|gather|multline|flalign|eqnarray|displaymath)\*?\}"
@@ -419,6 +512,9 @@ class PaperScanReport:
     unexplained_specialist_terms: list[dict[str, Any]] = field(default_factory=list)
     skim_view: dict[str, Any] = field(default_factory=dict)
     reader_path_clues: dict[str, Any] = field(default_factory=dict)
+    # v5.6.0 Visibility Lens Audits (Acronym Redefinition & Stacking)
+    redundant_acronym_redefinition: list[dict[str, Any]] = field(default_factory=list)
+    stacked_acronyms: list[dict[str, Any]] = field(default_factory=list)
     # Summary
     total_word_counts: dict[str, int] = field(default_factory=dict)
     macro_review_protocol: str = ""
@@ -1168,6 +1264,479 @@ def _scan_acronyms(
         )
 
     return findings, sorted(known)
+
+
+def _unwrap_inline_fmt(text: str) -> str:
+    """Unwrap simple LaTeX text-styling macros (`\\emph{...}`, `\\textbf{...}`, etc.)."""
+    out = text
+    for _ in range(3):
+        nxt = _INLINE_FMT_UNWRAP_RE.sub(r"\1", out)
+        if nxt == out:
+            break
+        out = nxt
+    return out
+
+
+def _strip_balanced_macros(text: str, pat: re.Pattern[str]) -> str:
+    """Remove balanced-brace command invocations matching `pat` (whose match ends at `{`)."""
+    out: list[str] = []
+    pos = 0
+    n = len(text)
+    while pos < n:
+        m = pat.search(text, pos)
+        if not m:
+            out.append(text[pos:])
+            break
+        out.append(text[pos : m.start()])
+        end = _scan_balanced(text, m.end() - 1, "{", "}")
+        if end is None:
+            pos = m.end()
+        else:
+            # Consume immediately adjacent brace args (e.g. \newcommand{\X}{Y}, \href{u}{t})
+            while end < n and text[end] == "{":
+                nxt_end = _scan_balanced(text, end, "{", "}")
+                if nxt_end is None:
+                    break
+                end = nxt_end
+            out.append(" __cmd__ ")
+            pos = end
+    return "".join(out)
+
+
+def _unwrap_balanced_prose_cmds(text: str) -> str:
+    """Keep the prose title argument of `\\section{...}`/`\\caption{...}`/`\\letterhead{Title}{lbl}`."""
+    # 1. \letterhead{Title}{sec:label} -> keep Title, drop second brace argument
+    out: list[str] = []
+    pos = 0
+    n = len(text)
+    while pos < n:
+        m = _LETTERHEAD_CMD_RE.search(text, pos)
+        if not m:
+            out.append(text[pos:])
+            break
+        out.append(text[pos : m.start()])
+        end1 = _scan_balanced(text, m.end() - 1, "{", "}")
+        if end1 is None:
+            pos = m.end()
+            continue
+        out.append(" " + text[m.end() : end1 - 1] + " ")
+        pos = end1
+        if pos < n and text[pos] == "{":
+            end2 = _scan_balanced(text, pos, "{", "}")
+            if end2 is not None:
+                pos = end2
+    cur = "".join(out)
+
+    # 2. \section{...}, \subsection{...}, \caption{...} -> keep inner prose
+    out2: list[str] = []
+    pos = 0
+    n = len(cur)
+    while pos < n:
+        m = _PROSE_CMD_UNWRAP_RE.search(cur, pos)
+        if not m:
+            out2.append(cur[pos:])
+            break
+        out2.append(cur[pos : m.start()])
+        end1 = _scan_balanced(cur, m.end() - 1, "{", "}")
+        if end1 is None:
+            pos = m.end()
+            continue
+        out2.append(" " + cur[m.end() : end1 - 1] + " ")
+        pos = end1
+    return "".join(out2)
+
+
+def _match_acronym_expansion(before_text: str, acr: str) -> str | None:
+    """Verify whether prose immediately before `(ACR)` explicitly expands `acr`.
+
+    Returns the matched expansion phrase (e.g., `"symmetry-protected topological"` or
+    `"quantum chromodynamics"`), or `None` for non-definition parenthetical mentions such as
+    `"in our numerical study (DMRG)"`.
+    """
+    acr_chars = [ch.lower() for ch in acr if ch.isalnum()]
+    if sum(1 for ch in acr_chars if ch.isalpha()) < 2:
+        return None
+
+    # Stop at the last sentence/clause/placeholder hard break (preserve `--` en-dash in eponymous names)
+    local = before_text
+    last_brk: int | None = None
+    for bm in _ACRONYM_HARD_BREAK_RE.finditer(local):
+        last_brk = bm.end()
+    if last_brk is not None:
+        local = local[last_brk:]
+
+    toks = [(m.start(), m.end(), m.group(0).lower()) for m in re.finditer(r"[A-Za-z0-9]+", local)]
+    if not toks:
+        return None
+    max_win = min(len(toks), len(acr_chars) + 5)
+    toks = toks[-max_win:]
+
+    def _matches_initial(ch: str, word: str) -> bool:
+        if ch in _ACRONYM_DIGIT_WORDS:
+            return word in _ACRONYM_DIGIT_WORDS[ch] or word.startswith(ch)
+        return bool(word) and word[0] == ch
+
+    def _try_window(end_i: int) -> str | None:
+        # Search from rightmost valid start_i leftward for minimal exact expansion phrase
+        req_initials = max(2, (len(acr_chars) * 3 + 4) // 5)  # ceil(0.6 * len) and >= 2
+
+        for start_i in range(end_i, -1, -1):
+            if not _matches_initial(acr_chars[0], toks[start_i][2]):
+                continue
+            if end_i - start_i + 1 > len(acr_chars) + 4:
+                break
+
+            sub_toks = [t[2] for t in toks[start_i : end_i + 1]]
+            m_len = len(sub_toks)
+            k_len = len(acr_chars)
+            best_initials = -1
+
+            def _dfs(
+                t_idx: int,
+                c_pos: int,
+                a_idx: int,
+                init_cnt: int,
+                skipped_non_stop: int,
+                used_last: bool,
+            ) -> None:
+                nonlocal best_initials
+                if a_idx == k_len:
+                    if used_last and init_cnt > best_initials:
+                        best_initials = init_cnt
+                    return
+                if init_cnt + (k_len - a_idx) <= best_initials:
+                    return
+                ch = acr_chars[a_idx]
+
+                # Option 1 (preferred): match initial of a subsequent token
+                ns = skipped_non_stop
+                for nxt_t in range(t_idx + 1, m_len):
+                    if nxt_t > t_idx + 1 and sub_toks[nxt_t - 1] not in _ACRONYM_STOPWORDS:
+                        ns += 1
+                        if ns > 1:
+                            break
+                    if _matches_initial(ch, sub_toks[nxt_t]):
+                        _dfs(
+                            nxt_t,
+                            1,
+                            a_idx + 1,
+                            init_cnt + 1,
+                            ns,
+                            used_last or (nxt_t == m_len - 1),
+                        )
+
+                # Option 2: match a later character inside the current token (e.g. chromodynamics -> cd)
+                if ch.isalpha():
+                    cur_w = sub_toks[t_idx]
+                    pos_in = cur_w.find(ch, c_pos)
+                    if pos_in != -1:
+                        _dfs(
+                            t_idx,
+                            pos_in + 1,
+                            a_idx + 1,
+                            init_cnt,
+                            skipped_non_stop,
+                            used_last or (t_idx == m_len - 1),
+                        )
+
+            _dfs(0, 1, 1, 1, 0, m_len == 1)
+            if best_initials >= req_initials:
+                return local[toks[start_i][0] : toks[end_i][1]].strip()
+        return None
+
+    end_idx = len(toks) - 1
+    found = _try_window(end_idx)
+    if found is not None:
+        return found
+    if end_idx >= 1 and toks[end_idx][2] in _ACRONYM_TRAILING_HEADS:
+        return _try_window(end_idx - 1)
+    return None
+
+
+def _scan_redundant_acronym_redefinitions(
+    lines: list[SourceLine],
+    *,
+    annotated_lines: list[tuple[SourceLine, bool]] | None = None,
+    mask_cache: dict[tuple[str, bool], Any] | None = None,
+) -> tuple[list[dict[str, Any]], int]:
+    """Visibility-lens locator for acronyms explicitly expanded more than once across the manuscript.
+
+    Emits factual `from_abstract: bool` so the Brain Agent can immediately distinguish
+    intentional Abstract->Body re-introduction (`from_abstract=True`) from duplicate
+    body-to-body redefinition (`from_abstract=False`).
+    """
+    annotated = annotated_lines if annotated_lines is not None else _iter_lines_with_math_state(lines)
+    abs_defs: dict[str, tuple[str, str]] = {}  # acr -> (loc, expansion)
+    body_defs: dict[str, tuple[str, str, str]] = {}  # acr -> (loc, region, expansion)
+
+    clues: list[dict[str, Any]] = []
+    total = 0
+
+    prev_key: tuple[str, str, int] | None = None
+    prev_prose_tail = ""
+
+    for ln, in_dm in annotated:
+        if ln.region not in ("abstract", "main", "appendix", "supplement") or in_dm:
+            prev_key = None
+            prev_prose_tail = ""
+            continue
+
+        cleaned = _strip_draft_annotations(_strip_tex_comment(ln.text))
+        if not cleaned.strip():
+            continue
+
+        mres = _cached_mask_text(cleaned, mask_numbers=True, cache=mask_cache)
+        prose = PLACEHOLDER_RE.sub(" __ph__ ", mres.masked)
+        prose = _unwrap_inline_fmt(_unwrap_balanced_prose_cmds(prose))
+        loc = f"{ln.file}:{ln.line_no}"
+
+        cur_key = (ln.file, ln.region, ln.paragraph_id)
+        prefix = prev_prose_tail + " " if (prev_key == cur_key and prev_prose_tail) else ""
+        full_prose = prefix + prose
+        prefix_len = len(prefix)
+
+        for m in _ACRONYM_PAREN_CAND_RE.finditer(prose):
+            acr = m.group(1)
+            if acr in _ACRONYM_REDEF_IGNORE or acr.isdigit():
+                continue
+            before_txt = full_prose[: prefix_len + m.start()]
+            expansion = _match_acronym_expansion(before_txt, acr)
+            if expansion is None:
+                continue
+
+            if ln.region == "abstract":
+                if acr in abs_defs:
+                    prior_loc, prior_exp = abs_defs[acr]
+                    total += 1
+                    if total <= REDUNDANT_ACRONYM_REDEF_CAP:
+                        clues.append(
+                            {
+                                "acronym": acr,
+                                "first_location": prior_loc,
+                                "first_region": "abstract",
+                                "first_expansion": prior_exp,
+                                "location": loc,
+                                "region": "abstract",
+                                "expansion": expansion,
+                                "from_abstract": True,
+                                "excerpt": _collapse_ws(cleaned, limit=180),
+                                "detail": (
+                                    f"Acronym '{acr}' expanded again as '{expansion} ({acr})' at {loc} (abstract) "
+                                    f"after earlier expansion at {prior_loc} (abstract)."
+                                ),
+                            }
+                        )
+                else:
+                    abs_defs[acr] = (loc, expansion)
+            else:
+                if acr in body_defs:
+                    prior_loc, prior_reg, prior_exp = body_defs[acr]
+                    total += 1
+                    if total <= REDUNDANT_ACRONYM_REDEF_CAP:
+                        clues.append(
+                            {
+                                "acronym": acr,
+                                "first_location": prior_loc,
+                                "first_region": prior_reg,
+                                "first_expansion": prior_exp,
+                                "location": loc,
+                                "region": ln.region,
+                                "expansion": expansion,
+                                "from_abstract": False,
+                                "excerpt": _collapse_ws(cleaned, limit=180),
+                                "detail": (
+                                    f"Acronym '{acr}' expanded again as '{expansion} ({acr})' at {loc} ({ln.region}) "
+                                    f"after earlier expansion at {prior_loc} ({prior_reg})."
+                                ),
+                            }
+                        )
+                else:
+                    if acr in abs_defs:
+                        prior_loc, prior_exp = abs_defs[acr]
+                        total += 1
+                        if total <= REDUNDANT_ACRONYM_REDEF_CAP:
+                            clues.append(
+                                {
+                                    "acronym": acr,
+                                    "first_location": prior_loc,
+                                    "first_region": "abstract",
+                                    "first_expansion": prior_exp,
+                                    "location": loc,
+                                    "region": ln.region,
+                                    "expansion": expansion,
+                                    "from_abstract": True,
+                                    "excerpt": _collapse_ws(cleaned, limit=180),
+                                    "detail": (
+                                        f"Acronym '{acr}' expanded as '{expansion} ({acr})' at {loc} ({ln.region}) "
+                                        f"after earlier Abstract expansion at {prior_loc}."
+                                    ),
+                                }
+                            )
+                    body_defs[acr] = (loc, ln.region, expansion)
+
+        prev_key = cur_key
+        prev_prose_tail = prose[-120:]
+
+    return clues, total
+
+
+def _is_all_caps_styled_text(text: str) -> bool:
+    """Return True if a heading/title line is styled entirely in ALL-CAPS English prose."""
+    words = [w for w in re.findall(r"[A-Za-z]+", text) if w != "ph" and w != "cmd"]
+    if len(words) < 2:
+        return False
+    if all(w.isupper() for w in words) and any(w in _COMMON_UPPER_HEADING_WORDS for w in words):
+        return True
+    return False
+
+
+def _find_stacked_acronym_runs_in_prose(prose_text: str) -> list[tuple[list[str], int, int]]:
+    """Return maximal adjacent runs of `>= 2` whitespace-separated all-caps domain acronyms."""
+    if _is_all_caps_styled_text(prose_text):
+        return []
+
+    matches = list(_STACKED_TOKEN_RE.finditer(prose_text))
+    if len(matches) < 2:
+        return []
+
+    runs: list[tuple[list[str], int, int]] = []
+    cur_tokens: list[str] = []
+    cur_start = 0
+    cur_end = 0
+
+    def _flush() -> None:
+        nonlocal cur_tokens, cur_start, cur_end
+        if len(cur_tokens) >= 2:
+            runs.append((list(cur_tokens), cur_start, cur_end))
+        cur_tokens = []
+
+    for m in matches:
+        base_tok = m.group(1)
+        if base_tok in _STACKED_ACRONYM_IGNORE:
+            _flush()
+            continue
+        surface_tok = m.group(0)
+        if not cur_tokens:
+            cur_tokens = [surface_tok]
+            cur_start = m.start()
+            cur_end = m.end()
+        else:
+            gap = prose_text[cur_end : m.start()]
+            # Strictly whitespace-separated adjacency (commas, slashes, hyphens, parens, placeholders break runs)
+            if re.fullmatch(r"[ \t\n~]+", gap):
+                cur_tokens.append(surface_tok)
+                cur_end = m.end()
+            else:
+                _flush()
+                cur_tokens = [surface_tok]
+                cur_start = m.start()
+                cur_end = m.end()
+
+    _flush()
+    return runs
+
+
+def _scan_stacked_acronyms(
+    lines: list[SourceLine],
+    *,
+    annotated_lines: list[tuple[SourceLine, bool]] | None = None,
+    mask_cache: dict[tuple[str, bool], Any] | None = None,
+) -> tuple[list[dict[str, Any]], int]:
+    """Visibility-lens locator for `>= 2` adjacent all-caps domain acronyms in titles, abstracts, or prose."""
+    annotated = annotated_lines if annotated_lines is not None else _iter_lines_with_math_state(lines)
+    clues: list[dict[str, Any]] = []
+    total = 0
+
+    def _scan_segment(raw_seg: str, loc: str, region: str) -> None:
+        nonlocal total
+        uncommented = "\n".join(_strip_tex_comment(s) for s in raw_seg.splitlines())
+        cleaned = _strip_draft_annotations(uncommented)
+        if not cleaned.strip():
+            return
+        mres = _cached_mask_text(cleaned, mask_numbers=True, cache=mask_cache)
+        prose = PLACEHOLDER_RE.sub(" __ph__ ", mres.masked)
+        prose = _strip_balanced_macros(prose, _METADATA_MACRO_STRIP_RE)
+        prose = _unwrap_inline_fmt(_unwrap_balanced_prose_cmds(prose))
+        # Strip residual bare control sequences (e.g. \maketitle, \noindent, \LaTeX) without eating adjacent text
+        prose = re.sub(r"\\[A-Za-z@]+\*?", " ", prose)
+
+        for tokens, r_start, r_end in _find_stacked_acronym_runs_in_prose(prose):
+            total += 1
+            if total <= STACKED_ACRONYMS_CAP:
+                ctx_raw = prose[max(0, r_start - 60) : min(len(prose), r_end + 60)]
+                ctx_clean = re.sub(r"__(?:ph|cmd)__", "", ctx_raw)
+                ctx_str = _collapse_ws(ctx_clean, limit=180) or _collapse_ws(cleaned, limit=180)
+                span_str = " ".join(tokens)
+                clues.append(
+                    {
+                        "location": loc,
+                        "region": region,
+                        "tokens": tokens,
+                        "span": span_str,
+                        "context": ctx_str,
+                        "detail": (
+                            f"{len(tokens)} adjacent all-caps acronyms ({span_str}) at {loc} ({region})."
+                        ),
+                    }
+                )
+
+    # First extract `\title{...}` spans (works for both preamble and main-region titles, including multi-line)
+    by_file: dict[str, list[tuple[int, SourceLine, bool]]] = defaultdict(list)
+    for idx, (ln, in_dm) in enumerate(annotated):
+        by_file[ln.file].append((idx, ln, in_dm))
+
+    title_line_spans: dict[int, list[tuple[int, int]]] = defaultdict(list)
+    title_entries: list[tuple[int, str, str]] = []  # (ann_idx, title_body, loc)
+
+    for _fname, flist in by_file.items():
+        joined = "\n".join(ln.text for _i, ln, _dm in flist)
+        starts: list[int] = []
+        off = 0
+        for _i, ln, _dm in flist:
+            starts.append(off)
+            off += len(ln.text) + 1
+        for tm in _TITLE_CMD_RE.finditer(joined):
+            brace_pos = tm.end() - 1
+            end_pos = _scan_balanced(joined, brace_pos, "{", "}")
+            if end_pos is None:
+                continue
+            li = max(0, bisect_right(starts, tm.start()) - 1)
+            ann_i, t_ln, _dm = flist[li]
+            title_body = joined[brace_pos + 1 : end_pos - 1]
+            title_entries.append((ann_i, title_body, f"{t_ln.file}:{t_ln.line_no}"))
+            # Mark character slices covered by `\title{...}` on each spanned line so main-pass won't double-count
+            for k in range(li, len(flist)):
+                k_start = starts[k]
+                k_end = k_start + len(flist[k][1].text)
+                if k_start >= end_pos:
+                    break
+                ov_s = max(tm.start(), k_start) - k_start
+                ov_e = min(end_pos, k_end) - k_start
+                if ov_e > ov_s:
+                    title_line_spans[flist[k][0]].append((ov_s, ov_e))
+
+    title_by_ann: dict[int, list[tuple[str, str]]] = defaultdict(list)
+    for ann_i, t_body, t_loc in title_entries:
+        title_by_ann[ann_i].append((t_body, t_loc))
+
+    for ann_idx, (ln, in_dm) in enumerate(annotated):
+        if ann_idx in title_by_ann:
+            for t_body, t_loc in title_by_ann[ann_idx]:
+                _scan_segment(t_body, t_loc, "title")
+
+        if ln.region not in ("abstract", "main", "appendix", "supplement") or in_dm:
+            continue
+
+        line_txt = ln.text
+        if ann_idx in title_line_spans:
+            # Blank out the `\title{...}` span already scanned under region="title"
+            spans = sorted(title_line_spans[ann_idx], reverse=True)
+            for s_i, e_i in spans:
+                line_txt = line_txt[:s_i] + " " + line_txt[e_i:]
+
+        _scan_segment(line_txt, f"{ln.file}:{ln.line_no}", ln.region)
+
+    return clues, total
 
 
 def _scan_jargon_and_rules(
@@ -3592,6 +4161,12 @@ def scan_paper(
     acronym_issues, known_acronyms = _scan_acronyms(
         lines, effective_rules, annotated_lines=annotated_lines, mask_cache=mask_cache
     )
+    redundant_acronym_redef, total_redundant_acronym_redef = _scan_redundant_acronym_redefinitions(
+        lines, annotated_lines=annotated_lines, mask_cache=mask_cache
+    )
+    stacked_acronyms, total_stacked_acronyms = _scan_stacked_acronyms(
+        lines, annotated_lines=annotated_lines, mask_cache=mask_cache
+    )
 
     # Lightweight single parse of figure environments & caption coordinates (avoids double _scan_figures)
     fig_blocks, caption_line_keys = _extract_figure_blocks(lines)
@@ -3869,6 +4444,8 @@ def scan_paper(
         skim_view.get("total_entries", len(skim_view.get("entries") or ()))
     )
     struct_summary["reader_path_counts"] = dict(reader_path_clues.get("counts", {}))
+    struct_summary["total_redundant_acronym_redefinition"] = total_redundant_acronym_redef
+    struct_summary["total_stacked_acronyms"] = total_stacked_acronyms
 
     peak_concept_density = (
         max(float(a["concept_density_per_100w"]) for a in paragraph_load_alerts)
@@ -4020,6 +4597,8 @@ def scan_paper(
         unexplained_specialist_terms=unexplained_specialist_terms,
         skim_view=skim_view,
         reader_path_clues=reader_path_clues,
+        redundant_acronym_redefinition=redundant_acronym_redef,
+        stacked_acronyms=stacked_acronyms,
         total_word_counts=word_counts,
         macro_review_protocol=MACRO_REVIEW_PROTOCOL,
         profile=effective_profile,

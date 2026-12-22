@@ -511,3 +511,104 @@ def test_layer_v2_v54_checklist_and_protocol_upgrades() -> None:
         assert phrase in item5, f"Missing {phrase!r} in item (5) checklist"
         assert phrase in proto_lower, f"Missing {phrase!r} in VISUAL_REVIEW_PROTOCOL"
 
+
+def test_layer_v2_v56_universal_structural_upgrades() -> None:
+    """Verify v5.6 universal Layer V2 cues on items (2), (4), (5), (6), (8) and strict red-line invariants."""
+    expected_ids = [
+        "VISUAL_HIERARCHY",
+        "SELF_EVIDENCE_AND_LEGEND_TAX",
+        "MINIMAL_DATA_FOCUS",
+        "CROSS_PANEL_ENCODING_CONSISTENCY",
+        "FLOWCHART_GRAMMAR_AND_CLUTTER",
+        "SLOT_VALUE_AND_INLINE_FIT",
+        "AXIS_AND_CALLOUT_ALIGNMENT",
+        "FIRST_PAGE_ANCHOR_CHECK",
+    ]
+    assert len(LAYER_V2_CHECKLIST) == 8
+    assert [item["id"] for item in LAYER_V2_CHECKLIST] == expected_ids
+
+    by_id = {item["id"]: item["check"].lower() for item in LAYER_V2_CHECKLIST}
+    proto = VISUAL_REVIEW_PROTOCOL
+    proto_lower = proto.lower()
+
+    # Visibility Lens Only + Hard Red Line verbatim intact
+    red_line = "NEVER police color palettes or decorative aesthetics."
+    assert "diagnostic observations only" in proto_lower
+    assert red_line in proto
+
+    # Zero color/background-tint/decorative-styling rules outside the explicit red-line sentence
+    proto_without_red_line = proto.replace(red_line, "").lower()
+    all_v2_body = proto_without_red_line + "\n" + "\n".join(by_id.values())
+    forbidden_aesthetic_terms = (
+        "background tint",
+        "white background",
+        "light background",
+        "tint fill",
+        "light tint",
+        "colored box",
+        "color scheme",
+        "color palette",
+        "decorative styling",
+        "pastel",
+        "box fill",
+        "fill color",
+    )
+    for term in forbidden_aesthetic_terms:
+        assert term not in all_v2_body, f"Forbidden color/aesthetic rule found: {term!r}"
+
+    # Item (2) SELF_EVIDENCE_AND_LEGEND_TAX: generic-vs-example symbol scope + reading entry point
+    item2 = by_id["SELF_EVIDENCE_AND_LEGEND_TAX"]
+    for phrase in (
+        "specific-model symbols",
+        "concrete worked example",
+        "label it explicitly as an example",
+        "clear visual reading entry point",
+    ):
+        assert phrase in item2, f"Missing {phrase!r} in item (2) checklist"
+        assert phrase in proto_lower, f"Missing {phrase!r} in VISUAL_REVIEW_PROTOCOL"
+
+    # Item (4) CROSS_PANEL_ENCODING_CONSISTENCY: intermediate-vs-final separation + cross-step continuity
+    item4 = by_id["CROSS_PANEL_ENCODING_CONSISTENCY"]
+    for phrase in (
+        "intermediate-vs-final encoding separation",
+        "unresolved intermediate branches",
+        "final outcome states",
+        "premature conclusion leakage",
+        "cross-step example continuity",
+        "silently swapping the example object mid-way",
+    ):
+        assert phrase in item4, f"Missing {phrase!r} in item (4) checklist"
+        assert phrase in proto_lower, f"Missing {phrase!r} in VISUAL_REVIEW_PROTOCOL"
+
+    # Item (5) FLOWCHART_GRAMMAR_AND_CLUTTER: action-oriented step labels + single numbering hierarchy
+    item5 = by_id["FLOWCHART_GRAMMAR_AND_CLUTTER"]
+    for phrase in (
+        "action-oriented step labels",
+        "concrete actions",
+        "step 1/2/3",
+        "input-operation-output",
+        "single numbering hierarchy",
+        "redundant numbering schemes",
+    ):
+        assert phrase in item5, f"Missing {phrase!r} in item (5) checklist"
+        assert phrase in proto_lower, f"Missing {phrase!r} in VISUAL_REVIEW_PROTOCOL"
+
+    # Item (6) SLOT_VALUE_AND_INLINE_FIT: single clear purpose per figure
+    item6 = by_id["SLOT_VALUE_AND_INLINE_FIT"]
+    for phrase in (
+        "single clear purpose",
+        "overlapping redundancy across figures",
+    ):
+        assert phrase in item6, f"Missing {phrase!r} in item (6) checklist"
+        assert phrase in proto_lower, f"Missing {phrase!r} in VISUAL_REVIEW_PROTOCOL"
+
+    # Item (8) FIRST_PAGE_ANCHOR_CHECK: Abstract <-> Fig. 1 visual-abstraction alignment
+    item8 = by_id["FIRST_PAGE_ANCHOR_CHECK"]
+    for phrase in (
+        "visual-abstraction alignment",
+        "skimming abstract + fig. 1",
+        "coherent first-pass loop",
+    ):
+        assert phrase in item8, f"Missing {phrase!r} in item (8) checklist"
+        assert phrase in proto_lower, f"Missing {phrase!r} in VISUAL_REVIEW_PROTOCOL"
+

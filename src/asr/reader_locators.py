@@ -1,9 +1,10 @@
-"""Visibility-lens skim view and sequential reader-path locators (Stylus v5.3.0).
+"""Visibility-lens skim view and sequential reader-path locators (Stylus v5.3.0 / v5.6.0).
 
 Design contract (Visibility Lens Only — Zero Soft Pass/Fail Verdicts):
 - Emits `skim_view` (`SKIM_VIEW`) and `reader_path_clues` (`READER_PATH_CLUES`) across 6 factual
   locators: `main_symbol_decay_clues`, `symbol_heavy_stretches`, `tone_and_question_clues`,
-  `narrative_and_lexical_clues`, `subscript_proliferation_clues`, and `main_theorem_arrival`.
+  `narrative_and_lexical_clues` (including `ambiguous_spatial_backref` and
+  `concessive_hedge_cluster`), `subscript_proliferation_clues`, and `main_theorem_arrival`.
 - Never emits soft pass/fail verdicts, never blocks builds, and never modifies reranker scores.
 - Acyclic dependency graph: imports only stdlib + `asr.manuscript_audits`, `asr.masker`,
   `asr.mentor_lint`, `asr.rules` (NEVER `asr.scanner` or `asr.build_check`).
@@ -52,6 +53,8 @@ MAIN_SYMBOL_DECAY_CAP = 40
 SYMBOL_HEAVY_STRETCHES_CAP = 30
 TONE_AND_QUESTION_CAP = 40
 NARRATIVE_AND_LEXICAL_CAP = 60
+AMBIGUOUS_SPATIAL_BACKREF_CAP = 20
+CONCESSIVE_HEDGE_CLUSTER_CAP = 15
 SUBSCRIPT_PROLIFERATION_CAP = 40
 
 # ---------------------------------------------------------------------------
@@ -189,6 +192,203 @@ _SYMMETRIC_DISAMBIG_BEFORE_RE = re.compile(
 _SYMMETRIC_DISAMBIG_AFTER_RE = re.compile(
     r"^\s*(?:under|with\s+respect\s+to|bilinear|matrix|matrices|tensor|tensors|form|forms|polynomial)\b",
     re.IGNORECASE,
+)
+
+# ---------------------------------------------------------------------------
+# v5.6.0 Narrative Visibility Clues: ambiguous_spatial_backref & concessive_hedge_cluster
+# ---------------------------------------------------------------------------
+
+_SPATIAL_DISCOURSE_NOUNS = (
+    r"results?|equations?|formulas?|formulae|expressions?|relations?|identit(?:y|ies)|"
+    r"inequalit(?:y|ies)|bounds?|estimates?|derivations?|arguments?|discussions?|"
+    r"analyses|analysis|constructions?|definitions?|descriptions?|summaries|summary|"
+    r"figures?|plots?|panels?|tables?|diagrams?|schematics?|theorems?|lemmas?|"
+    r"propositions?|corollar(?:y|ies)|claims?|remarks?|examples?|procedures?|methods?|"
+    r"steps?|calculations?|computations?|proofs?|conditions?|assumptions?|criteria|"
+    r"criterion|rules?|properties|observations?|findings?|comparisons?|data|"
+    r"measurements?|predictions?|conclusions?|statements?|models?|setups?|mechanisms?|"
+    r"mappings?|transformations?|correspondences?"
+)
+_SPATIAL_DISCOURSE_PARTICIPLES = (
+    r"shown|discussed|derived|defined|described|summarized|outlined|noted|stated|"
+    r"mentioned|proved|proven|established|demonstrated|obtained|presented|illustrated|"
+    r"tabulated|listed|detailed|explained|introduced|constructed|computed|calculated|"
+    r"given|reported|analyzed|analysed|reviewed|argued|indicated|sketched|formulated|"
+    r"verified|confirmed|checked"
+)
+_SPATIAL_ACTIVE_VERBS = (
+    r"show|discuss|derive|define|describe|summarize|outline|note|state|prove|"
+    r"establish|demonstrate|present|illustrate|list|detail|explain|introduce|"
+    r"construct|compute|calculate|report|analyze|analyse|review|argue|sketch|"
+    r"formulate|verify|confirm|check|revisit|return\s+to|"
+    r"showed|discussed|derived|defined|described|summarized|outlined|noted|stated|"
+    r"proved|established|demonstrated|explained|argued|verified|confirmed"
+)
+
+_SPATIAL_BACKREF_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
+    (
+        "hyphen",
+        re.compile(
+            r"\b(?:above|below)-(?:mentioned|discussed|defined|derived|described|"
+            r"shown|stated|noted|listed|outlined|summarized|cited|presented|obtained|"
+            r"given|constructed|established|proved|proven)\b",
+            re.IGNORECASE,
+        ),
+    ),
+    (
+        "prenom",
+        re.compile(
+            rf"\b(?:the|these|those|our)\s+(?:above|below)\s+(?:{_SPATIAL_DISCOURSE_NOUNS})\b",
+            re.IGNORECASE,
+        ),
+    ),
+    (
+        "postnom",
+        re.compile(
+            rf"\b(?:the|these|those|our|this)\s+(?:[A-Za-z-]+\s+){{0,2}}?"
+            rf"(?:{_SPATIAL_DISCOURSE_NOUNS})\s+(?:immediately\s+|just\s+|right\s+)?(above|below)\b",
+            re.IGNORECASE,
+        ),
+    ),
+    (
+        "active",
+        re.compile(
+            rf"\b(?:as\s+)?we\s+(?:{_SPATIAL_ACTIVE_VERBS})\s+"
+            r"(?:immediately\s+|just\s+|right\s+)?(above|below)\b",
+            re.IGNORECASE,
+        ),
+    ),
+    (
+        "participle",
+        re.compile(
+            rf"\b(?:as\s+(?:seen|{_SPATIAL_DISCOURSE_PARTICIPLES})|"
+            rf"(?:{_SPATIAL_DISCOURSE_PARTICIPLES}))\s+"
+            r"(?:immediately\s+|just\s+|right\s+)?(above|below)\b",
+            re.IGNORECASE,
+        ),
+    ),
+    (
+        "see",
+        re.compile(
+            r"\b(?:see|cf\.?)\s+(?:immediately\s+|just\s+|right\s+)?(above|below)\b",
+            re.IGNORECASE,
+        ),
+    ),
+    (
+        "from_init",
+        re.compile(
+            r"(?:^|(?<=[;:.!?]\s)|(?<=[;:.!?]))\s*From\s+(above|below)\b"
+            r"(?=\s*[,;:]|\s+(?:we|it|one|this|these|the\s+(?:same|resulting|preceding|following))\b)",
+            re.IGNORECASE,
+        ),
+    ),
+    (
+        "from_infer",
+        re.compile(
+            r"\b(?:follows?|following|evident|clear|obvious|apparent|"
+            r"deduc(?:ed|ing)|infer(?:red|ring)|conclud(?:ed|ing)|"
+            r"substitut(?:ed|ing)|insert(?:ed|ing))\s+"
+            r"(?:directly\s+|immediately\s+)?from\s+(above|below)\b",
+            re.IGNORECASE,
+        ),
+    ),
+)
+
+_SPATIAL_BOUND_OR_DIR_BEFORE_RE = re.compile(
+    r"\b(?:bound(?:ed|s|ing|edness)?|limit(?:ed|ing)?|dominat(?:ed|es|ing)|"
+    r"majoriz(?:ed|es|ing)|minoriz(?:ed|es|ing)|approach(?:es|ed|ing)?|"
+    r"tend(?:s|ed|ing)?|converg(?:es|ed|ing)?|diverge(?:s|d|ing)?|"
+    r"cutoff|cut\s+off|illuminat(?:ed|es|ing)|view(?:ed|s|ing)|incident|"
+    r"imping(?:e|es|ed|ing)|cool(?:ed|s|ing)|heat(?:ed|s|ing)|"
+    r"press(?:ed|es|ing)|push(?:ed|es|ing)|pull(?:ed|s|ing))\b",
+    re.IGNORECASE,
+)
+_SPATIAL_BOUND_BY_OR_BOTH_AFTER_RE = re.compile(
+    r"^\s*(?:by\b|(?:and|or)\s+(?:from\s+)?(?:above|below)\b)",
+    re.IGNORECASE,
+)
+_SPATIAL_MATH_OR_NUM_AFTER_RE = re.compile(r"^\s*(?:<MATH_|<DMATH_|<NUM_|\d)")
+_SPATIAL_PREP_OBJ_AFTER_RE = re.compile(
+    r"^\s*(?:"
+    r"the|a|an|these|those|its|their|our|my|your|any|some|each|every|all|no|"
+    r"(?:this|that)\s+(?:gap|threshold|critical|fermi|cutoff|energy|energies|temperature|"
+    r"value|values|limit|limits|bound|bounds|level|levels|point|points|scale|scales|"
+    r"regime|density|filling|doping|frequency|mass|momentum|field|barrier|ceiling|floor|"
+    r"surface|plane|line|curve|axis|dimension|order|number|rate|pressure|voltage|current|"
+    r"flux|noise|baseline|background|band|edge|well|horizon|plate|substrate|peak|minimum|"
+    r"maximum|mean|average|median|onset|crossover|saturation|percolation)|"
+    r"zero|one|two|three|four|half|unity|full|both|certain|such|"
+    r"critical|fermi|room|ambient|curie|neel|néel|debye|planck|schwinger|electroweak|"
+    r"chiral|dirac|weyl|landau|unruh|hawking|bkt|kosterlitz|quantum|classical|thermal|"
+    r"chemical|magnetic|electric|optical|superconducting|normal|metallic|insulating|"
+    r"bulk|surface|edge|ground|excited|vacuum|continuum|upper|lower|bare|renormalized|"
+    r"effective|finite|infinite|small|large|high|low|nonzero|non-zero|positive|negative|"
+    r"integer|real|threshold|gap|cutoff|band|filling|doping|density|energy|energies|"
+    r"temperature|temperatures|pressure|frequency|frequencies|mass|masses|momentum|"
+    r"momenta|field|fields|flux|voltage|current|coupling|scale|scales|dimension|"
+    r"dimensions|limit|limits|bound|bounds|barrier|well|ceiling|floor|horizon|plane|"
+    r"axis|line|curve|plate|substrate|noise|baseline|background|saturation|percolation|"
+    r"jamming|localization|melting|freezing|boiling|crossover|onset|peak|minimum|"
+    r"maximum|mean|average|median|level|levels|point|points|regime|regimes|window|"
+    r"range|value|values|order"
+    r")\b",
+    re.IGNORECASE,
+)
+_SPATIAL_ACTIVE_THRESHOLD_AFTER_RE = re.compile(
+    r"^\s*(?:the\s+)?(?:gap|threshold|critical|fermi|cutoff|energy|energies|"
+    r"temperature|temperatures|half[\s-]filling|mobility|ceiling|floor|barrier|"
+    r"saturation|percolation|band\s+edge|ground\s+state)\b",
+    re.IGNORECASE,
+)
+_SPATIAL_CLAUSE_DELIM_RE = re.compile(r"[,;:!?]|---|--|—")
+_SPATIAL_EXPLICIT_REF_ANCHOR_RE = re.compile(
+    r"<REF_[1-9]\d*>|"
+    r"\\(?:ref|eqref|extref|Extref|cref|Cref|autoref)\s*\{|"
+    r"\b(?:Eqs?\.?|Equations?|Figs?\.?|Figures?|Secs?\.?|Sections?|"
+    r"Tables?|Tabs?\.?|Theorems?|Thms?\.?|Lemmas?|Propositions?|Props?\.?|"
+    r"Corollar(?:y|ies)|Cors?\.?|App(?:endix|endices|\.)?)"
+    r"[\s~]*(?:\(?S?\d|[IVX]+\b|[A-Z](?:\.\d+)?\b|<REF_)|"
+    r"\bAppendix\b|\bAppendices\b"
+)
+
+_CONCESSIVE_MARKER_RE = re.compile(
+    r"\b(however|although|though|yet|nevertheless|nonetheless|albeit|whereas)\b",
+    re.IGNORECASE,
+)
+_HOWEVER_DEGREE_AFTER_RE = re.compile(
+    r"^\s*(?:small|large|weak|strong|slow|fast|close|far|long|short|high|low|"
+    r"many|much|tiny|brief|slight|subtle|general|complex|simple|rapid|gradual|"
+    r"narrow|wide|thin|thick|deep|shallow|steep|flat|rare|frequent|distant|near|"
+    r"hard|soft|sharp|smooth|rough|fine|coarse|dense|sparse|clean|dirty)\b",
+    re.IGNORECASE,
+)
+_YET_BEFORE_NONCONCESSIVE_RE = re.compile(
+    r"(?:\b(?:as|never|nor)\s+|\bnot\s+(?:[A-Za-z'-]+\s+){0,3})$",
+    re.IGNORECASE,
+)
+_YET_AFTER_NONCONCESSIVE_RE = re.compile(
+    r"^\s*(?:to|another|more|again|further)\b",
+    re.IGNORECASE,
+)
+_CAUSAL_MARKER_RE = re.compile(r"\b(because|since)\b", re.IGNORECASE)
+_SINCE_TEMPORAL_BEFORE_RE = re.compile(r"\b(?:ever|long)\s+$", re.IGNORECASE)
+_SINCE_TEMPORAL_AFTER_RE = re.compile(
+    r"^\s*(?:"
+    r"(?:the\s+)?(?:1[89]\d\d|20\d\d)s?\b|"
+    r"(?:then|yesterday|earlier|previously|initially|originally|recently|ancient|"
+    r"early|late|mid-\d|time\b|t\s*=)|"
+    r"(?:the\s+|its\s+|their\s+|our\s+)?(?:discovery|advent|introduction|proposal|"
+    r"prediction|observation|realization|invention|seminal|pioneering|original|"
+    r"initial|early|first|last|previous|prior|preceding|inception|onset|beginning|"
+    r"start|birth|formulation|publication|work\s+of|papers?\s+of|experiments?|"
+    r"measurements?)\b"
+    r")",
+    re.IGNORECASE,
+)
+_SINCE_MATH_TIME_AFTER_RE = re.compile(r"^\s*(<MATH_[1-9]\d*>)(?=\s*[,;.])")
+_TIME_ORIGIN_MATH_RE = re.compile(r"^\$?\s*(?:t|t_0|\\tau|\\tau_0)\s*(?:=|\$|$)")
+_INLINE_WRAPPER_UNWRAP_RE = re.compile(
+    r"\\(?:emph|textbf|textit|textrm|textsl|textsc|textnormal|textup|textsf)\{([^{}]*)\}"
 )
 
 # Routine subscripts exempt from subscript_proliferation_clues
@@ -359,6 +559,146 @@ def _is_number_ring_symbol(sym: str, custom_macros: dict[str, str]) -> bool:
     if exp and re.match(r"^\{?\\mathbb\b", exp):
         return True
     return False
+
+
+def _unwrap_inline_prose_macros(text: str) -> str:
+    """Unwrap simple text-formatting macros while preserving placeholder tokens."""
+    out = text
+    for _ in range(3):
+        nxt = _INLINE_WRAPPER_UNWRAP_RE.sub(r"\1", out)
+        if nxt == out:
+            break
+        out = nxt
+    return out
+
+
+def _immediate_clause_around(text: str, start: int, end: int, *, radius: int = 120) -> str:
+    """Return the immediate clause around `[start, end]`, bounded by punctuation and `±radius`."""
+    left_bound = max(0, start - radius)
+    right_bound = min(len(text), end + radius)
+    left_slice = text[left_bound:start]
+    right_slice = text[end:right_bound]
+
+    c_start = left_bound
+    for dm in _SPATIAL_CLAUSE_DELIM_RE.finditer(left_slice):
+        c_start = left_bound + dm.end()
+
+    c_end = right_bound
+    rm = _SPATIAL_CLAUSE_DELIM_RE.search(right_slice)
+    if rm is not None:
+        c_end = end + rm.start()
+
+    return text[c_start:c_end]
+
+
+def _find_ambiguous_spatial_backrefs(masked_sent: str) -> list[str]:
+    """Return bare floating spatial back-reference spans in a single masked prose sentence.
+
+    Explicitly exempts genuine physical/mathematical comparisons & bounds (e.g. `above the gap`,
+    `below $T_c$`, `bounded from above by`, `approaches from below`) and spatial references
+    anchored to an explicit `Eq.`/`Fig.`/`Sec.`/`Table`/`Theorem`/`Lemma`/`Proposition`/
+    `Appendix`/`\\ref`/`\\eqref`/`\\extref`/`\\cref` reference in the immediate clause.
+    """
+    sent_clean = _unwrap_inline_prose_macros(masked_sent)
+    if not re.search(r"\b(?:above|below)\b", sent_clean, re.IGNORECASE):
+        return []
+
+    raw_hits: list[tuple[int, int, str, str]] = []  # (start, end, kind_tag, span)
+    for kind_tag, pat in _SPATIAL_BACKREF_PATTERNS:
+        for m in pat.finditer(sent_clean):
+            span = m.group(0).strip()
+            s_idx = m.start() + (len(m.group(0)) - len(m.group(0).lstrip()))
+            e_idx = m.end()
+            after_txt = sent_clean[e_idx:]
+            clause = _immediate_clause_around(sent_clean, s_idx, e_idx)
+
+            # 1. Explicit cross-reference anchor in immediate clause -> exempt
+            if _SPATIAL_EXPLICIT_REF_ANCHOR_RE.search(clause):
+                continue
+
+            # 2. Bound / one-sided limit / physical direction negative controls
+            if kind_tag in ("from_init", "from_infer", "participle", "postnom"):
+                if _SPATIAL_BOUND_BY_OR_BOTH_AFTER_RE.search(after_txt):
+                    continue
+                before_local = sent_clean[max(0, s_idx - 50) : s_idx]
+                if kind_tag in ("from_init", "from_infer") and _SPATIAL_BOUND_OR_DIR_BEFORE_RE.search(before_local):
+                    continue
+
+            # 3. Prepositional physical comparison/threshold negative controls
+            if kind_tag in ("postnom", "participle", "see", "from_init", "from_infer"):
+                if _SPATIAL_MATH_OR_NUM_AFTER_RE.search(after_txt):
+                    continue
+                if _SPATIAL_PREP_OBJ_AFTER_RE.search(after_txt):
+                    continue
+            elif kind_tag == "active":
+                if _SPATIAL_MATH_OR_NUM_AFTER_RE.search(after_txt):
+                    continue
+                if _SPATIAL_ACTIVE_THRESHOLD_AFTER_RE.search(after_txt):
+                    continue
+
+            raw_hits.append((s_idx, e_idx, kind_tag, span))
+
+    if not raw_hits:
+        return []
+
+    # Deduplicate overlapping hits (e.g. `the results discussed above`), keeping the longest span
+    raw_hits.sort(key=lambda t: (t[0], -(t[1] - t[0])))
+    kept: list[tuple[int, int, str]] = []
+    for s_idx, e_idx, _tag, span in raw_hits:
+        if kept and s_idx < kept[-1][1]:
+            if (e_idx - s_idx) > (kept[-1][1] - kept[-1][0]):
+                kept[-1] = (s_idx, e_idx, span)
+            continue
+        kept.append((s_idx, e_idx, span))
+    return [span for _s, _e, span in kept]
+
+
+def _detect_concessive_hedge_cluster(
+    masked_para: str,
+    mapping: dict[str, str],
+) -> tuple[int, int, list[str]]:
+    """Count concessive pivots and causal `because`/`since` connectors in a masked paragraph."""
+    para_clean = _unwrap_inline_prose_macros(masked_para)
+    # Remove non-math placeholders cleanly while keeping `<MATH_k>` for temporal `since $t=0$` check
+    para_clean = re.sub(
+        r"<(?:DMATH|CITE|REF|LABEL|MACRO|NUM|COMMENT)_[1-9]\d*>",
+        " PH ",
+        para_clean,
+    )
+
+    events: list[tuple[int, str, str]] = []  # (pos, kind, marker_lower)
+    concessive_count = 0
+    causal_count = 0
+
+    for m in _CONCESSIVE_MARKER_RE.finditer(para_clean):
+        tok = m.group(1).lower()
+        before = para_clean[max(0, m.start() - 35) : m.start()]
+        after = para_clean[m.end() : min(len(para_clean), m.end() + 40)]
+        if tok == "however" and _HOWEVER_DEGREE_AFTER_RE.search(after):
+            continue
+        if tok == "yet":
+            if _YET_BEFORE_NONCONCESSIVE_RE.search(before) or _YET_AFTER_NONCONCESSIVE_RE.search(after):
+                continue
+        concessive_count += 1
+        events.append((m.start(), "concessive", tok))
+
+    for m in _CAUSAL_MARKER_RE.finditer(para_clean):
+        tok = m.group(1).lower()
+        if tok == "since":
+            before = para_clean[max(0, m.start() - 25) : m.start()]
+            after = para_clean[m.end() : min(len(para_clean), m.end() + 60)]
+            if _SINCE_TEMPORAL_BEFORE_RE.search(before) or _SINCE_TEMPORAL_AFTER_RE.search(after):
+                continue
+            m_math = _SINCE_MATH_TIME_AFTER_RE.search(after)
+            if m_math:
+                raw_math = mapping.get(m_math.group(1), "")
+                if _TIME_ORIGIN_MATH_RE.search(raw_math):
+                    continue
+        causal_count += 1
+        events.append((m.start(), "causal", tok))
+
+    events.sort(key=lambda e: e[0])
+    return concessive_count, causal_count, [tok for _pos, _k, tok in events]
 
 
 # ---------------------------------------------------------------------------
@@ -566,6 +906,9 @@ def audit_reader_path(
 
     tone_and_question_clues: list[dict[str, Any]] = []
     narrative_and_lexical_clues: list[dict[str, Any]] = []
+    narrative_total_precap = 0
+    ambiguous_spatial_backref_total = 0
+    concessive_hedge_cluster_total = 0
 
     # Subscript proliferation tracking: base_symbol -> {sub_key -> surface}, locs
     sub_variants_by_base: dict[str, dict[str, str]] = defaultdict(dict)
@@ -617,6 +960,7 @@ def audit_reader_path(
     para_sentence_buf: list[tuple[str, str, str, str]] = []  # (cleaned_line, loc, region, sec_title)
 
     def _flush_narrative_para(buf: list[tuple[str, str, str, str]]) -> None:
+        nonlocal narrative_total_precap, ambiguous_spatial_backref_total, concessive_hedge_cluster_total
         if not buf:
             return
         joined_para = "\n".join(item[0] for item in buf)
@@ -652,6 +996,7 @@ def audit_reader_path(
             # 1. flat_pivot
             m_fp = _FLAT_PIVOT_RE.search(sent_prose)
             if m_fp:
+                narrative_total_precap += 1
                 narrative_and_lexical_clues.append(
                     {
                         "kind": "flat_pivot",
@@ -667,6 +1012,7 @@ def audit_reader_path(
             # 2. dangling_this
             m_dt = _DANGLING_THIS_RE.match(sent_prose.strip())
             if m_dt and m_dt.group(1) in _FINITE_VERBS_AFTER_THIS:
+                narrative_total_precap += 1
                 narrative_and_lexical_clues.append(
                     {
                         "kind": "dangling_this",
@@ -686,6 +1032,7 @@ def audit_reader_path(
                     prev_word = before_toks[-1].lower() if before_toks else ""
                     if prev_word in _STANDARD_ABSTRACT_COLLOCATIONS_BEFORE:
                         continue
+                    narrative_total_precap += 1
                     narrative_and_lexical_clues.append(
                         {
                             "kind": "vague_abstract_noun",
@@ -701,6 +1048,7 @@ def audit_reader_path(
             # 4. physics_overloaded_verb
             for m_prop in _PROPAGATE_RE.finditer(sent_prose):
                 if not _PROPAGATE_PHYSICS_CTX_RE.search(sent_prose):
+                    narrative_total_precap += 1
                     narrative_and_lexical_clues.append(
                         {
                             "kind": "physics_overloaded_verb",
@@ -713,6 +1061,7 @@ def audit_reader_path(
                         }
                     )
             for m_sa in _SET_ASIDE_RE.finditer(sent_prose):
+                narrative_total_precap += 1
                 narrative_and_lexical_clues.append(
                     {
                         "kind": "physics_overloaded_verb",
@@ -730,6 +1079,7 @@ def audit_reader_path(
                     after_w = sm[m_sym.end() : min(len(sm), m_sym.end() + 35)]
                     if _SYMMETRIC_DISAMBIG_BEFORE_RE.search(before_w) or _SYMMETRIC_DISAMBIG_AFTER_RE.search(after_w):
                         continue
+                    narrative_total_precap += 1
                     narrative_and_lexical_clues.append(
                         {
                             "kind": "bare_overloaded_qualifier",
@@ -741,6 +1091,51 @@ def audit_reader_path(
                             ),
                         }
                     )
+
+            # 6. ambiguous_spatial_backref (v5.6.0 visibility lens; capped at 20, pre-cap count in `counts`)
+            for sp_span in _find_ambiguous_spatial_backrefs(sm):
+                ambiguous_spatial_backref_total += 1
+                narrative_total_precap += 1
+                if ambiguous_spatial_backref_total <= AMBIGUOUS_SPATIAL_BACKREF_CAP:
+                    narrative_and_lexical_clues.append(
+                        {
+                            "kind": "ambiguous_spatial_backref",
+                            "span": sp_span,
+                            "location": s_loc,
+                            "region": s_reg,
+                            "excerpt": _collapse_ws(unm_sent, limit=180),
+                            "detail": (
+                                f"Bare floating spatial back-reference '{sp_span}' at {s_loc} "
+                                "without an explicit Eq./Fig./Sec./Table/Theorem reference in the immediate clause."
+                            ),
+                        }
+                    )
+
+        # 7. concessive_hedge_cluster (v5.6.0 paragraph-level visibility lens; capped at 15, pre-cap count in `counts`)
+        conc_cnt, caus_cnt, matched_markers = _detect_concessive_hedge_cluster(
+            mres_p.masked, mres_p.mapping
+        )
+        if conc_cnt >= 3 or caus_cnt >= 3:
+            concessive_hedge_cluster_total += 1
+            narrative_total_precap += 1
+            if concessive_hedge_cluster_total <= CONCESSIVE_HEDGE_CLUSTER_CAP:
+                para_loc = buf[0][1]
+                para_reg = buf[0][2]
+                narrative_and_lexical_clues.append(
+                    {
+                        "kind": "concessive_hedge_cluster",
+                        "location": para_loc,
+                        "region": para_reg,
+                        "concessive_count": conc_cnt,
+                        "causal_count": caus_cnt,
+                        "matched_markers": matched_markers,
+                        "excerpt": _collapse_ws(joined_para, limit=180),
+                        "detail": (
+                            f"Paragraph at {para_loc} contains {conc_cnt} concessive pivot(s) and "
+                            f"{caus_cnt} causal connector(s) ({', '.join(matched_markers)})."
+                        ),
+                    }
+                )
 
     for ann_idx, (ln, in_dm) in enumerate(annotated):
         if ln.file != float_file:
@@ -1074,7 +1469,9 @@ def audit_reader_path(
         "main_symbol_decay_clues": len(main_symbol_decay_clues),
         "symbol_heavy_stretches": len(symbol_heavy_stretches),
         "tone_and_question_clues": len(tone_and_question_clues),
-        "narrative_and_lexical_clues": len(narrative_and_lexical_clues),
+        "narrative_and_lexical_clues": narrative_total_precap,
+        "ambiguous_spatial_backref": ambiguous_spatial_backref_total,
+        "concessive_hedge_cluster": concessive_hedge_cluster_total,
         "subscript_proliferation_clues": len(subscript_proliferation_clues),
     }
 

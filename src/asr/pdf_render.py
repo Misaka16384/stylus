@@ -180,9 +180,11 @@ LAYER_V2_CHECKLIST: list[dict[str, str]] = [
             "decoding an auxiliary key box—flagging unanchored orphan labels whose meaning cannot "
             "be inferred from the figure, visual legend jargon (e.g., 'ringed bead', 'dashed "
             "even-d', 'open symbols', 'hollow', 'solid arcs', 'dashed arcs') leaking into captions "
-            "or body prose, and premise misalignment (never print a truncated partial subset of "
+            "or body prose, premise misalignment (never print a truncated partial subset of "
             "theorem premises in a figure label; if full conditions do not fit, use an honest "
-            "general label)."
+            "general label), specific-model symbols displayed in general schematics as if generic "
+            "(if depicting a concrete worked example, label it explicitly as an example), and "
+            "whether complex schematics provide a clear visual reading entry point."
         ),
     },
     {
@@ -199,9 +201,15 @@ LAYER_V2_CHECKLIST: list[dict[str, str]] = [
         "check": (
             "Observe whether open vs. filled markers, dashed vs. solid lines, legend encodings, "
             "and schematic/flowchart row-order and semantic color-encoding rules maintain identical "
-            "semantics across all subpanels and diagram branches of the figure and manuscript, and "
+            "semantics across all subpanels and diagram branches of the figure and manuscript, "
             "whether visual encoding and layout accurately match physical and logical roles (with "
-            "clear visual separation between adjacent subpanels and legible visual hierarchy)."
+            "clear visual separation between adjacent subpanels and legible visual hierarchy), "
+            "whether stepwise derivation or proof-by-contradiction diagrams maintain "
+            "intermediate-vs-final encoding separation (unresolved intermediate branches do not "
+            "borrow the visual encoding reserved for final outcome states; settle outcome "
+            "categories at terminal endpoints to prevent premature conclusion leakage), and "
+            "whether multi-step diagrams tracking a worked example maintain cross-step example "
+            "continuity without silently swapping the example object mid-way."
         ),
     },
     {
@@ -211,19 +219,24 @@ LAYER_V2_CHECKLIST: list[dict[str, str]] = [
             "Observe whether decision nodes use standard diamond shapes rather than plain rectangles "
             "or heavy double black borders, whether Yes/No decision branches lead to logical "
             "consequences or operational next steps—never hanging illustrative examples directly at "
-            "decision endpoints (put examples in separate labeled sideboxes/callouts)—confirm 100% "
-            "theorem-label coverage across all diagram branches (no branch silently omitting its "
-            "theorem reference), and spot figure clutter such as embedded author-year citations or "
-            "ambiguous 'SM Sx' tags."
+            "decision endpoints (put examples in separate labeled sideboxes/callouts)—whether "
+            "stepwise nodes/panels use action-oriented step labels describing concrete actions "
+            "rather than vague abstract terms (with any Step 1/2/3 framing matching explicit "
+            "input-operation-output in text) and maintain a single numbering hierarchy rather than "
+            "stacking redundant numbering schemes (e.g., (a)(b)(c) + multiple Step counters + "
+            "First/Second), confirm 100% theorem-label coverage across all diagram branches (no "
+            "branch silently omitting its theorem reference), and spot figure clutter such as "
+            "embedded author-year citations or ambiguous 'SM Sx' tags."
         ),
     },
     {
         "id": "SLOT_VALUE_AND_INLINE_FIT",
         "title": "Slot Value & Inline Fit",
         "check": (
-            "Observe whether two-column figure slots depict core mechanisms or primary data rather than "
-            "formula-level table/ladder repetition, and whether compact examples fit unnumbered "
-            "single-column inline diagrams."
+            "Observe whether each figure serves a single clear purpose (avoiding large overlapping "
+            "redundancy across figures), whether two-column figure slots depict core mechanisms or "
+            "primary data rather than formula-level table/ladder repetition, and whether compact "
+            "examples fit unnumbered single-column inline diagrams."
         ),
     },
     {
@@ -240,7 +253,8 @@ LAYER_V2_CHECKLIST: list[dict[str, str]] = [
         "title": "First-Page Anchor Check",
         "check": (
             "Observe whether a key definition or overview inline figure slipped off page 1 onto "
-            "page 2 by a few lines."
+            "page 2 by a few lines, and whether Abstract and Fig. 1 maintain visual-abstraction "
+            "alignment so a reader skimming Abstract + Fig. 1 gets a coherent first-pass loop."
         ),
     },
 ]
@@ -252,27 +266,41 @@ VISUAL_REVIEW_PROTOCOL: str = (
     "top-3 core concepts/quantities occupy primary visual focus (not footnotes/arrow tags); "
     "(2) SELF_EVIDENCE_AND_LEGEND_TAX — schematics have standalone readability without long "
     "captions or auxiliary key decoding (no unanchored orphan labels whose meaning cannot be "
-    "inferred from the figure), captions/prose avoid visual legend jargon, and figure labels "
+    "inferred from the figure), captions/prose avoid visual legend jargon, figure labels "
     "maintain premise alignment (never print a truncated partial subset of theorem premises; if "
-    "full conditions do not fit, use an honest general label); "
+    "full conditions do not fit, use an honest general label), general schematics do not display "
+    "specific-model symbols as if generic (if depicting a concrete worked example, label it "
+    "explicitly as an example), and complex schematics provide a clear visual reading entry point; "
     "(3) MINIMAL_DATA_FOCUS — numeric plots avoid crowding focal curves with near-zero flat "
     "baselines or redundant scatter; (4) CROSS_PANEL_ENCODING_CONSISTENCY — open/filled markers, "
     "dashed/solid styles, and schematic/flowchart row-order and semantic color-encoding rules keep "
     "identical semantics across all subpanels and branches, while visual encoding and layout "
     "accurately match physical/logical roles (clear visual separation between adjacent subpanels "
-    "and legible visual hierarchy); "
+    "and legible visual hierarchy), stepwise derivation or proof-by-contradiction diagrams maintain "
+    "intermediate-vs-final encoding separation (unresolved intermediate branches do not borrow the "
+    "visual encoding reserved for final outcome states; settle outcome categories at terminal "
+    "endpoints to prevent premature conclusion leakage), and multi-step diagrams tracking a worked "
+    "example maintain cross-step example continuity without silently swapping the example object "
+    "mid-way; "
     "(5) FLOWCHART_GRAMMAR_AND_CLUTTER — decision nodes use standard diamonds (not plain rectangles or "
     "heavy double borders), Yes/No decision branches lead to logical consequences or operational "
     "next steps rather than hanging illustrative examples directly at decision endpoints (put "
-    "examples in separate labeled sideboxes/callouts), all diagram branches maintain 100% "
-    "theorem-label coverage (no branch silently omitting its theorem reference), and figures avoid "
-    "embedded author-year citations or 'SM Sx' clutter; "
-    "(6) SLOT_VALUE_AND_INLINE_FIT — two-column slots carry core mechanisms/primary data rather than "
-    "formula-level repetition and compact examples fit single-column inline diagrams; "
+    "examples in separate labeled sideboxes/callouts), stepwise nodes/panels use action-oriented "
+    "step labels naming concrete actions rather than vague abstract terms (with any Step 1/2/3 "
+    "framing matching explicit input-operation-output in text) under a single numbering hierarchy "
+    "without stacking redundant numbering schemes (e.g., (a)(b)(c) + multiple Step counters + "
+    "First/Second), all diagram branches maintain 100% theorem-label coverage (no branch silently "
+    "omitting its theorem reference), and figures avoid embedded author-year citations or 'SM Sx' "
+    "clutter; "
+    "(6) SLOT_VALUE_AND_INLINE_FIT — each figure serves a single clear purpose (avoiding large "
+    "overlapping redundancy across figures), two-column slots carry core mechanisms/primary data "
+    "rather than formula-level repetition, and compact examples fit single-column inline diagrams; "
     "(7) AXIS_AND_CALLOUT_ALIGNMENT — top phase-bar x-axes align pixel-for-pixel with main panels, "
     "single-point callouts anchor to true coordinates, and floating scatter banners are calibrated; "
     "(8) FIRST_PAGE_ANCHOR_CHECK — key definition/overview inline figures have not slipped off page 1 "
-    "onto page 2 by a few lines. NEVER police color palettes or decorative aesthetics."
+    "onto page 2 by a few lines, and Abstract and Fig. 1 maintain visual-abstraction alignment so a "
+    "reader skimming Abstract + Fig. 1 gets a coherent first-pass loop. "
+    "NEVER police color palettes or decorative aesthetics."
 )
 
 
