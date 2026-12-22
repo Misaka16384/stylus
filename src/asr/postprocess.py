@@ -447,7 +447,7 @@ def extract_skeleton_weights(
     """Extract and strip ``[weight: core|context|cut_candidate]`` tags from a skeleton.
 
     Preserves LaTeX math, ``[rigor: ...]`` tags, and ``[[...]]`` markers so zero
-    out-of-distribution ``[weight: ...]`` tokens ever reach Comet-4.0 GGUF.
+    out-of-distribution ``[weight: ...]`` tokens ever reach Comet-4.1 GGUF.
     When ``drop_cut_candidates=True``, removes ``[weight: cut_candidate]`` bullets
     and drops any emptied ``[CONDITIONS]`` or ``[CAVEATS]`` headers.
     """
@@ -711,9 +711,13 @@ def strip_trailing_prev_end_echo(
         return masked_candidate, False
 
     from collections import Counter as _Counter
-    from asr.masker import extract_placeholders
+    from asr.masker import (
+        diff_placeholder_bounds,
+        expected_placeholder_bounds,
+        extract_placeholders,
+    )
 
-    skel_ph = _Counter(extract_placeholders(masked_skeleton))
+    skel_min, skel_max = expected_placeholder_bounds(masked_skeleton)
     prev_words = {w for w in _extract_alpha_words(prev_end) if len(w) >= 3}
 
     work = masked_candidate.rstrip()
@@ -753,7 +757,10 @@ def strip_trailing_prev_end_echo(
         if not (has_inert or is_verbatim_echo):
             break
 
-        if _Counter(extract_placeholders(prefix)) != skel_ph:
+        miss_ph, extra_ph = diff_placeholder_bounds(
+            _Counter(extract_placeholders(prefix)), skel_min, skel_max
+        )
+        if miss_ph or extra_ph:
             break
 
         work = prefix
@@ -2054,7 +2061,7 @@ def inline_missing_premises_into_skeleton(
 ) -> str:
     """Deterministically fold missing premises/conditions/math items into ``[POINTS]``.
 
-    Ensures Comet-4.0-L / Comet-4.0-B natively weaves every dropped premise into prose
+    Ensures Comet-4.1-Prelude / Comet-4.1-Fugue natively weaves every dropped premise into prose
     without OOD tags or duplicate LaTeX placeholders:
     - If a missing item sits in ``[CONDITIONS]`` or ``[CAVEATS]``, that bullet is promoted
       directly into ``[POINTS]`` (and an empty ``[CONDITIONS]``/``[CAVEATS]`` header is

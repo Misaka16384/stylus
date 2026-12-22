@@ -3,7 +3,7 @@
 Zero duplicated business logic: delegates directly to `asr.env`, `asr.audit`,
 `asr.build_check`, `asr.physanchor`, `asr.pipeline`, `asr.masker`, `asr.validator`,
 `asr.mentor_lint`, `asr.scanner`, `asr.pdf_render`, and `asr.config`, powered by
-Comet-4.0-L-12B (PRL) and Comet-4.0-B-12B (PRB/PRX). Requires optional dependency
+Comet-4.1-Prelude (PRL) and Comet-4.1-Fugue (PRB/PRX). Requires optional dependency
 group `.[mcp]`.
 """
 
@@ -26,6 +26,7 @@ from asr.audit import (
     _canonicalize_masked_pair,
     _compare_entities,
     _extract_entities_from_mask,
+    _extract_entity_bounds_from_raw,
     audit_draft,
     check_skeleton_drift,
 )
@@ -181,8 +182,8 @@ def build_mcp_server(config_path: Path | None = None):
     init_params = inspect.signature(_ServerCls.__init__).parameters
     if "instructions" in init_params:
         server_kwargs["instructions"] = (
-            f"Stylus v{__version__} MCP server (13 deterministic tools) powered by Comet-4.0-L-12B (PRL) and "
-            "Comet-4.0-B-12B (PRB/PRX). Run Phase 1 whole-manuscript review across Main+Appendix+SM "
+            f"Stylus v{__version__} MCP server (13 deterministic tools) powered by Comet-4.1-Prelude (PRL) and "
+            "Comet-4.1-Fugue (PRB/PRX). Run Phase 1 whole-manuscript review across Main+Appendix+SM "
             "(detect_environment, list_styles, scan_latex_paper, render_pdf_for_visual_review, "
             "check_latex_build) and Phase 1.5 physics causality/register cleanup before Phase 2 "
             "Fidelity-Tiered Style-First drafting (physanchor_to_skeleton, check_skeleton_draft, "
@@ -220,7 +221,7 @@ def build_mcp_server(config_path: Path | None = None):
 
     @mcp.tool()
     async def list_styles() -> str:
-        """List configured Stylus journal style profiles (`prl` / Comet-4.0-L-12B, `prb_prx` / Comet-4.0-B-12B) and LoRA metadata."""
+        """List configured Stylus journal style profiles (`prl` / Comet-4.1-Prelude, `prb_prx` / Comet-4.1-Fugue) and LoRA metadata."""
         return json.dumps(
             {
                 name: {
@@ -400,7 +401,7 @@ def build_mcp_server(config_path: Path | None = None):
         auto_lock_premises: bool = True,
         prev_paragraph: str | None = None,
     ) -> str:
-        """Draft one journal-style LaTeX paragraph with Comet-4.0-L-12B (PRL) or Comet-4.0-B-12B (PRB/PRX) from Paragraph Skeleton IR.
+        """Draft one journal-style LaTeX paragraph with Comet-4.1-Prelude (PRL) or Comet-4.1-Fugue (PRB/PRX) from Paragraph Skeleton IR.
 
         Returns structured JSON with fidelity-tiered (`fidelity_tier` 0/1/2), losslessly unmasked
         candidates ranked by `(fidelity_tier, style_penalty, ...)`, drift alerts, repairability
@@ -717,10 +718,22 @@ def build_mcp_server(config_path: Path | None = None):
         if skel_m.mapping or cand_m.mapping:
             canon_skel, canon_cand = _canonicalize_masked_pair(skel_m, cand_m)
             report = validate_candidate(canon_skel, canon_cand, config=profile.validation)
-            _, entity_errors = _compare_entities(
-                _extract_entities_from_mask(skel_m),
-                _extract_entities_from_mask(cand_m),
+            raw_bounds = _extract_entity_bounds_from_raw(
+                norm_skel,
+                mask_numbers=True,
+                preserve_comments=True,
             )
+            if raw_bounds is not None:
+                _, entity_errors = _compare_entities(
+                    raw_bounds[0],
+                    _extract_entities_from_mask(cand_m),
+                    orig_max=raw_bounds[1],
+                )
+            else:
+                _, entity_errors = _compare_entities(
+                    _extract_entities_from_mask(skel_m),
+                    _extract_entities_from_mask(cand_m),
+                )
             skel_has_premasked = any(
                 tok not in skel_m.mapping for tok in extract_placeholders(skel_m.masked)
             )
@@ -870,7 +883,7 @@ def build_mcp_server(config_path: Path | None = None):
 def main() -> None:
     parser = argparse.ArgumentParser(
         description=(
-            "Stylus MCP server (stdio, 13 tools) — powered by Comet-4.0-L-12B / Comet-4.0-B-12B"
+            "Stylus MCP server (stdio, 13 tools) — powered by Comet-4.1-Prelude / Comet-4.1-Fugue"
         )
     )
     parser.add_argument(
@@ -884,7 +897,7 @@ def main() -> None:
         "--version",
         "-V",
         action="version",
-        version=f"Stylus {__version__} (Comet-4.0-L-12B / Comet-4.0-B-12B)",
+        version=f"Stylus {__version__} (Comet-4.1-Prelude / Comet-4.1-Fugue)",
     )
     args, _ = parser.parse_known_args()
     server = build_mcp_server(config_path=args.config)

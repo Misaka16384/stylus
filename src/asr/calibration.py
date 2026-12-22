@@ -664,10 +664,15 @@ def _resolve_probe_lora_paths(
     if base_gguf_path is None:
         return []
     base_dir = Path(base_gguf_path).expanduser().parent
-    prl = base_dir / "loras" / "comet-4.0-L-12B-f16.gguf"
-    prb = base_dir / "loras" / "comet-4.0-B-12B-f16.gguf"
+    prl = base_dir / "loras" / "comet-4.1-prelude-f16.gguf"
+    prb = base_dir / "loras" / "comet-4.1-fugue-f16.gguf"
     if prl.is_file() and prb.is_file():
         return [prl, prb]
+    # Graceful fallback for existing Comet 4.0 local checkpoints
+    legacy_prl = base_dir / "loras" / "comet-4.0-L-12B-f16.gguf"
+    legacy_prb = base_dir / "loras" / "comet-4.0-B-12B-f16.gguf"
+    if legacy_prl.is_file() and legacy_prb.is_file():
+        return [legacy_prl, legacy_prb]
     return []
 
 

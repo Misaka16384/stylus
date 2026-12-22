@@ -28,8 +28,11 @@ from asr.masker import (
     MaskResult,
     _scan_balanced,
     _skip_ws,
+    diff_placeholder_bounds,
+    expected_placeholder_bounds,
     extract_placeholders,
     mask_text,
+    split_skeleton_sections,
     unmask_text,
 )
 from asr.density_remediation import (
@@ -425,19 +428,80 @@ def _extract_entities_from_mask(res: MaskResult) -> _ExtractedEntities:
     )
 
 
+def _extract_entity_bounds_from_raw(
+    raw_text: str,
+    *,
+    mask_numbers: bool = True,
+    preserve_comments: bool = False,
+) -> tuple[_ExtractedEntities, _ExtractedEntities] | None:
+    """For raw LaTeX skeletons with `[POINTS]`, return `(min_entities, max_entities)`."""
+    split = split_skeleton_sections(raw_text)
+    if split is None:
+        return None
+    points_text, aux_text = split
+    pts_ent = _extract_entities_from_mask(
+        mask_text(points_text, mask_numbers=mask_numbers, preserve_comments=preserve_comments)
+    )
+    aux_ent = _extract_entities_from_mask(
+        mask_text(aux_text, mask_numbers=mask_numbers, preserve_comments=preserve_comments)
+    )
+
+    def _bound_counters(pts_c: Counter[str], aux_c: Counter[str]) -> tuple[Counter[str], Counter[str]]:
+        lo_c: Counter[str] = Counter()
+        hi_c: Counter[str] = Counter()
+        for key in set(pts_c) | set(aux_c):
+            p = pts_c.get(key, 0)
+            a = aux_c.get(key, 0)
+            if p > 0:
+                lo_c[key] = p
+                hi_c[key] = p + a
+            elif a > 0:
+                lo_c[key] = 1
+                hi_c[key] = a
+        return lo_c, hi_c
+
+    math_lo, math_hi = _bound_counters(pts_ent.math, aux_ent.math)
+    lbl_lo, lbl_hi = _bound_counters(pts_ent.labels, aux_ent.labels)
+    mac_lo, mac_hi = _bound_counters(pts_ent.macros, aux_ent.macros)
+    num_lo, num_hi = _bound_counters(pts_ent.numbers, aux_ent.numbers)
+    cites = pts_ent.citations | aux_ent.citations
+    refs = pts_ent.refs | aux_ent.refs
+
+    return (
+        _ExtractedEntities(
+            math=math_lo,
+            citations=set(cites),
+            refs=set(refs),
+            labels=lbl_lo,
+            macros=mac_lo,
+            numbers=num_lo,
+        ),
+        _ExtractedEntities(
+            math=math_hi,
+            citations=set(cites),
+            refs=set(refs),
+            labels=lbl_hi,
+            macros=mac_hi,
+            numbers=num_hi,
+        ),
+    )
+
+
 def _compare_entities(
     orig: _ExtractedEntities,
     cand: _ExtractedEntities,
+    *,
+    orig_max: _ExtractedEntities | None = None,
 ) -> tuple[dict[str, dict[str, int]], list[str]]:
     """Compare normalized entities and return `(entity_summary, hard_errors)`."""
     summary: dict[str, dict[str, int]] = {}
     errors: list[str] = []
+    hi_ent = orig_max if orig_max is not None else orig
 
-    def _check_counter(cls_name: str, a: Counter[str], b: Counter[str]) -> None:
-        missing = sorted((a - b).elements())
-        extra = sorted((b - a).elements())
+    def _check_counter(cls_name: str, a_min: Counter[str], a_max: Counter[str], b: Counter[str]) -> None:
+        missing, extra = diff_placeholder_bounds(b, a_min, a_max)
         summary[cls_name] = {
-            "original_count": sum(a.values()),
+            "original_count": sum(a_min.values()),
             "candidate_count": sum(b.values()),
             "missing": len(missing),
             "extra": len(extra),
@@ -461,15 +525,15 @@ def _compare_entities(
         if extra:
             errors.append(f"extra_{cls_name}:{', '.join(extra[:8])}")
 
-    _check_counter("math", orig.math, cand.math)
+    _check_counter("math", orig.math, hi_ent.math, cand.math)
     # Citations and cross-refs: compare unique target key sets so splitting/merging
     # `\cite{a,b}` or deduplicating repeated `\eqref{eq:1}` passes while any dropped
     # or invented key still hard-fails.
     _check_set("citations", orig.citations, cand.citations)
     _check_set("refs", orig.refs, cand.refs)
-    _check_counter("labels", orig.labels, cand.labels)
-    _check_counter("macros", orig.macros, cand.macros)
-    _check_counter("numbers", orig.numbers, cand.numbers)
+    _check_counter("labels", orig.labels, hi_ent.labels, cand.labels)
+    _check_counter("macros", orig.macros, hi_ent.macros, cand.macros)
+    _check_counter("numbers", orig.numbers, hi_ent.numbers, cand.numbers)
 
     return summary, errors
 
@@ -6600,6 +6664,9 @@ def _run_optional_physanchor_lint(physanchor_toml: Path | str | None) -> dict[st
 def _summarize_premasked_placeholders(
     orig_ph: list[str],
     cand_ph: list[str],
+    *,
+    orig_min: Counter[str] | None = None,
+    orig_max: Counter[str] | None = None,
 ) -> dict[str, dict[str, int]]:
     kind_map = {
         "DMATH": "math",
@@ -6610,12 +6677,19 @@ def _summarize_premasked_placeholders(
         "MACRO": "macros",
         "NUM": "numbers",
     }
-    orig_by_cls: dict[str, Counter[str]] = {c: Counter() for c in ("math", "citations", "refs", "labels", "macros", "numbers")}
+    lo_counts = orig_min if orig_min is not None else Counter(orig_ph)
+    hi_counts = orig_max if orig_max is not None else Counter(lo_counts)
+    orig_min_by_cls: dict[str, Counter[str]] = {c: Counter() for c in ("math", "citations", "refs", "labels", "macros", "numbers")}
+    orig_max_by_cls: dict[str, Counter[str]] = {c: Counter() for c in ("math", "citations", "refs", "labels", "macros", "numbers")}
     cand_by_cls: dict[str, Counter[str]] = {c: Counter() for c in ("math", "citations", "refs", "labels", "macros", "numbers")}
-    for tok in orig_ph:
+    for tok, cnt in lo_counts.items():
         m = PLACEHOLDER_RE.fullmatch(tok)
         if m and m.group("kind") in kind_map:
-            orig_by_cls[kind_map[m.group("kind")]][tok] += 1
+            orig_min_by_cls[kind_map[m.group("kind")]][tok] += cnt
+    for tok, cnt in hi_counts.items():
+        m = PLACEHOLDER_RE.fullmatch(tok)
+        if m and m.group("kind") in kind_map:
+            orig_max_by_cls[kind_map[m.group("kind")]][tok] += cnt
     for tok in cand_ph:
         m = PLACEHOLDER_RE.fullmatch(tok)
         if m and m.group("kind") in kind_map:
@@ -6623,13 +6697,15 @@ def _summarize_premasked_placeholders(
 
     summary: dict[str, dict[str, int]] = {}
     for cls in ("math", "citations", "refs", "labels", "macros", "numbers"):
-        a = orig_by_cls[cls]
+        a_min = orig_min_by_cls[cls]
+        a_max = orig_max_by_cls[cls]
         b = cand_by_cls[cls]
+        missing, extra = diff_placeholder_bounds(b, a_min, a_max)
         summary[cls] = {
-            "original_count": sum(a.values()),
+            "original_count": sum(a_min.values()),
             "candidate_count": sum(b.values()),
-            "missing": sum((a - b).values()),
-            "extra": sum((b - a).values()),
+            "missing": len(missing),
+            "extra": len(extra),
         }
     return summary
 
@@ -6943,14 +7019,33 @@ def audit_draft(
 
     orig_pre_ph = extract_placeholders(orig_strip)
     cand_pre_ph = extract_placeholders(cand_strip)
+    orig_pre_min, orig_pre_max = expected_placeholder_bounds(orig_strip)
 
     if orig_pre_ph and orig_m.total_placeholders == 0 and cand_m.total_placeholders == 0:
-        entity_summary = _summarize_premasked_placeholders(orig_pre_ph, cand_pre_ph)
+        entity_summary = _summarize_premasked_placeholders(
+            orig_pre_ph,
+            cand_pre_ph,
+            orig_min=orig_pre_min,
+            orig_max=orig_pre_max,
+        )
         entity_errors: list[str] = []
     else:
-        orig_entities = _extract_entities_from_mask(orig_m)
+        raw_bounds = _extract_entity_bounds_from_raw(
+            orig_strip,
+            mask_numbers=mask_numbers,
+            preserve_comments=False,
+        )
         cand_entities = _extract_entities_from_mask(cand_m)
-        entity_summary, entity_errors = _compare_entities(orig_entities, cand_entities)
+        if raw_bounds is not None:
+            orig_entities_min, orig_entities_max = raw_bounds
+            entity_summary, entity_errors = _compare_entities(
+                orig_entities_min,
+                cand_entities,
+                orig_max=orig_entities_max,
+            )
+        else:
+            orig_entities = _extract_entities_from_mask(orig_m)
+            entity_summary, entity_errors = _compare_entities(orig_entities, cand_entities)
 
     if not cand_strip:
         hard_errors.append("empty_output")
@@ -7014,15 +7109,12 @@ def audit_draft(
     if not orig_pre_ph and cand_pre_ph:
         hard_errors.append(f"leaked_placeholders:{','.join(sorted(set(cand_pre_ph))[:5])}")
     elif orig_pre_ph:
-        o_ph = Counter(orig_pre_ph)
         c_ph = Counter(cand_pre_ph)
-        if o_ph != c_ph:
-            miss_ph = sorted((o_ph - c_ph).elements())
-            extra_ph = sorted((c_ph - o_ph).elements())
-            if miss_ph:
-                hard_errors.append(f"missing_placeholders:{','.join(miss_ph)}")
-            if extra_ph:
-                hard_errors.append(f"extra_or_duplicated_placeholders:{','.join(extra_ph)}")
+        miss_ph, extra_ph = diff_placeholder_bounds(c_ph, orig_pre_min, orig_pre_max)
+        if miss_ph:
+            hard_errors.append(f"missing_placeholders:{','.join(miss_ph)}")
+        if extra_ph:
+            hard_errors.append(f"extra_or_duplicated_placeholders:{','.join(extra_ph)}")
 
     malformed = _has_malformed_placeholders(cand_strip)
     if malformed:

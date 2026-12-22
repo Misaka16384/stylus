@@ -14,7 +14,12 @@ from collections import Counter
 from dataclasses import dataclass, field
 
 from asr.config import ValidationConfig
-from asr.masker import PLACEHOLDER_RE, extract_placeholders
+from asr.masker import (
+    PLACEHOLDER_RE,
+    diff_placeholder_bounds,
+    expected_placeholder_bounds,
+    extract_placeholders,
+)
 
 # Partial or mangled placeholder fragments like `<MATH_1`, `MATH_1>`, `<MATH_one>`, `[MATH_1]`
 MALFORMED_PLACEHOLDER_RE = re.compile(
@@ -297,16 +302,14 @@ def validate_candidate(
         hard_errors.append("empty_output")
         return ValidationReport(passed=False, hard_errors=hard_errors)
 
-    # 1. Exact placeholder multiset integrity
-    src_ph = Counter(extract_placeholders(src))
+    # 1. Placeholder multiset integrity (respects [POINTS] + exclusive aux bounds on skeletons)
+    src_min, src_max = expected_placeholder_bounds(src)
     cand_ph = Counter(extract_placeholders(cand))
-    if src_ph != cand_ph:
-        missing = sorted((src_ph - cand_ph).elements())
-        extra = sorted((cand_ph - src_ph).elements())
-        if missing:
-            hard_errors.append(f"missing_placeholders:{','.join(missing)}")
-        if extra:
-            hard_errors.append(f"extra_or_duplicated_placeholders:{','.join(extra)}")
+    missing, extra = diff_placeholder_bounds(cand_ph, src_min, src_max)
+    if missing:
+        hard_errors.append(f"missing_placeholders:{','.join(missing)}")
+    if extra:
+        hard_errors.append(f"extra_or_duplicated_placeholders:{','.join(extra)}")
 
     # 2. Malformed / truncated placeholder fragments
     malformed = _has_malformed_placeholders(cand)

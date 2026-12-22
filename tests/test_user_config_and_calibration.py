@@ -111,8 +111,8 @@ def test_user_config_resolution_priority_and_atomic_persistence(
     cfg = UserConfig(
         models_dir=str(tmp_path / "shared_models"),
         base_model_gguf=str(tmp_path / "shared_models" / "base.gguf"),
-        prl_lora_path=str(tmp_path / "shared_models" / "loras" / "comet-4.0-L-12B-f16.gguf"),
-        prb_lora_path=str(tmp_path / "shared_models" / "loras" / "comet-4.0-B-12B-f16.gguf"),
+        prl_lora_path=str(tmp_path / "shared_models" / "loras" / "comet-4.1-prelude-f16.gguf"),
+        prb_lora_path=str(tmp_path / "shared_models" / "loras" / "comet-4.1-fugue-f16.gguf"),
         llama_server_path="/opt/llama/llama-server",
         preferred_backend="local",
         serving_profile=CalibratedServingProfile(
@@ -164,8 +164,8 @@ def test_load_config_applies_user_config_only_on_default_and_cross_workspace_det
     models_root = tmp_path / "global_models"
     (models_root / "loras").mkdir(parents=True)
     base_gguf = models_root / "base.gguf"
-    prl_lora = models_root / "loras" / "comet-4.0-L-12B-f16.gguf"
-    prb_lora = models_root / "loras" / "comet-4.0-B-12B-f16.gguf"
+    prl_lora = models_root / "loras" / "comet-4.1-prelude-f16.gguf"
+    prb_lora = models_root / "loras" / "comet-4.1-fugue-f16.gguf"
     base_gguf.write_bytes(b"GGUF-BASE")
     prl_lora.write_bytes(b"GGUF-PRL")
     prb_lora.write_bytes(b"GGUF-PRB")
@@ -531,8 +531,8 @@ def test_cli_serve_dry_run_and_serve_cmd_from_empty_workspace(
     models_root = tmp_path / "central_models"
     (models_root / "loras").mkdir(parents=True)
     base_gguf = models_root / "base.gguf"
-    prl_lora = models_root / "loras" / "comet-4.0-L-12B-f16.gguf"
-    prb_lora = models_root / "loras" / "comet-4.0-B-12B-f16.gguf"
+    prl_lora = models_root / "loras" / "comet-4.1-prelude-f16.gguf"
+    prb_lora = models_root / "loras" / "comet-4.1-fugue-f16.gguf"
     base_gguf.write_bytes(b"base")
     prl_lora.write_bytes(b"prl")
     prb_lora.write_bytes(b"prb")

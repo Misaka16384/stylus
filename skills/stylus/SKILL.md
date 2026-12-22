@@ -1,18 +1,18 @@
 ---
 name: stylus
 description: >-
-  Stylus (v5.4.0) — Review, restructure, and draft theoretical physics LaTeX manuscripts
+  Stylus (v5.5.0) — Review, restructure, and draft theoretical physics LaTeX manuscripts
   guided by 6 positive writing principles (P1-P6), Pre-Phase 1.5 Reader-Path & Simulated
   Human-Reader audit, standalone glossary/domain screening, Layer V1+V2 PDF legibility,
   compile-loop verification, and fidelity-tiered PRL/PRB/PRX prose with ### PREV_END
-  continuity powered by Comet-4.0-L-12B & Comet-4.0-B-12B via stylus CLI / stylus-mcp.
+  continuity powered by Comet-4.1-Prelude & Comet-4.1-Fugue via stylus CLI / stylus-mcp.
 license: Apache-2.0
 compatibility: Requires Python >=3.11 and uv (or pip) for stylus CLI / stylus-mcp.
 ---
-# Stylus (v5.4.0) — Upstream Agent Protocol (Comet-4.0-L-12B & Comet-4.0-B-12B)
+# Stylus (v5.5.0) — Upstream Agent Protocol (Comet-4.1-Prelude & Comet-4.1-Fugue)
 
 You are the **Brain** (`P1`–`P6`, Reader-Path, Main+Appendix+SM review, PDF visual review, Phase 1.5 gate, lossless Skeleton IR with `[[...]]` locks, Fluency-guided Tier-0 selection, guided redraft, claim audit, compile gate).
-`stylus` CLI / `stylus-mcp` (**13 tools**; aliases `asr` / `asr-mcp`) is the **Guardrail**; `llama-server` (or Colab / HF Space) + **Comet 4.0** (`google/gemma-4-12B` **Base — never `-it`!** + **`Comet-4.0-L-12B`** [`prl`, `0`] & **`Comet-4.0-B-12B`** [`prb_prx`, `1`]) is the **Brush**.
+`stylus` CLI / `stylus-mcp` (**13 tools**; aliases `asr` / `asr-mcp`) is the **Guardrail**; `llama-server` (or Colab / HF Space) + **Comet 4.1** (`google/gemma-4-12B` **Base — never `-it`!** + **`Comet-4.1-Prelude`** [`prl`, `0`] & **`Comet-4.1-Fugue`** [`prb_prx`, `1`]) is the **Brush**.
 
 *Extended flags, JSON schemas, `.asr-rules.yaml`, and PhysAnchor recipes: [references/cli_mcp_reference.md](references/cli_mcp_reference.md).*
 
@@ -114,7 +114,7 @@ Audit and prune the raw source paragraph **before** Skeleton IR locking:
 3. **(c) `NOTATION_ERGONOMICS_CHECK`, `PROGRESSIVE_DISCLOSURE_AUDIT`, R12/R13 & `COINED_PHYSICS_TERM` Cleanup:** Check *result → roadmap → mechanism* zoom (`abstract_core_symbols`), Top-5 ergonomics, complete index/representation conventions, canonical field-symbol collisions, R12/R13, SM-only `$B_m$`, and unvetted `COINED_PHYSICS_TERM`s.
 4. **(d) Narrative Focus & Defensive-Hedge Pruning:**
    - Trim **`MICRO_BRANCHING_IN_MOTIVATION`** and **`UNANCHORED_DEFENSIVE_HEDGE`**.
-   - **Two-Step `[weight: ...]` Pruning:** Tag bullets `[weight: core | context | cut_candidate]` → confirm `cut_candidate` deletions with the author, updating BOTH `original` and skeleton (`prune_skeleton_cut_candidates`) **before** `stylus check-skeleton` (`unpruned_cut_candidates:N` warns otherwise). Stylus strips `[weight: ...]` before Comet-4.0.
+   - **Two-Step `[weight: ...]` Pruning:** Tag bullets `[weight: core | context | cut_candidate]` → confirm `cut_candidate` deletions with the author, updating BOTH `original` and skeleton (`prune_skeleton_cut_candidates`) **before** `stylus check-skeleton` (`unpruned_cut_candidates:N` warns otherwise). Stylus strips `[weight: ...]` before Comet-4.1.
 
 ---
 

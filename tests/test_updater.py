@@ -394,7 +394,7 @@ def test_upgrade_multi_agent_claude_gemini_codex_loose_skills_and_uv(
     human = format_upgrade_report_human(rep)
     assert "Stylus upgrade" in human
     assert "v5.4.0" in human
-    assert "Comet-4.0" in human
+    assert "Comet-4.1" in human
 
 
 def test_upgrade_dry_run_and_cli_exit_codes(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

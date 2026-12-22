@@ -1,5 +1,5 @@
-# Stylus — Comet 4.0 Style Registry & Local Serving Config
-# Powered by Comet-4.0-L-12B (PRL) and Comet-4.0-B-12B (PRB/PRX) on google/gemma-4-12B Base.
+# Stylus — Comet 4.1 Style Registry & Local Serving Config
+# Powered by Comet-4.1-Prelude (PRL) and Comet-4.1-Fugue (PRB/PRX) on google/gemma-4-12B Base.
 # Extensible: add new styles (e.g., nature, personal) as entries under `styles`.
 
 serving:
@@ -30,10 +30,10 @@ serving:
 
 styles:
   prl:
-    display_name: "PRL Short Letter (Comet-4.0-L-12B)"
-    description: "Physical Review Letters style powered by Comet-4.0-L-12B: dense, crisp, high-signal theoretical physics prose with tight sentence rhythm, human-aligned punctuation, and native ### PREV_END continuity."
+    display_name: "PRL Short Letter (Comet-4.1-Prelude)"
+    description: "Physical Review Letters style powered by Comet-4.1-Prelude: dense, crisp, high-signal theoretical physics prose with tight sentence rhythm, human-aligned punctuation, and native ### PREV_END continuity."
     lora_id: 0
-    lora_path: "models/loras/comet-4.0-L-12B-f16.gguf"  # Comet-4.0-L-12B (weights hosted on v5.0.0 release archive)
+    lora_path: "models/loras/comet-4.1-prelude-f16.gguf"  # Comet-4.1-Prelude (weights hosted on v5.5.0 release archive)
     lora_scale: 1.0
     sampling:
       n: 4  # With `--adaptive-waves`, samples 2 first and early-stops if Tier-0 is clean
@@ -57,10 +57,10 @@ styles:
       blind_eval_paragraphs: 80
 
   prb_prx:
-    display_name: "PRB / PRX Long Paper (Comet-4.0-B-12B)"
-    description: "Physical Review B / Physical Review X style powered by Comet-4.0-B-12B: rigorous, well-paced theoretical derivation and discussion prose with zero-drift premise fidelity and smooth ### PREV_END transitions."
+    display_name: "PRB / PRX Long Paper (Comet-4.1-Fugue)"
+    description: "Physical Review B / Physical Review X style powered by Comet-4.1-Fugue: rigorous, well-paced theoretical derivation and discussion prose with zero-drift premise fidelity and smooth ### PREV_END transitions."
     lora_id: 1
-    lora_path: "models/loras/comet-4.0-B-12B-f16.gguf"  # Comet-4.0-B-12B (weights hosted on v5.0.0 release archive)
+    lora_path: "models/loras/comet-4.1-fugue-f16.gguf"  # Comet-4.1-Fugue (weights hosted on v5.5.0 release archive)
     lora_scale: 1.0
     sampling:
       n: 4  # With `--adaptive-waves`, samples 2 first and early-stops if Tier-0 is clean
@@ -90,7 +90,7 @@ styles:
   #    per request with zero cross-terms and zero duplicated GGUFs in VRAM):
   # prl_prb_blend:
   #   display_name: "PRL + PRB/PRX Additive Blend"
-  #   description: "Runtime additive LoRA blend combining Comet-4.0-L-12B (id=0) and Comet-4.0-B-12B (id=1)."
+  #   description: "Runtime additive LoRA blend combining Comet-4.1-Prelude (id=0) and Comet-4.1-Fugue (id=1)."
   #   lora_adapters:
   #     - { id: 0, scale: 0.5 }
   #     - { id: 1, scale: 0.5 }
@@ -99,7 +99,7 @@ styles:
   #    in one `stylus draft` call; CLI equivalent: `--mix prb_prx:2,prl:2`):
   # hybrid_mix:
   #   display_name: "Mixed PRB/PRX + PRL Best-of-4"
-  #   description: "Samples 2 Comet-4.0-B-12B (PRB/PRX) and 2 Comet-4.0-L-12B (PRL) candidates concurrently for Style-First selection."
+  #   description: "Samples 2 Comet-4.1-Fugue (PRB/PRX) and 2 Comet-4.1-Prelude (PRL) candidates concurrently for Style-First selection."
   #   mix_styles:
   #     prb_prx: 2
   #     prl: 2

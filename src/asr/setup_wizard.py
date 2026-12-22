@@ -6,7 +6,7 @@ Guides users across Windows, macOS, and Linux to:
 2. Select target coding agent(s), scope (`user` | `project`), and MCP wiring (`--with-mcp`),
    detecting existing native plugin installs to prevent duplicate loose skills/MCP configs.
 3. Choose a Phase-2 compute backend (`local` | `colab` | `hf_space` | `phase1_only`) for
-   Comet-4.0-L-12B (PRL) and Comet-4.0-B-12B (PRB/PRX), optionally downloading & verifying
+   Comet-4.1-Prelude (PRL) and Comet-4.1-Fugue (PRB/PRX), optionally downloading & verifying
    local GGUF weights, actively calibrating `--device` / `--n-gpu-layers` (preventing the
    8 GB Windows WDDM swap cliff), and saving persistent cross-workspace config so
    `stylus serve` works in 1 command from any paper workspace.
@@ -367,7 +367,7 @@ def _build_next_steps(
         elif colab_preflight is not None and not colab_preflight.get("authenticated"):
             steps.append("Authenticate Colab CLI once (0 CU billed): colab login")
         steps.append(
-            f"Boot Colab GPU server (auto-fetches Comet 4.0 GGUFs from v5.0.0 weights archive): stylus colab-serve start --gpu T4 --quant {resolved_quant}"
+            f"Boot Colab GPU server (auto-fetches Comet 4.1 GGUFs from v5.5.0 weights archive): stylus colab-serve start --gpu T4 --quant {resolved_quant}"
         )
         steps.append("Open private tunnel (auto SSH / exec_bridge): stylus colab-serve tunnel")
         steps.append("Stop Colab GPU when done (0.00 CU/hr): stylus colab-serve stop")
@@ -408,7 +408,7 @@ def _format_hardware_banner(
     cli_str = ", ".join(cli_hits) if cli_hits else "none on PATH"
 
     lines = [
-        f"=== Stylus v{__version__} First-Time Setup (Comet-4.0-L-12B / Comet-4.0-B-12B) ===",
+        f"=== Stylus v{__version__} First-Time Setup (Comet-4.1-Prelude / Comet-4.1-Fugue) ===",
         f"Platform:     {env_report.platform_os} ({env_report.arch}) | GPU: {gpu_str} | RAM: {ram_str}",
         f"Runtimes:     llama-server={llama_str} | colab CLI={colab_str}",
         f"Local models: {models_str}",
@@ -588,7 +588,7 @@ def run_setup_wizard(
         say("")
 
         # Step 2: Choose Phase-2 Compute Backend
-        say("Step 2 — Choose Phase-2 Compute Backend (Comet-4.0-L-12B PRL / Comet-4.0-B-12B PRB/PRX):")
+        say("Step 2 — Choose Phase-2 Compute Backend (Comet-4.1-Prelude PRL / Comet-4.1-Fugue PRB/PRX):")
         rec_local = " [Recommended]" if default_backend == "local" else ""
         rec_colab = " [Recommended]" if default_backend == "colab" else ""
         accel_label = (
@@ -602,7 +602,7 @@ def run_setup_wizard(
             f"(quant={resolved_quant}, --preset {recommended_preset}{accel_suffix}){rec_local}"
         )
         say(
-            f"  2. colab       — Google Colab T4/L4 (0 local GPU; auto-fetches Comet 4.0 GGUFs from v5.0.0 weights archive){rec_colab}"
+            f"  2. colab       — Google Colab T4/L4 (0 local GPU; auto-fetches Comet 4.1 GGUFs from v5.5.0 weights archive){rec_colab}"
         )
         say("  3. hf_space    — Hugging Face Spaces ZeroGPU (0 local GPU; free hosted, local LaTeX masking)")
         say("  4. phase1_only — Zero GPU right now (whole-manuscript review, audit & build-check immediately)")
@@ -652,7 +652,7 @@ def run_setup_wizard(
                 elif colab_preflight.get("error"):
                     say(f"  Colab preflight (0 CU billed): {colab_preflight['error']}")
             say(
-                f"  Start on Colab (auto-fetches Comet 4.0 GGUFs from v5.0.0 weights archive): "
+                f"  Start on Colab (auto-fetches Comet 4.1 GGUFs from v5.5.0 weights archive): "
                 f"stylus colab-serve start --gpu T4 --quant {resolved_quant}"
             )
         elif chosen_backend == "hf_space":
@@ -737,8 +737,8 @@ def run_setup_wizard(
     if chosen_backend == "local" and not dry_run:
         models_dir_abs = Path(models_dir).expanduser().resolve()
         base_gguf_abs = models_dir_abs / "base.gguf"
-        prl_lora_abs = models_dir_abs / "loras" / "comet-4.0-L-12B-f16.gguf"
-        prb_lora_abs = models_dir_abs / "loras" / "comet-4.0-B-12B-f16.gguf"
+        prl_lora_abs = models_dir_abs / "loras" / "comet-4.1-prelude-f16.gguf"
+        prb_lora_abs = models_dir_abs / "loras" / "comet-4.1-fugue-f16.gguf"
 
         existing_loras = [p for p in (prl_lora_abs, prb_lora_abs) if p.is_file()]
         fallback_vram_mib = (

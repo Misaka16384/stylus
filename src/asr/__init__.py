@@ -1,3 +1,3 @@
-"""Stylus (ASR) — Whole-manuscript LaTeX readability reviewer and Style-First drafting engine, powered by Comet-4.0-L-12B and Comet-4.0-B-12B."""
+"""Stylus (ASR) — Whole-manuscript LaTeX readability reviewer and Style-First drafting engine, powered by Comet-4.1-Prelude and Comet-4.1-Fugue."""
 
-__version__ = "5.4.0"
+__version__ = "5.5.0"

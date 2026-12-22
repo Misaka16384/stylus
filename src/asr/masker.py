@@ -17,6 +17,7 @@ Placeholder classes:
 from __future__ import annotations
 
 import re
+from collections import Counter
 from dataclasses import dataclass, field
 
 
@@ -551,3 +552,97 @@ def unmask_text(masked: str, mapping: dict[str, str], *, strict: bool = True) ->
 def extract_placeholders(text: str) -> list[str]:
     """Return ordered list of all placeholder tokens appearing in `text`."""
     return [m.group(0) for m in PLACEHOLDER_RE.finditer(text)]
+
+
+_SKELETON_POINTS_HEADER_RE = re.compile(r"^\s*\[POINTS\]", re.IGNORECASE | re.MULTILINE)
+_SKELETON_SECTION_HEADER_RE = re.compile(
+    r"^\s*\[(ROLE|TRANSITION|POINTS|CONDITIONS|CAVEATS)\](.*)$",
+    re.IGNORECASE,
+)
+
+
+def split_skeleton_sections(text: str) -> tuple[str, str] | None:
+    """Split a Paragraph Skeleton IR string into `(points_text, aux_text)`.
+
+    Returns `None` when `text` is not a Paragraph Skeleton IR (no `[POINTS]` header).
+    Otherwise `points_text` contains the `[POINTS]` block (plus any pre-header text) and
+    `aux_text` contains `[ROLE]`, `[TRANSITION]`, `[CONDITIONS]`, and `[CAVEATS]` lines.
+    """
+    if not _SKELETON_POINTS_HEADER_RE.search(text):
+        return None
+
+    points_lines: list[str] = []
+    aux_lines: list[str] = []
+    current = "POINTS"
+    for line in text.splitlines():
+        m = _SKELETON_SECTION_HEADER_RE.match(line)
+        if m:
+            current = m.group(1).upper()
+            rest = m.group(2)
+            if rest.strip():
+                if current == "POINTS":
+                    points_lines.append(rest)
+                else:
+                    aux_lines.append(rest)
+            continue
+        if current == "POINTS":
+            points_lines.append(line)
+        else:
+            aux_lines.append(line)
+    return "\n".join(points_lines), "\n".join(aux_lines)
+
+
+def expected_placeholder_bounds(source_text: str) -> tuple[Counter[str], Counter[str]]:
+    """Compute `(min_counts, max_counts)` for placeholder conservation from `source_text`.
+
+    - For non-skeleton prose (`split_skeleton_sections` is `None`), returns exact counts
+      (`min_counts == max_counts == Counter(extract_placeholders(source_text))`).
+    - For Paragraph Skeleton IR (with `[POINTS]`):
+      - Any placeholder present in `[POINTS]` (`p` times) and echoed in `[CONDITIONS]` /
+        `[CAVEATS]` / `[TRANSITION]` (`a` times) has bounds `(p, p + a)`, so naturally
+        merging the echoed reference into prose (`p` occurrences) does not falsely trigger
+        `missing_placeholders`, while explicitly restating it (`p + a` occurrences) also
+        does not falsely trigger `extra_or_duplicated_placeholders`.
+      - Any placeholder exclusive to auxiliary sections (`p == 0`, `a >= 1`) has bounds
+        `(1, a)` so it must still be preserved at least once.
+    """
+    split = split_skeleton_sections(source_text)
+    if split is None:
+        raw = Counter(extract_placeholders(source_text))
+        return raw, Counter(raw)
+
+    points_text, aux_text = split
+    points_ph = Counter(extract_placeholders(points_text))
+    aux_ph = Counter(extract_placeholders(aux_text))
+
+    min_counts: Counter[str] = Counter()
+    max_counts: Counter[str] = Counter()
+    for tok in set(points_ph) | set(aux_ph):
+        p = points_ph.get(tok, 0)
+        a = aux_ph.get(tok, 0)
+        if p > 0:
+            min_counts[tok] = p
+            max_counts[tok] = p + a
+        elif a > 0:
+            min_counts[tok] = 1
+            max_counts[tok] = a
+    return min_counts, max_counts
+
+
+def diff_placeholder_bounds(
+    cand_counts: Counter[str],
+    min_counts: Counter[str],
+    max_counts: Counter[str],
+) -> tuple[list[str], list[str]]:
+    """Return sorted `(missing, extra)` token lists relative to `[min_counts, max_counts]`."""
+    missing_ctr: Counter[str] = Counter()
+    extra_ctr: Counter[str] = Counter()
+    for tok in set(min_counts) | set(max_counts) | set(cand_counts):
+        c = cand_counts.get(tok, 0)
+        lo = min_counts.get(tok, 0)
+        hi = max_counts.get(tok, 0)
+        if c < lo:
+            missing_ctr[tok] = lo - c
+        elif c > hi:
+            extra_ctr[tok] = c - hi
+    return sorted(missing_ctr.elements()), sorted(extra_ctr.elements())

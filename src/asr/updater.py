@@ -1030,8 +1030,8 @@ def run_upgrade(
     eff_runner = runner or _default_command_runner
 
     preserved_note = (
-        "Local Comet-4.0 / Gemma-4 GGUF weights and calibrated config.json are untouched "
-        "(Comet 4.0 weights remain hosted on the v5.0.0 archive)."
+        "Local Comet-4.1 / Gemma-4 GGUF weights and calibrated config.json are untouched "
+        "(Comet 4.1 weights are hosted on the v5.5.0 archive; run `stylus download-models` if upgrading from Comet 4.0)."
     )
 
     # Always force-check GitHub Releases when running `stylus upgrade`

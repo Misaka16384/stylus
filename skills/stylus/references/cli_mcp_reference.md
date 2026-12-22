@@ -1,4 +1,4 @@
-# Stylus v5.4.0 — Extended CLI, MCP & Protocol Reference
+# Stylus v5.5.0 — Extended CLI, MCP & Protocol Reference
 
 Companion reference for [`../SKILL.md`](../SKILL.md) (kept external so `SKILL.md` stays well under agent 24 KB context limits). See also [`principles.md`](principles.md) for the six positive writing principles (`P1`–`P6`) and [`fluency_constitution.md`](fluency_constitution.md) for Phase 2 Step 2 candidate selection. Every `stylus` / `stylus-mcp` invocation also works identically under the legacy `asr` / `asr-mcp` aliases.
 
@@ -46,7 +46,7 @@ Key returned JSON fields:
 ### Colab Serving (`stylus colab-serve`) — `0.7.5` & `0.8.1+` + Loopback `exec_bridge`
 
 - Uses `colab new` + `colab exec` (compatible with both `google-colab-cli 0.7.5` and `0.8.1+`) with `stdin=DEVNULL` to prevent interactive OAuth hangs; preflight checks via `colab usage` bill `0.00 CU`.
-- Defaults to fast datacenter download of SHA-256-verified official `v5.0.0` Comet 4.0 LoRAs on Colab (local upload only when `--prl-lora` / `--prb-lora` are explicitly passed).
+- Defaults to fast datacenter download of SHA-256-verified official `v5.5.0` Comet 4.1 LoRAs on Colab (local upload only when `--prl-lora` / `--prb-lora` are explicitly passed).
 - `stylus colab-serve tunnel --transport auto|ssh|exec_bridge`: in `auto` mode probes OpenSSH `ProxyCommand` (`colab ssh --proxy-mode`) and automatically falls back to a private loopback `exec_bridge` HTTP forwarder (`127.0.0.1:8080` → Colab `127.0.0.1:18080`) when SSH returns HTTP 403.
 
 ### Native Plugin Awareness & 1-Command Cross-Platform Upgrade (`stylus upgrade`)
@@ -59,7 +59,7 @@ CLI: stylus upgrade [--check] [--dry-run] [--channel stable|main] [--agent auto|
                     [--force] [--json | --no-json]
 ```
 
-- **Cross-Platform & Multi-Agent:** Upgrades global `uv tool` CLI (pinned to latest release tag on `--channel stable`), refreshes `uvx` cache for `.mcp.json`/`mcp.json`, updates detected native plugins (Antigravity clean Git checkouts via in-place `git fetch --tags && git merge --ff-only` to bypass Windows `stylus-mcp.exe` folder locks, non-Git installs via `agy plugin disable -> uninstall -> install -> enable` with Windows TLS/lock retries; Claude Code via `claude plugin update stylus@stylus-plugins`; Gemini CLI via `gemini extensions update stylus`; Codex via Git pull or marketplace hint), and refreshes loose skills (`Cursor`/`Copilot`/`Windsurf`/`OpenCode`/`Generic`) without touching existing MCP configs, local Comet 4.0 weights, or calibrated `config.json`.
+- **Cross-Platform & Multi-Agent:** Upgrades global `uv tool` CLI (pinned to latest release tag on `--channel stable`), refreshes `uvx` cache for `.mcp.json`/`mcp.json`, updates detected native plugins (Antigravity clean Git checkouts via in-place `git fetch --tags && git merge --ff-only` to bypass Windows `stylus-mcp.exe` folder locks, non-Git installs via `agy plugin disable -> uninstall -> install -> enable` with Windows TLS/lock retries; Claude Code via `claude plugin update stylus@stylus-plugins`; Gemini CLI via `gemini extensions update stylus`; Codex via Git pull or marketplace hint), and refreshes loose skills (`Cursor`/`Copilot`/`Windsurf`/`OpenCode`/`Generic`) without touching existing MCP configs, local Comet weights, or calibrated `config.json`.
 - **Safe opt-out / offline:** Set `STYLUS_NO_UPDATE_CHECK=1` to disable automatic 24h update checks in `detect-env`. Never overwrites a dirty git plugin checkout.
 
 ---
@@ -241,7 +241,7 @@ Run **BEFORE** extracting any Skeleton IR or locking a paragraph into Phase 2 ze
         - [rigor: context] [weight: cut_candidate] Note that this symmetry class is distinct from fermionic classifications.
         ```
      2. *Confirm & Prune BEFORE `check-skeleton`*: Author confirms deleting `cut_candidate` bullets; Brain updates **both** `original` and skeleton (`prune_skeleton_cut_candidates(skeleton)`), then runs `stylus check-skeleton` (any unpruned `cut_candidate` warns `unpruned_cut_candidates:N` in `SkeletonCheckReport`).
-     3. *Zero OOD Guarantee*: `mask`, `validate`, `check-skeleton`, `draft`, `redraft`, `draft-batch`, and `audit` all strip `[weight: ...]` tags deterministically before masking or prompting Comet-4.0.
+     3. *Zero OOD Guarantee*: `mask`, `validate`, `check-skeleton`, `draft`, `redraft`, `draft-batch`, and `audit` all strip `[weight: ...]` tags deterministically before masking or prompting Comet-4.1.
 
 ### `paper_context.json` Structure
 
@@ -311,7 +311,7 @@ Exported by `stylus scan-paper main.tex [--sm supplement.tex] --export-context p
 
 ### Pre-Draft Skeleton Overload Gate (`stylus check-skeleton` / `check_skeleton_draft`)
 
-Before sending a skeleton to Comet 4.0, `check_skeleton_drift(..., profile="prl_main", strict_density=False)` computes `density_assessment` (bullets, estimated reading words, placeholders, distinct new/active symbols vs `prl_main` / `sm_appendix` / `abstract` caps):
+Before sending a skeleton to Comet 4.1, `check_skeleton_drift(..., profile="prl_main", strict_density=False)` computes `density_assessment` (bullets, estimated reading words, placeholders, distinct new/active symbols vs `prl_main` / `sm_appendix` / `abstract` caps):
 - **`recommended_action`**: `keep` (within budget) | `prune_cut_candidates` (overload disappears once `[weight: cut_candidate]` bullets are pruned, or `[ROLE] abstract` where paragraph splitting is forbidden: `split_allowed: false`) | `split_paragraph` (outputs bullet-level `suggested_split` partitioning `[POINTS]` into `paragraph_1_bullets` vs `paragraph_2_bullets` and routing `[CONDITIONS]`/`[CAVEATS]` by symbol affinity, with global items in `shared_conditions_or_caveats`).
 - **Advisory by default, opt-in hard gates**: default `strict_density=False` keeps `passed: true` and appends `skeleton_overload:<action>` to `warnings`. Passing `--strict-density` / `strict_density=True` escalates **unprunable** overload (`overload_reasons_after_prune` non-empty) to `hard_errors` (exit code `2`), while still allowing prunable-only skeletons (`overload_reasons_after_prune == []`) to pass with an advisory prune warning. Passing `--strict-alerts` / `strict_alerts=True` additionally escalates any HIGH-severity `drift_alerts` (weak-vs-strong `NEGATION_SHIFT`, precision-verb `CONCEPT_SUBSTITUTION`, algebraic `DROPPED_CONDITION`, project `MISSING_LOCKED_TERM`, or citation swap/detachment `ENTITY_BINDING_SHIFT`) to `hard_errors` (`high_drift_alert:<CODE>`, exit code `2`).
 
@@ -329,7 +329,7 @@ Under Stylus v5.3.0, candidates are sorted by **`(fidelity_tier, style_penalty, 
 - **Tier 0 (`fidelity_tier == 0`)**: zero missing/extra placeholders, zero missing locked terms, `high_drift_count == 0`, zero forbidden term hits, zero `prev_bleed_overlap` / `inert_prev_token_leak`, zero syntax repairs needed. Within Tier 0, pure PRL/PRB voice (`style_penalty`, which penalizes long parentheticals at `1.50×`, stacked short prose parentheticals `max_sentence_parens >= 2` / `prose_paren_count >= 3`, `>40w` compound sentences, semicolon/paired em-dash cramming, and `+0.35×` per cross-paragraph boundary collision) ALWAYS wins.
 - **Tier 1 (`fidelity_tier == 1`)**: syntax-only repair (`dmath_as_ref`, `bare_ref_parens`) with `high_drift_count == 0` and zero dropped placeholders/locked terms/forbidden hits/prev bleed.
 - **Tier 2 (`fidelity_tier == 2`, `needs_redraft: true`)**: any missing placeholder, missing locked term, high-severity drift alert (`drift:<code>`), forbidden term hit (`forbidden_term:<term>`), verbatim preceding-paragraph bleed (`prev_bleed_overlap:<N>` for ≥4 overlapping non-skeleton 5-grams), or leaked inert continuity tag (`inert_prev_token_leak:<TOK>`). A smoother Tier-2 candidate NEVER outranks a Tier-0 candidate.
-- **Native Comet 4.0 `### PREV_END` Continuity (`--prev-paragraph` / `--prev-file` / `prev_paragraph`):** Extracts the trailing 1–2 sentences (up to 65 words) of the preceding paragraph and replaces its math/citations/refs/macros/numbers with inert unnumbered tokens (`<EXPR>`, `<CITE>`, `<REF>`, `<TERM>`, `<NUM>`) inside a `### PREV_END` header so Comet 4.0 writes natural paragraph-to-paragraph transitions with zero entity-ID pollution.
+- **Native Comet 4.1 `### PREV_END` Continuity (`--prev-paragraph` / `--prev-file` / `prev_paragraph`):** Extracts the trailing 1–2 sentences (up to 65 words) of the preceding paragraph and replaces its math/citations/refs/macros/numbers with inert unnumbered tokens (`<EXPR>`, `<CITE>`, `<REF>`, `<TERM>`, `<NUM>`) inside a `### PREV_END` header so Comet 4.1 writes natural paragraph-to-paragraph transitions with zero entity-ID pollution.
 - **Response metadata**: `prev_end`, `tier0_count`, `early_stopped`, `redraft_rounds_run`, `redraft_reason`, `auto_locked_premises`, `missing_premises_summary`, plus per-candidate `fidelity_tier`, `high_drift_count`, `drift_alerts`, `needs_redraft`, `round_index`.
 
 ### HARD BAN on Parenthetical Patching & Guided Redraft (`stylus redraft` / `redraft_latex_paragraph`)
@@ -370,12 +370,12 @@ Under Stylus v5.3.0, candidates are sorted by **`(fidelity_tier, style_penalty, 
 
 ### Multi-Adapter Serving (No Retraining Required)
 
-- **Mixed-Adapter Best-of-N (`--mix`)**: pass `--mix prb_prx:2,prl:2` (or `--mix prb_prx,prl` to split `--n` evenly, or configure `mix_styles:` in `configs/styles.yaml`) to sample concurrently across **`Comet-4.0-L-12B`** (`prl`) and **`Comet-4.0-B-12B`** (`prb_prx`) in one call; `adapter_label` marks each candidate's source adapter.
+- **Mixed-Adapter Best-of-N (`--mix`)**: pass `--mix prb_prx:2,prl:2` (or `--mix prb_prx,prl` to split `--n` evenly, or configure `mix_styles:` in `configs/styles.yaml`) to sample concurrently across **`Comet-4.1-Prelude`** (`prl`) and **`Comet-4.1-Fugue`** (`prb_prx`) in one call; `adapter_label` marks each candidate's source adapter.
 - **Runtime Additive Multi-LoRA (`lora_adapters`)**: define a virtual profile under `styles:` in `configs/styles.yaml`:
   ```yaml
   prl_prb_blend:
     display_name: "PRL + PRB/PRX Additive Blend"
-    description: "Runtime additive LoRA blend combining Comet-4.0-L-12B and Comet-4.0-B-12B."
+    description: "Runtime additive LoRA blend combining Comet-4.1-Prelude and Comet-4.1-Fugue."
     lora_adapters:
       - { id: 0, scale: 0.5 }
       - { id: 1, scale: 0.5 }

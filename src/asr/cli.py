@@ -100,8 +100,8 @@ app = typer.Typer(
     name="stylus",
     help=(
         "Stylus — Deterministic whole-manuscript LaTeX readability reviewer and Fidelity-Tiered "
-        "Style-First drafting engine for theoretical physics, powered by Comet-4.0-L-12B (PRL) and "
-        "Comet-4.0-B-12B (PRB/PRX). Run Phase 1 Main+Appendix+SM review (`scan-paper`, "
+        "Style-First drafting engine for theoretical physics, powered by Comet-4.1-Prelude (PRL) and "
+        "Comet-4.1-Fugue (PRB/PRX). Run Phase 1 Main+Appendix+SM review (`scan-paper`, "
         "`render-pages`, `check-build`) and Phase 2 Best-of-N drafting, guided redraft, batch SM "
         "drafting, and cross-step drift audit (`check-skeleton`, `draft`, `redraft`, `draft-batch`, "
         "`audit`; legacy alias: `asr`)."
@@ -112,7 +112,7 @@ app = typer.Typer(
 
 def _version_callback(value: bool) -> None:
     if value:
-        typer.echo(f"Stylus {__version__} (Comet-4.0-L-12B / Comet-4.0-B-12B)")
+        typer.echo(f"Stylus {__version__} (Comet-4.1-Prelude / Comet-4.1-Fugue)")
         raise typer.Exit(code=0)
 
 
@@ -1572,7 +1572,7 @@ def check_skeleton_cmd(
 def draft(
     style: Annotated[
         str,
-        typer.Option("--style", "-s", help="Target journal style profile: prl (Comet-4.0-L-12B) or prb_prx (Comet-4.0-B-12B)."),
+        typer.Option("--style", "-s", help="Target journal style profile: prl (Comet-4.1-Prelude) or prb_prx (Comet-4.1-Fugue)."),
     ] = "prl",
     input_file: Annotated[
         Optional[Path],
@@ -1703,7 +1703,7 @@ def draft(
         typer.Option("--json/--no-json", help="Emit JSON report (default) or concise human-readable summary."),
     ] = True,
 ) -> None:
-    """Draft a journal-style LaTeX paragraph with Comet-4.0-L-12B (PRL) or Comet-4.0-B-12B (PRB/PRX) via Fidelity-Tiered Best-of-N."""
+    """Draft a journal-style LaTeX paragraph with Comet-4.1-Prelude (PRL) or Comet-4.1-Fugue (PRB/PRX) via Fidelity-Tiered Best-of-N."""
     _run_draft(
         style,
         input_file,
@@ -1769,7 +1769,7 @@ def redraft_cmd(
     ] = None,
     style: Annotated[
         str,
-        typer.Option("--style", "-s", help="Target journal style profile: prl (Comet-4.0-L-12B) or prb_prx (Comet-4.0-B-12B)."),
+        typer.Option("--style", "-s", help="Target journal style profile: prl (Comet-4.1-Prelude) or prb_prx (Comet-4.1-Fugue)."),
     ] = "prl",
     n: Annotated[
         Optional[int],
@@ -2547,7 +2547,7 @@ def validate(
 def rewrite(
     style: Annotated[
         str,
-        typer.Option("--style", "-s", help="Target journal style profile: prl (Comet-4.0-L-12B) or prb_prx (Comet-4.0-B-12B)."),
+        typer.Option("--style", "-s", help="Target journal style profile: prl (Comet-4.1-Prelude) or prb_prx (Comet-4.1-Fugue)."),
     ] = "prl",
     input_file: Annotated[
         Optional[Path],
@@ -2720,7 +2720,7 @@ def styles(
         typer.Option("--json", help="Emit structured JSON instead of a summary table."),
     ] = False,
 ) -> None:
-    """List configured journal style profiles and Comet LoRA adapter metadata (`Comet-4.0-L-12B`, `Comet-4.0-B-12B`)."""
+    """List configured journal style profiles and Comet LoRA adapter metadata (`Comet-4.1-Prelude`, `Comet-4.1-Fugue`)."""
     cfg = _load_cfg(config_path)
     if as_json:
         payload = {
@@ -2915,7 +2915,7 @@ def serve_cmd(
         typer.Option("--model", "-m", help="Optional google/gemma-4-12B Base GGUF path override."),
     ] = None,
 ) -> None:
-    """Print the recommended `llama-server` multi-LoRA launch command for Comet-4.0-L-12B and Comet-4.0-B-12B."""
+    """Print the recommended `llama-server` multi-LoRA launch command for Comet-4.1-Prelude and Comet-4.1-Fugue."""
     if preset is not None and preset not in SERVE_PRESETS:
         valid = ", ".join(SERVE_PRESETS.keys())
         typer.echo(f"Error: invalid --preset '{preset}'. Expected one of: {valid}.", err=True)
@@ -3184,7 +3184,7 @@ def download_models_cmd(
         bool,
         typer.Option(
             "--loras/--no-loras",
-            help="Download and SHA-256-verify Comet-4.0-L-12B (PRL) and Comet-4.0-B-12B (PRB/PRX) LoRAs.",
+            help="Download and SHA-256-verify Comet-4.1-Prelude (PRL) and Comet-4.1-Fugue (PRB/PRX) LoRAs.",
         ),
     ] = True,
     include_base: Annotated[
@@ -3210,7 +3210,7 @@ def download_models_cmd(
         ),
     ] = False,
 ) -> None:
-    """Download & SHA-256-verify Comet-4.0-L-12B / Comet-4.0-B-12B LoRAs and `google/gemma-4-12B` Base GGUF (pure Python)."""
+    """Download & SHA-256-verify Comet-4.1-Prelude / Comet-4.1-Fugue LoRAs and `google/gemma-4-12B` Base GGUF (pure Python)."""
     valid_q_upper = {q.upper() for q in VALID_QUANTS}
     if quant.strip().upper() not in valid_q_upper:
         valid = ", ".join(VALID_QUANTS)
@@ -3460,9 +3460,9 @@ def setup_cmd(
 colab_app = typer.Typer(
     name="colab-serve",
     help=(
-        "On-demand Google Colab GPU serving via `google-colab-cli` for Comet-4.0-L-12B (PRL) and "
-        "Comet-4.0-B-12B (PRB/PRX) — zero local GPU or local weights required (downloads Stylus "
-        "v5.0.0 GitHub Release GGUFs directly on Colab by default)."
+        "On-demand Google Colab GPU serving via `google-colab-cli` for Comet-4.1-Prelude (PRL) and "
+        "Comet-4.1-Fugue (PRB/PRX) — zero local GPU or local weights required (downloads Stylus "
+        "v5.5.0 GitHub Release GGUFs directly on Colab by default)."
     ),
     no_args_is_help=True,
 )
@@ -3479,15 +3479,15 @@ def colab_serve_start_cmd(
     remote_port: Annotated[int, typer.Option("--remote-port", help="Remote port on Colab (18080 avoids Colab proxy on 8080).")] = DEFAULT_REMOTE_PORT,
     ctx_size: Annotated[int, typer.Option("--ctx-size", help="Total context size across parallel slots.")] = 4096,
     parallel: Annotated[int, typer.Option("--parallel", help="Concurrent Best-of-N slots.")] = 4,
-    prl_lora: Annotated[Optional[Path], typer.Option("--prl-lora", help="Custom local PRL LoRA GGUF to upload (omit to download official Comet-4.0-L-12B Release GGUF directly on Colab).")] = None,
-    prb_lora: Annotated[Optional[Path], typer.Option("--prb-lora", help="Custom local PRB/PRX LoRA GGUF to upload (omit to download official Comet-4.0-B-12B Release GGUF directly on Colab).")] = None,
-    prl_url: Annotated[Optional[str], typer.Option("--prl-url", help="Direct URL to fetch PRL LoRA on Colab (defaults to Stylus v5.0.0 GitHub Release unless --prl-lora is passed).")] = None,
-    prb_url: Annotated[Optional[str], typer.Option("--prb-url", help="Direct URL to fetch PRB/PRX LoRA on Colab (defaults to Stylus v5.0.0 GitHub Release unless --prb-lora is passed).")] = None,
+    prl_lora: Annotated[Optional[Path], typer.Option("--prl-lora", help="Custom local PRL LoRA GGUF to upload (omit to download official Comet-4.1-Prelude Release GGUF directly on Colab).")] = None,
+    prb_lora: Annotated[Optional[Path], typer.Option("--prb-lora", help="Custom local PRB/PRX LoRA GGUF to upload (omit to download official Comet-4.1-Fugue Release GGUF directly on Colab).")] = None,
+    prl_url: Annotated[Optional[str], typer.Option("--prl-url", help="Direct URL to fetch PRL LoRA on Colab (defaults to Stylus v5.5.0 GitHub Release unless --prl-lora is passed).")] = None,
+    prb_url: Annotated[Optional[str], typer.Option("--prb-url", help="Direct URL to fetch PRB/PRX LoRA on Colab (defaults to Stylus v5.5.0 GitHub Release unless --prb-lora is passed).")] = None,
     shell: Annotated[str, typer.Option("--shell", help="Shell syntax for tunnel command: auto | posix | powershell.")] = "auto",
     config_path: Annotated[Optional[Path], typer.Option("--config", "-c", help="Path to styles.yaml config.")] = None,
     as_json: Annotated[bool, typer.Option("--json/--no-json", help="Emit JSON report (default) or concise human-readable summary.")] = True,
 ) -> None:
-    """Start or reuse a Colab GPU runtime and boot multi-LoRA `llama-server` (Comet-4.0-L-12B + Comet-4.0-B-12B; downloads v5.0.0 Release GGUFs directly on Colab by default)."""
+    """Start or reuse a Colab GPU runtime and boot multi-LoRA `llama-server` (Comet-4.1-Prelude + Comet-4.1-Fugue; downloads v5.5.0 Release GGUFs directly on Colab by default)."""
     cfg = _load_cfg(config_path)
     try:
         res = start_colab_server(
